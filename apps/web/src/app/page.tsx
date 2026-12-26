@@ -1,0 +1,1364 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ArrowRight,
+  Bot,
+  Compass,
+  GitFork,
+  Play,
+  PlusCircle,
+  RefreshCw,
+  Search,
+  Sparkles,
+  ThumbsDown,
+  ThumbsUp,
+  Wand2,
+} from "lucide-react";
+import type { RecommendationResponse, SemanticSearchResponse } from "@forkplay/shared";
+import {
+  api,
+  type BountyListItem,
+  type CurationListItem,
+  type ForkGraphResponse,
+  type ProjectDetailResponse,
+  type ProjectListItem,
+} from "@/lib/api";
+import { cn, formatBps, formatPlaytime, formatUsdc } from "@/lib/utils";
+import { playKeyClick } from "@/lib/sfx";
+import {
+  GameCartridge,
+  HardwarePanel,
+  LcdReadout,
+  RoyaltyMixer,
+  type MixerChannel,
+} from "@/components/HardwarePrimitives";
+import { ProjectCard } from "@/components/ProjectCard";
+import { useAuth } from "@/components/Providers";
+
+const ABSTRACT_PROMPT_PRESETS = [
+  "underwater coral reef with sea turtle",
+  "лес глазами белки на python",
+  "cozy pastel mini-planet builder",
+  "яркая аркада про кита и волны",
+];
+
+function buildMixerChannelsFromDetail(
+  project: ProjectListItem | null,
+  detail: ProjectDetailResponse | null,
+): MixerChannel[] {
+  if (!project) {
+    return [{ id: "c1", label: "Creator", role: "Creator", pct: 100, color: "orange" }];
+  }
+
+  const recipients = detail?.splitConfig?.recipients ?? detail?.splitRecipients ?? [];
+  if (recipients.length > 0) {
+    const paletteOrder: Array<"orange" | "yellow" | "coral"> = ["orange", "yellow", "coral"];
+    return recipients.slice(0, 4).map((r, idx) => {
+      const pct = Math.round(r.bps / 100);
+      const label =
+        r.recipientTitle ||
+        r.recipientName ||
+        r.recipientSlug ||
+        (r.role === "CREATOR" ? project.title : `Upstream #${idx}`);
+      const role =
+        r.role === "CREATOR" ? "Creator" : r.depthFromChild === 1 ? "Parent" : "Original";
+      return {
+        id: `c-${idx}-${r.role}`,
+        label,
+        role,
+        pct,
+        color: paletteOrder[idx % paletteOrder.length]!,
+      };
+    });
+  }
+
+  const edge = project.forkEdge ?? project.parentEdge;
+  if (edge && edge.upstreamBps > 0) {
+    const upPct = Math.round(edge.upstreamBps / 100);
+    const selfPct = Math.max(0, 100 - upPct);
+    const parentLabel = project.parentEdge?.parentTitle || "Upstream";
+    return [
+      { id: "c1", label: project.title, role: "Creator", pct: selfPct, color: "orange" },
+      {
+        id: "c2",
+        label: parentLabel,
+        role: "Parent",
+        pct: upPct,
+        color: "yellow",
+      },
+    ];
+  }
+
+  return [
+    { id: "c1", label: project.title, role: "Creator (Original)", pct: 100, color: "orange" },
+  ];
+}
+
+export default function DiscoveryCatalogPage() {
+  const { user } = useAuth();
+  const [projects, setProjects] = useState<ProjectListItem[]>([]);
+  const [deckProjects, setDeckProjects] = useState<ProjectListItem[]>([]);
+  const [curations, setCurations] = useState<CurationListItem[]>([]);
+  const [bounties, setBounties] = useState<BountyListItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [selectedSlug, setSelectedSlug] = useState<string>("juniwick-planets");
+  const [activeDetail, setActiveDetail] = useState<ProjectDetailResponse | null>(null);
+  const [activeForkGraph, setActiveForkGraph] = useState<ForkGraphResponse | null>(null);
+  const [customMixer, setCustomMixer] = useState<MixerChannel[] | null>(null);
+
+  // Recommendations state
+  const [recommendations, setRecommendations] = useState<RecommendationResponse | null>(null);
+  const [recsLoading, setRecsLoading] = useState(true);
+  const [recsMood, setRecsMood] = useState("");
+  const [recsFeedbackBusy, setRecsFeedbackBusy] = useState<string | null>(null);
+
+  // Search mode: keyword (default) vs abstract semantic similarity
+  const [searchMode, setSearchMode] = useState<"keyword" | "semantic">("keyword");
+  const [semanticResult, setSemanticResult] = useState<SemanticSearchResponse | null>(null);
+  const [semanticLoading, setSemanticLoading] = useState(false);
+
+  const [query, setQuery] = useState("");
+  const [engine, setEngine] = useState("");
+  const [language, setLanguage] = useState("");
+  const [genre, setGenre] = useState("");
+  const [sort, setSort] = useState<"discovery" | "playtime" | "patrons" | "newest">("discovery");
+
+  useEffect(() => {
+    document.title = "Discover Games & Forks — ForkPlay";
+  }, []);
+
+  const loadRecommendations = useCallback(
+    async (moodOverride?: string) => {
+      setRecsLoading(true);
+      try {
+        const moodVal = moodOverride !== undefined ? moodOverride : recsMood;
+        const res = await api.getRecommendations({
+          limit: 4,
+          ...(moodVal.trim() ? { mood: moodVal.trim() } : {}),
+          diversity: 0.5,
+          context: "home",
+        });
+        setRecommendations(res);
+      } catch {
+        // Non-fatal fallback
+      } finally {
+        setRecsLoading(false);
+      }
+    },
+    [recsMood],
+  );
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void loadRecommendations();
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [loadRecommendations, user?.id]);
+
+  async function handleRecFeedback(projectSlug: string, eventType: "LIKE" | "DISMISS") {
+    setRecsFeedbackBusy(`${projectSlug}:${eventType}`);
+    try {
+      await api.recordInteraction({
+        projectSlug,
+        eventType,
+        ...(eventType === "DISMISS" ? { active: true } : {}),
+      });
+      await loadRecommendations();
+    } catch {
+      // Non-fatal
+    } finally {
+      setRecsFeedbackBusy(null);
+    }
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadShowcase() {
+      try {
+        const [allProjs, curationLists, openBounties] = await Promise.all([
+          api.listProjects({ sort: "discovery" }).catch(() => [] as ProjectListItem[]),
+          api.listCurations().catch(() => [] as CurationListItem[]),
+          api.listBounties({ status: "OPEN" }).catch(() => [] as BountyListItem[]),
+        ]);
+        if (cancelled) return;
+        setDeckProjects(allProjs);
+        setCurations(curationLists);
+        setBounties(openBounties);
+      } catch {
+        // Handled by main catalog loader
+      }
+    }
+    void loadShowcase();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const loadData = useCallback(
+    async (signal?: { cancelled: boolean }) => {
+      if (searchMode === "semantic" && query.trim().length > 0) {
+        setSemanticLoading(true);
+        setError(null);
+        try {
+          const sem = await api.semanticSearch({
+            q: query.trim(),
+            limit: 12,
+            ...(engine.trim() ? { engine: engine.trim() } : {}),
+            ...(language.trim() ? { language: language.trim() } : {}),
+            ...(genre.trim() ? { genre: genre.trim() } : {}),
+          });
+          if (signal?.cancelled) return;
+          setSemanticResult(sem);
+        } catch (err) {
+          if (signal?.cancelled) return;
+          setError(err instanceof Error ? err.message : "Semantic search failed");
+        } finally {
+          if (!signal?.cancelled) {
+            setSemanticLoading(false);
+            setLoading(false);
+          }
+        }
+        return;
+      }
+
+      setSemanticResult(null);
+      setLoading(true);
+      setError(null);
+      try {
+        const projList = await api.listProjects({
+          ...(query.trim() ? { q: query.trim() } : {}),
+          ...(engine.trim() ? { engine: engine.trim() } : {}),
+          ...(language.trim() ? { language: language.trim() } : {}),
+          ...(genre.trim() ? { genre: genre.trim() } : {}),
+          sort,
+        });
+        if (signal?.cancelled) return;
+        setProjects(projList);
+      } catch (err) {
+        if (signal?.cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load catalog");
+      } finally {
+        if (!signal?.cancelled) {
+          setLoading(false);
+        }
+      }
+    },
+    [query, engine, language, genre, sort, searchMode],
+  );
+
+  useEffect(() => {
+    const signal = { cancelled: false };
+    const timer = setTimeout(() => {
+      void loadData(signal);
+    }, 150);
+    return () => {
+      signal.cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [loadData]);
+
+  const bayCartridges = useMemo(() => {
+    const source = deckProjects.length > 0 ? deckProjects : projects;
+    const preferredOrder = ["juniwick-planets", "eyes-of-a-squirrel", "whale-slam", "coral-drift"];
+    const ordered: ProjectListItem[] = [];
+    for (const slug of preferredOrder) {
+      const match = source.find((p) => p.slug === slug);
+      if (match) ordered.push(match);
+    }
+    for (const p of source) {
+      if (ordered.length >= 4) break;
+      if (!ordered.some((o) => o.id === p.id)) ordered.push(p);
+    }
+    return ordered.slice(0, 4);
+  }, [deckProjects, projects]);
+
+  const activeCartridge = useMemo(() => {
+    const pool = deckProjects.length > 0 ? deckProjects : projects;
+    return pool.find((p) => p.slug === selectedSlug) ?? bayCartridges[0] ?? pool[0] ?? null;
+  }, [deckProjects, projects, selectedSlug, bayCartridges]);
+
+  // Fetch real split & fork-graph data whenever active cartridge changes
+  useEffect(() => {
+    const slugToLoad = activeCartridge?.slug;
+    if (!slugToLoad) {
+      setActiveDetail(null);
+      setActiveForkGraph(null);
+      return;
+    }
+
+    let cancelled = false;
+    async function loadActiveMeta() {
+      const [detailRes, graphRes] = await Promise.all([
+        api.getProject(slugToLoad!).catch(() => null),
+        api.getForkGraph(slugToLoad!).catch(() => null),
+      ]);
+      if (cancelled) return;
+      setActiveDetail(detailRes);
+      setActiveForkGraph(graphRes);
+    }
+    void loadActiveMeta();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCartridge?.slug]);
+
+  const baseChannels = useMemo(
+    () => buildMixerChannelsFromDetail(activeCartridge, activeDetail),
+    [activeCartridge, activeDetail],
+  );
+  const mixerChannels = customMixer ?? baseChannels;
+
+  function handleSelectCartridge(slug: string) {
+    setSelectedSlug(slug);
+    setCustomMixer(null);
+  }
+
+  function handleChangeFader(changedIdx: number, nextValue: number) {
+    if (mixerChannels.length <= 1) return;
+    const clamped = Math.max(0, Math.min(100, Math.round(nextValue)));
+    const current = [...mixerChannels];
+    const remainingTarget = 100 - clamped;
+    const otherIndices = current.map((_, i) => i).filter((i) => i !== changedIdx);
+    const otherSum = otherIndices.reduce((acc, i) => acc + current[i]!.pct, 0);
+
+    const updated = current.map((ch) => ({ ...ch }));
+    updated[changedIdx]!.pct = clamped;
+
+    if (otherSum <= 0) {
+      const share = Math.floor(remainingTarget / otherIndices.length);
+      let rem = remainingTarget - share * otherIndices.length;
+      for (const i of otherIndices) {
+        updated[i]!.pct = share + (rem > 0 ? 1 : 0);
+        if (rem > 0) rem -= 1;
+      }
+    } else {
+      let distributed = 0;
+      otherIndices.forEach((i, pos) => {
+        if (pos === otherIndices.length - 1) {
+          updated[i]!.pct = Math.max(0, remainingTarget - distributed);
+        } else {
+          const val = Math.round((current[i]!.pct / otherSum) * remainingTarget);
+          updated[i]!.pct = val;
+          distributed += val;
+        }
+      });
+    }
+
+    setCustomMixer(updated);
+  }
+
+  const totalOpenBountyUsdc = useMemo(
+    () =>
+      bounties.reduce((sum, b) => sum + (Number.parseFloat(b.totalEscrowedUsdc || "0") || 0), 0),
+    [bounties],
+  );
+
+  const hiddenGems = useMemo(() => {
+    const featured = curations.flatMap((c) =>
+      c.entries.map((e) => ({
+        listTitle: c.title,
+        listSlug: c.slug,
+        curatorName: c.curator?.displayName ?? "Curator",
+        entry: e,
+      })),
+    );
+    return featured.slice(0, 3);
+  }, [curations]);
+
+  const sortedForkNodes = useMemo(() => {
+    if (!activeForkGraph?.nodes) return [];
+    return [...activeForkGraph.nodes].sort((a, b) => a.depth - b.depth);
+  }, [activeForkGraph]);
+
+  const edgeByTarget = useMemo(() => {
+    const map = new Map<string, { upstreamBps: number }>();
+    for (const e of activeForkGraph?.edges ?? []) {
+      map.set(e.target, { upstreamBps: e.upstreamBps });
+    }
+    return map;
+  }, [activeForkGraph]);
+
+  const simulatedForkBps = useMemo(() => {
+    if (!activeCartridge) return 1500;
+    if (mixerChannels.length <= 1) return activeCartridge.defaultMinUpstreamBps;
+    const creatorShare = mixerChannels[0]?.pct ?? 85;
+    const upstreamShareBps = Math.max(
+      activeCartridge.defaultMinUpstreamBps,
+      Math.min(5000, (100 - Math.round(creatorShare)) * 100),
+    );
+    return upstreamShareBps;
+  }, [activeCartridge, mixerChannels]);
+
+  function handleSearchSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    void loadData();
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* =====================================================================
+          HERO: 5-SECOND CLARITY & VALUE PROPOSITION (Single H1)
+         ===================================================================== */}
+      <section aria-label="Introduction" className="hw-plate px-5 py-5 sm:px-6">
+        <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+          <div className="min-w-0 max-w-3xl space-y-1.5">
+            <div className="font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-[#b83600]">
+              PATRONAGE · FORKABLE ROYALTIES · ISSUE BOUNTIES
+            </div>
+            <h1 className="text-2xl font-bold tracking-tight text-[#181a1d] sm:text-3xl">
+              Fund Indie Games &amp; Remix Them With Automatic Royalties
+            </h1>
+            <p className="text-sm text-[#45494f]">
+              Back open-source and time-delayed games, ship mods or AI-assisted PRs for USDC
+              bounties, and route every dollar fairly across creators and upstream forks.
+            </p>
+          </div>
+          <div className="flex shrink-0 flex-wrap gap-2.5">
+            <a
+              href="#catalog"
+              onClick={playKeyClick}
+              className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+            >
+              <Compass className="h-4 w-4" aria-hidden="true" />
+              Explore
+            </a>
+            <Link
+              href="/publish"
+              onClick={playKeyClick}
+              className="hw-btn-dark inline-flex min-h-11 items-center gap-2 rounded-lg px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+            >
+              <PlusCircle className="h-4 w-4 text-[#ffd400]" aria-hidden="true" />
+              Publish
+            </Link>
+          </div>
+        </div>
+      </section>
+
+      {/* =====================================================================
+          ROW 1: CARTRIDGE DECK (8 cols) + FORK SPLIT SIMULATOR (4 cols)
+         ===================================================================== */}
+      <section
+        aria-label="Game Deck and Fork Split Simulator"
+        className="grid gap-5 lg:grid-cols-12"
+      >
+        <div className="min-w-0 lg:col-span-8">
+          <HardwarePanel
+            rivets
+            header="CARTRIDGE DECK"
+            rightSlot={
+              activeCartridge ? (
+                <span className="truncate font-mono text-[10px] font-bold uppercase text-[#b83600]">
+                  {activeCartridge.title}
+                </span>
+              ) : null
+            }
+            className="flex h-full flex-col justify-between gap-4"
+          >
+            {/* Molded ABS Cartridge Bay */}
+            <div className="hw-cartridge-bay p-3 sm:p-4">
+              {loading && bayCartridges.length === 0 ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  {[1, 2, 3].map((n) => (
+                    <div key={n} className="aspect-square animate-pulse rounded-xl bg-[#2c3036]" />
+                  ))}
+                </div>
+              ) : bayCartridges.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-[#545a63] bg-[#181a1d] p-8 text-center">
+                  <p className="font-mono text-xs text-[#cfd4dc]">NO CARTRIDGES LOADED YET</p>
+                  <Link
+                    href="/publish"
+                    className="hw-btn-orange inline-flex items-center gap-1.5 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
+                  >
+                    <PlusCircle className="h-4 w-4" aria-hidden="true" />
+                    Publish First Game
+                  </Link>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {bayCartridges.map((cart) => (
+                    <GameCartridge
+                      key={cart.id}
+                      slug={cart.slug}
+                      title={cart.title}
+                      engine={cart.engine}
+                      language={cart.language}
+                      active={activeCartridge?.slug === cart.slug}
+                      badgeText={
+                        cart.forkEdge?.upstreamBps
+                          ? `${Math.round(cart.forkEdge.upstreamBps / 100)}% UP`
+                          : "ORIGINAL"
+                      }
+                      onClick={() => handleSelectCartridge(cart.slug)}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Recessed Pale-Mint LCD Telemetry */}
+            <div className="grid gap-3 sm:grid-cols-12">
+              <LcdReadout
+                label="PLAYTIME"
+                value={formatPlaytime(
+                  activeCartridge?.verifiedPlaytimeSeconds ??
+                    projects.reduce((acc, p) => acc + p.verifiedPlaytimeSeconds, 0),
+                )}
+                sublabel={
+                  activeCartridge
+                    ? `D1 ${Math.round(activeCartridge.retentionD1 * 100)}%`
+                    : undefined
+                }
+                className="sm:col-span-5"
+              />
+              <LcdReadout
+                label="OPEN BOUNTIES"
+                value={`${totalOpenBountyUsdc.toLocaleString("en-US", { maximumFractionDigits: 0 })} USDC`}
+                sublabel={bounties.length > 0 ? "ACTIVE" : "NONE"}
+                ledColor={bounties.length > 0 ? "green" : "yellow"}
+                className="sm:col-span-7"
+              />
+            </div>
+
+            {/* Tactile Action Keys + Engraved Spec Plate */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {activeCartridge ? (
+                  <>
+                    <Link
+                      href={`/projects/${encodeURIComponent(activeCartridge.slug)}/forks`}
+                      onClick={playKeyClick}
+                      className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+                    >
+                      <Bot className="h-4 w-4" aria-hidden="true" />
+                      FORK
+                    </Link>
+                    <Link
+                      href={`/projects/${encodeURIComponent(activeCartridge.slug)}`}
+                      onClick={playKeyClick}
+                      className="hw-btn-dark inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+                    >
+                      <Play className="h-4 w-4" aria-hidden="true" />
+                      OPEN
+                    </Link>
+                  </>
+                ) : (
+                  <Link
+                    href="/publish"
+                    onClick={playKeyClick}
+                    className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+                  >
+                    <PlusCircle className="h-4 w-4" aria-hidden="true" />
+                    PUBLISH GAME
+                  </Link>
+                )}
+              </div>
+
+              <dl className="grid grid-cols-3 gap-x-5 gap-y-0.5 font-mono text-[11px] text-[#3a3e44]">
+                <div>
+                  <dt className="text-[9px] uppercase text-[#4e5258]">BRANCH</dt>
+                  <dd className="font-bold text-[#181a1d]">
+                    {activeCartridge?.defaultBranch || "main"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[9px] uppercase text-[#4e5258]">PATRONS</dt>
+                  <dd className="font-bold tabular-nums text-[#181a1d]">
+                    {activeCartridge?.activePatronsCount ?? 0}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[9px] uppercase text-[#4e5258]">RAISED</dt>
+                  <dd className="font-bold tabular-nums text-[#0b6b49]">
+                    {formatUsdc(activeCartridge?.totalRaisedUsdc ?? "0", 0)}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          </HardwarePanel>
+        </div>
+
+        <div className="min-w-0 lg:col-span-4">
+          <RoyaltyMixer
+            title="FORK SPLIT SIMULATOR"
+            subtitle={
+              activeCartridge && mixerChannels.length > 1
+                ? `Live revenue split for ${activeCartridge.title}. Drag faders to preview changes.`
+                : activeCartridge
+                  ? `${activeCartridge.title} is an original game — 100% of direct revenue goes to its creator.`
+                  : "Publish a game to preview its revenue split."
+            }
+            statusLabel={mixerChannels.length > 1 ? "LIVE SPLIT" : "100% CREATOR"}
+            channels={mixerChannels}
+            onChangeChannel={mixerChannels.length > 1 ? handleChangeFader : undefined}
+            onReset={() => setCustomMixer(null)}
+            isModified={customMixer !== null}
+            sampleAmount={100}
+            footerNote={
+              activeCartridge
+                ? `Min. Fork Royalty for Future Forks: ${formatBps(activeCartridge.defaultMinUpstreamBps)}`
+                : undefined
+            }
+            actionSlot={
+              activeCartridge ? (
+                <Link
+                  href={`/projects/${encodeURIComponent(activeCartridge.slug)}/forks?tab=register&upstreamBps=${simulatedForkBps}`}
+                  onClick={playKeyClick}
+                  className="hw-btn-pill inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 font-mono text-[11px] font-bold uppercase"
+                >
+                  <span>Fork With Split</span>
+                  <ArrowRight className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                </Link>
+              ) : null
+            }
+          />
+        </div>
+      </section>
+
+      {/* =====================================================================
+          ROW 2: BOUNTY BOARD (5 cols) + FORK TREE & CURATED PICKS (7 cols)
+         ===================================================================== */}
+      <section className="grid gap-5 lg:grid-cols-12">
+        <div className="min-w-0 lg:col-span-5">
+          <HardwarePanel
+            rivets
+            header="BOUNTY BOARD"
+            rightSlot={
+              <Link
+                href="/bounties"
+                onClick={playKeyClick}
+                className="font-mono text-[10px] font-bold uppercase text-[#b83600] hover:underline"
+              >
+                ALL →
+              </Link>
+            }
+            className="flex h-full flex-col justify-between"
+          >
+            {bounties.length === 0 ? (
+              <div className="hw-well p-4 font-mono text-xs text-[#45494f]">
+                No open bounties right now.
+              </div>
+            ) : (
+              <ul className="divide-y divide-[#c9c9c0] px-1">
+                {bounties.slice(0, 4).map((bounty) => (
+                  <li key={bounty.id} className="py-2.5 first:pt-0 last:pb-0">
+                    <Link
+                      href={`/bounties/${encodeURIComponent(bounty.id)}`}
+                      onClick={playKeyClick}
+                      className="group flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-bold text-[#181a1d] group-hover:text-[#b83600]">
+                          {bounty.title}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-[#4e5258]">
+                          {bounty.githubIssueOwner}/{bounty.githubIssueRepo}#
+                          {bounty.githubIssueNumber}
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-mono text-xs font-bold tabular-nums text-[#0b6b49]">
+                        {formatUsdc(bounty.totalEscrowedUsdc, 0)}
+                      </span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#c9c9c0] pt-3">
+              <span className="font-mono text-[10px] uppercase text-[#4e5258]">
+                {bounties.length} OPEN {bounties.length === 1 ? "ISSUE" : "ISSUES"}
+              </span>
+              <Link
+                href="/bounties"
+                onClick={playKeyClick}
+                className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
+              >
+                All Bounties →
+              </Link>
+            </div>
+          </HardwarePanel>
+        </div>
+
+        <div className="grid min-w-0 gap-5 sm:grid-cols-2 lg:col-span-7">
+          <HardwarePanel
+            rivets
+            header="FORK TREE"
+            rightSlot={
+              activeCartridge ? (
+                <Link
+                  href={`/projects/${encodeURIComponent(activeCartridge.slug)}/forks`}
+                  onClick={playKeyClick}
+                  className="font-mono text-[10px] font-bold uppercase text-[#b83600] hover:underline"
+                >
+                  EXPLORE →
+                </Link>
+              ) : null
+            }
+          >
+            <div className="hw-well p-3.5">
+              {!activeCartridge ? (
+                <p className="font-mono text-xs text-[#45494f]">
+                  Select or publish a game to inspect its fork lineage.
+                </p>
+              ) : sortedForkNodes.length === 0 ? (
+                <p className="font-mono text-xs text-[#45494f]">
+                  Loading lineage for {activeCartridge.title}…
+                </p>
+              ) : (
+                <div className="flex flex-col gap-2 font-mono text-[11px]">
+                  {sortedForkNodes.map((node) => {
+                    const isFocus = node.slug === activeCartridge.slug;
+                    const edge = edgeByTarget.get(node.id);
+                    return (
+                      <div
+                        key={node.id}
+                        style={{ marginLeft: `${Math.min(node.depth, 3) * 14}px` }}
+                        className={
+                          node.depth > 0 ? "border-l-2 border-[#a8a89f] pl-2.5" : undefined
+                        }
+                      >
+                        <Link
+                          href={`/projects/${encodeURIComponent(node.slug)}`}
+                          onClick={playKeyClick}
+                          className={
+                            isFocus
+                              ? "flex items-center justify-between gap-2 rounded-lg border border-[#c93b00] bg-[#fff5ef] px-3 py-2 transition hover:-translate-y-0.5 hover:bg-[#ffebe0]"
+                              : "flex items-center justify-between gap-2 rounded-lg border border-[#b0b0a6] bg-[#f4f4f0] px-3 py-2 transition hover:-translate-y-0.5 hover:border-[#c93b00]"
+                          }
+                        >
+                          <span className="flex min-w-0 items-center gap-2 font-bold text-[#181a1d]">
+                            <span
+                              className={
+                                isFocus
+                                  ? "hw-led-active h-2.5 w-2.5 shrink-0 rounded-full bg-[#ff5500]"
+                                  : node.depth === 0
+                                    ? "h-2.5 w-2.5 shrink-0 rounded-full bg-[#e05b1b]"
+                                    : "h-2.5 w-2.5 shrink-0 rounded-full bg-[#ffd400]"
+                              }
+                            />
+                            <span className="truncate uppercase">{node.title}</span>
+                          </span>
+                          <span className="shrink-0 font-bold text-[#45494f]">
+                            {node.depth === 0
+                              ? "ROOT"
+                              : edge
+                                ? `${formatBps(edge.upstreamBps)} up`
+                                : `D${node.depth}`}
+                          </span>
+                        </Link>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </HardwarePanel>
+
+          <HardwarePanel
+            rivets
+            header="CURATED PICKS"
+            rightSlot={
+              <Link
+                href="/curations"
+                onClick={playKeyClick}
+                className="font-mono text-[10px] font-bold uppercase text-[#b83600] hover:underline"
+              >
+                ALL →
+              </Link>
+            }
+          >
+            {hiddenGems.length === 0 ? (
+              <div className="hw-well p-4 font-mono text-xs text-[#45494f]">
+                No curated picks yet.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {hiddenGems.map(({ listTitle, curatorName, entry }) => (
+                  <div
+                    key={entry.id}
+                    className="rounded-xl border border-[#c2c2b8] bg-[#f5f5f1] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                      <span className="inline-flex min-w-0 items-center gap-1 truncate font-bold uppercase text-[#8c2b00]">
+                        <Sparkles className="h-3 w-3 shrink-0 text-[#b83600]" aria-hidden="true" />
+                        <span className="truncate">{listTitle}</span>
+                      </span>
+                      <span className="shrink-0 rounded bg-[#d4e8da] px-1.5 py-0.5 font-bold text-[#114429]">
+                        {formatUsdc(entry.stakeAmountUsdc, 0)}
+                      </span>
+                    </div>
+                    <h3 className="mt-1.5 truncate text-sm font-bold text-[#181a1d]">
+                      {entry.project ? (
+                        <Link
+                          href={`/projects/${encodeURIComponent(entry.project.slug)}`}
+                          onClick={playKeyClick}
+                          className="hover:text-[#b83600]"
+                        >
+                          {entry.project.title}
+                        </Link>
+                      ) : (
+                        "Curated Pick"
+                      )}
+                    </h3>
+                    {entry.note ? (
+                      <p className="mt-0.5 line-clamp-2 text-[11px] text-[#45494f]">{entry.note}</p>
+                    ) : null}
+                    <div className="mt-2 flex items-center justify-between border-t border-[#d8d8cf] pt-1.5 font-mono text-[10px] text-[#45494f]">
+                      <span className="truncate">{curatorName}</span>
+                      <span className="shrink-0 font-bold text-[#0b6b49]">
+                        {(entry.curatorSplitBps / 100).toFixed(1)}% referral
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </HardwarePanel>
+        </div>
+      </section>
+
+      {/* =====================================================================
+          ROW 2.5: FOR YOU (Hybrid 4-Channel + MMR Recommendations)
+         ===================================================================== */}
+      <section aria-labelledby="recommended-heading">
+        <HardwarePanel
+          rivets
+          header="FOR YOU"
+          rightSlot={
+            <div className="flex items-center gap-2">
+              {recommendations?.profileSummary ? (
+                <span className="rounded border border-[#7cb0c4] bg-[#d7edf5] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#094359]">
+                  {recommendations.profileSummary.mode.replace("_", " ")}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  playKeyClick();
+                  void loadRecommendations();
+                }}
+                className="hw-btn-pill inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-bold uppercase"
+              >
+                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                Refresh
+              </button>
+            </div>
+          }
+        >
+          <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <div className="min-w-0">
+              <h2
+                id="recommended-heading"
+                className="flex items-center gap-2 text-lg font-bold tracking-tight text-[#181a1d]"
+              >
+                <Sparkles className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                <span>Picked for you</span>
+              </h2>
+              <p className="text-xs text-[#45494f]">
+                Based on playtime, lineage, and likes.
+                {recommendations?.profileSummary?.topConcepts?.length
+                  ? ` Signals: ${recommendations.profileSummary.topConcepts.slice(0, 3).join(", ")}`
+                  : ""}
+              </p>
+            </div>
+
+            <div className="flex w-full shrink-0 items-center gap-2 sm:w-64">
+              <label htmlFor="recs-mood-input" className="visually-hidden">
+                Vibe filter
+              </label>
+              <input
+                id="recs-mood-input"
+                name="mood"
+                type="text"
+                value={recsMood}
+                onChange={(e) => setRecsMood(e.target.value)}
+                placeholder="Filter vibe…"
+                className="hw-input min-h-9 w-full px-3 text-xs"
+              />
+            </div>
+          </div>
+
+          {recsLoading && !recommendations ? (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {[1, 2, 3, 4].map((i) => (
+                <div key={i} className="hw-well h-48 animate-pulse" />
+              ))}
+            </div>
+          ) : !recommendations || recommendations.items.length === 0 ? (
+            <div className="hw-well p-4 font-mono text-xs text-[#45494f]">
+              No recommendations available for the current vibe filter.
+            </div>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {recommendations.items.map((item) => {
+                const liked = Boolean(item.userSignals?.liked);
+                const busyLike = recsFeedbackBusy === `${item.project.slug}:LIKE`;
+                const busyDismiss = recsFeedbackBusy === `${item.project.slug}:DISMISS`;
+                return (
+                  <article
+                    key={item.project.id}
+                    className="flex min-w-0 flex-col justify-between rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]"
+                  >
+                    <div className="min-w-0 space-y-2">
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                        <span className="truncate font-bold uppercase text-[#4e5258]">
+                          {item.project.engine} · {item.project.language}
+                        </span>
+                        <span className="shrink-0 rounded bg-[#25282c] px-1.5 py-0.5 font-bold text-[#ffd400]">
+                          SCORE {(item.score * 100).toFixed(0)}
+                        </span>
+                      </div>
+
+                      <h3 className="truncate text-base font-bold text-[#181a1d]">
+                        <Link
+                          href={`/projects/${encodeURIComponent(item.project.slug)}`}
+                          onClick={playKeyClick}
+                          className="hover:text-[#b83600]"
+                        >
+                          {item.project.title}
+                        </Link>
+                      </h3>
+
+                      <p className="line-clamp-2 text-xs text-[#45494f]">
+                        {item.project.description}
+                      </p>
+
+                      {item.reasons.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {item.reasons.slice(0, 2).map((reason) => (
+                            <span
+                              key={`${reason.code}-${reason.label}`}
+                              className="rounded border border-[#df9470] bg-[#fff3ec] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#8c2b00]"
+                            >
+                              {reason.label}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {item.matchedConcepts.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {item.matchedConcepts.slice(0, 3).map((concept) => (
+                            <span
+                              key={concept}
+                              className="rounded border border-[#c4c4bb] bg-[#ecece6] px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-[#3a3e44]"
+                            >
+                              {concept}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-[#d8d8cf] pt-2.5">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busyLike || busyDismiss}
+                          onClick={() => {
+                            playKeyClick();
+                            void handleRecFeedback(item.project.slug, "LIKE");
+                          }}
+                          aria-pressed={liked}
+                          className={cn(
+                            "inline-flex min-h-8 items-center gap-1 rounded-md px-2.5 py-1 font-mono text-[10px] font-bold uppercase",
+                            liked
+                              ? "border border-[#78a68a] bg-[#d4e8da] text-[#114429]"
+                              : "hw-btn-pill",
+                          )}
+                        >
+                          <ThumbsUp className="h-3 w-3" aria-hidden="true" />
+                          {liked ? "Liked" : "Like"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyLike || busyDismiss}
+                          onClick={() => {
+                            playKeyClick();
+                            void handleRecFeedback(item.project.slug, "DISMISS");
+                          }}
+                          className="hw-btn-pill inline-flex min-h-8 items-center gap-1 rounded-md px-2.5 py-1 font-mono text-[10px] font-bold uppercase text-[#45494f]"
+                        >
+                          <ThumbsDown className="h-3 w-3" aria-hidden="true" />
+                          Dismiss
+                        </button>
+                      </div>
+
+                      <Link
+                        href={`/projects/${encodeURIComponent(item.project.slug)}`}
+                        onClick={playKeyClick}
+                        className="hw-btn-dark inline-flex min-h-8 items-center rounded-md px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
+                      >
+                        Open
+                      </Link>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </HardwarePanel>
+      </section>
+
+      {/* =====================================================================
+          ROW 3: CATALOG & FILTER BAR (H2 so page has strictly 1 H1)
+         ===================================================================== */}
+      <section id="catalog" aria-labelledby="catalog-heading" className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2
+              id="catalog-heading"
+              className="flex items-center gap-2.5 text-2xl font-bold tracking-tight text-[#181a1d]"
+            >
+              <GitFork className="h-5 w-5 text-[#b83600]" aria-hidden="true" />
+              <span>Catalog</span>
+            </h2>
+            <p className="mt-0.5 text-xs text-[#45494f]">Keyword or semantic search (EN / RU).</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1 rounded-full border border-[#bdbdb4] bg-[#e5e5de] p-1">
+              <button
+                type="button"
+                data-active={searchMode === "keyword" ? "true" : undefined}
+                onClick={() => {
+                  playKeyClick();
+                  setSearchMode("keyword");
+                }}
+                className="hw-btn-pill rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
+              >
+                KEYWORD
+              </button>
+              <button
+                type="button"
+                data-active={searchMode === "semantic" ? "true" : undefined}
+                onClick={() => {
+                  playKeyClick();
+                  setSearchMode("semantic");
+                }}
+                className="hw-btn-pill inline-flex items-center gap-1 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
+              >
+                <Wand2 className="h-3 w-3" aria-hidden="true" />
+                SEMANTIC
+              </button>
+            </div>
+            <span className="font-mono text-xs font-bold uppercase text-[#4e5258]">
+              {searchMode === "semantic" && semanticResult
+                ? `${semanticResult.results.length} MATCHES`
+                : `${projects.length} ${projects.length === 1 ? "GAME" : "GAMES"}`}
+            </span>
+          </div>
+        </div>
+
+        <search>
+          <form onSubmit={handleSearchSubmit} className="hw-plate space-y-3 p-4">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="catalog-q"
+                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                >
+                  {searchMode === "semantic" ? "Describe a game" : "Search"}
+                </label>
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#4e5258]"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="catalog-q"
+                    name="q"
+                    type="search"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder={
+                      searchMode === "semantic"
+                        ? "Describe a vibe, mechanic, or mood…"
+                        : "Search games and forks…"
+                    }
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="hw-input min-h-10 w-full pl-9 pr-3 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="catalog-engine"
+                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                >
+                  Engine
+                </label>
+                <input
+                  id="catalog-engine"
+                  name="engine"
+                  type="text"
+                  value={engine}
+                  onChange={(e) => setEngine(e.target.value)}
+                  placeholder="Any"
+                  className="hw-input min-h-10 w-full px-3 text-sm"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="catalog-language"
+                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                >
+                  Language
+                </label>
+                <input
+                  id="catalog-language"
+                  name="language"
+                  type="text"
+                  value={language}
+                  onChange={(e) => setLanguage(e.target.value)}
+                  placeholder="Any"
+                  className="hw-input min-h-10 w-full px-3 text-sm"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="catalog-genre"
+                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                >
+                  Genre
+                </label>
+                <input
+                  id="catalog-genre"
+                  name="genre"
+                  type="text"
+                  value={genre}
+                  onChange={(e) => setGenre(e.target.value)}
+                  placeholder="Any"
+                  className="hw-input min-h-10 w-full px-3 text-sm"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="catalog-sort"
+                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                >
+                  Sort
+                </label>
+                <select
+                  id="catalog-sort"
+                  name="sort"
+                  value={sort}
+                  disabled={searchMode === "semantic"}
+                  onChange={(e) =>
+                    setSort(e.target.value as "discovery" | "playtime" | "patrons" | "newest")
+                  }
+                  className="hw-input min-h-10 w-full px-3 text-sm disabled:opacity-60"
+                >
+                  <option value="discovery">Top Ranked</option>
+                  <option value="playtime">Most Played</option>
+                  <option value="patrons">Most Backed</option>
+                  <option value="newest">Newest</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-[#d8d8cf] pt-2.5">
+              <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">Try:</span>
+              {ABSTRACT_PROMPT_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => {
+                    playKeyClick();
+                    setSearchMode("semantic");
+                    setQuery(preset);
+                  }}
+                  className="hw-btn-pill rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold"
+                >
+                  “{preset}”
+                </button>
+              ))}
+            </div>
+          </form>
+        </search>
+
+        {error ? (
+          <div
+            role="alert"
+            className="rounded-xl border border-[#d67a8a] bg-[#fde2e6] p-4 text-sm font-medium text-[#841426]"
+          >
+            {error}
+          </div>
+        ) : null}
+
+        {searchMode === "semantic" && query.trim().length > 0 ? (
+          semanticLoading ? (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="hw-plate h-64 animate-pulse" />
+              ))}
+            </div>
+          ) : !semanticResult || semanticResult.results.length === 0 ? (
+            <div className="hw-plate space-y-3 p-8 text-center">
+              <p className="text-sm font-medium text-[#45494f]">
+                No semantically similar games matched that description.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {semanticResult.expandedConcepts.length > 0 ? (
+                <div className="hw-lcd flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 font-mono text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-bold uppercase text-[#114429]">
+                      HYDE EXPANDED CONCEPTS:
+                    </span>
+                    {semanticResult.expandedConcepts.slice(0, 6).map((c) => (
+                      <span
+                        key={c}
+                        className="rounded border border-[#78a68a] bg-[#e7f3eb] px-2 py-0.5 text-[10px] font-bold uppercase text-[#112418]"
+                      >
+                        {c}
+                      </span>
+                    ))}
+                  </div>
+                  <span className="text-[10px] font-bold uppercase text-[#1f422c]">
+                    PROVIDER: {semanticResult.provider}
+                  </span>
+                </div>
+              ) : null}
+
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {semanticResult.results.map((hit) => (
+                  <article
+                    key={hit.project.id}
+                    className="hw-plate flex min-w-0 flex-col justify-between p-4"
+                  >
+                    <div className="min-w-0 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="rounded bg-[#25282c] px-2 py-0.5 font-mono text-[11px] font-bold text-[#ffd400]">
+                          {Math.round(hit.similarityScore * 100)}% MATCH
+                        </span>
+                        <span className="truncate font-mono text-[10px] font-bold uppercase text-[#4e5258]">
+                          {hit.project.engine} · {hit.project.language}
+                        </span>
+                      </div>
+
+                      <h3 className="truncate text-lg font-bold text-[#181a1d]">
+                        <Link
+                          href={`/projects/${encodeURIComponent(hit.project.slug)}`}
+                          onClick={() => {
+                            playKeyClick();
+                            void api
+                              .recordInteraction({
+                                projectSlug: hit.project.slug,
+                                eventType: "SEARCH_CLICK",
+                                context: { query: query.trim() },
+                              })
+                              .catch(() => undefined);
+                          }}
+                          className="hover:text-[#b83600]"
+                        >
+                          {hit.project.title}
+                        </Link>
+                      </h3>
+
+                      <p className="line-clamp-2 text-xs text-[#45494f]">
+                        {hit.project.description}
+                      </p>
+
+                      <div className="hw-well p-2.5 text-xs text-[#2d3138]">{hit.explanation}</div>
+
+                      {hit.matchedConcepts.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {hit.matchedConcepts.slice(0, 4).map((concept) => (
+                            <span
+                              key={concept}
+                              className="rounded border border-[#df9470] bg-[#fff3ec] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#8c2b00]"
+                            >
+                              {concept}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="mt-4 flex items-center justify-between gap-2 border-t border-[#c9c9c0] pt-3">
+                      <span className="font-mono text-[10px] text-[#4e5258]">
+                        Dense {(hit.signals.dense * 100).toFixed(0)}% · Lex{" "}
+                        {(hit.signals.lexical * 100).toFixed(0)}%
+                      </span>
+                      <Link
+                        href={`/projects/${encodeURIComponent(hit.project.slug)}`}
+                        onClick={() => {
+                          playKeyClick();
+                          void api
+                            .recordInteraction({
+                              projectSlug: hit.project.slug,
+                              eventType: "SEARCH_CLICK",
+                              context: { query: query.trim() },
+                            })
+                            .catch(() => undefined);
+                        }}
+                        className="hw-btn-orange inline-flex min-h-8 items-center rounded-md px-3 py-1 font-mono text-[11px] font-bold uppercase"
+                      >
+                        Open
+                      </Link>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </div>
+          )
+        ) : loading ? (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {[1, 2, 3, 4].map((i) => (
+              <div key={i} className="hw-plate h-80 animate-pulse" />
+            ))}
+          </div>
+        ) : projects.length === 0 ? (
+          <div className="hw-plate space-y-3 p-8 text-center">
+            <p className="text-sm font-medium text-[#45494f]">
+              {query || engine || language || genre
+                ? "No games match your filters."
+                : "No public games published yet."}
+            </p>
+            <div className="flex flex-wrap justify-center gap-2">
+              {query || engine || language || genre ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playKeyClick();
+                    setQuery("");
+                    setEngine("");
+                    setLanguage("");
+                    setGenre("");
+                    setSort("discovery");
+                  }}
+                  className="hw-btn-pill rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
+                >
+                  Reset Filters
+                </button>
+              ) : (
+                <Link
+                  href="/publish"
+                  className="hw-btn-orange rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
+                >
+                  Publish a Game
+                </Link>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {projects.map((project) => (
+              <ProjectCard key={project.id} project={project} />
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

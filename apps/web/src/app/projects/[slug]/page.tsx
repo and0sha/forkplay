@@ -1,0 +1,2485 @@
+"use client";
+
+import Link from "next/link";
+import { useParams, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  Bookmark,
+  Check,
+  ChevronDown,
+  Clock,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  Flag,
+  GitBranch,
+  GitFork,
+  Heart,
+  Lock,
+  LockOpen,
+  Plus,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  ThumbsUp,
+  Trophy,
+  Unlock,
+  Users,
+} from "lucide-react";
+import { useAccount, usePublicClient, useWriteContract } from "wagmi";
+import {
+  ZERO_ADDRESS,
+  computeOnChainProjectId,
+  listingAndCurationStakeAbi,
+  mockUsdcAbi,
+  parseUsdcToBaseUnits,
+  patronageVaultAbi,
+  previewPaymentBreakdownUsdc,
+  type AssetKind,
+  type MalwareReportCategory,
+  type PaymentRail,
+  type SemanticSearchResult,
+  type UnlockConditionType,
+  type VotingMode,
+} from "@forkplay/shared";
+import {
+  api,
+  type BountyListItem,
+  type FeatureProposalItem,
+  type PatronAccessRequestItem,
+  type ProjectDetailResponse,
+  type ProjectTier,
+  type ReleaseAssetItem,
+  type SplitPreviewResponse,
+} from "@/lib/api";
+import {
+  cn,
+  formatBps,
+  formatCountdown,
+  formatPlaytime,
+  formatRelativeDate,
+  formatReleaseKind,
+  formatUnlockStatus,
+  formatUsdc,
+  formatVotingMode,
+  getDiscoveryStatusMeta,
+  getTrustTierMeta,
+  shortenAddress,
+} from "@/lib/utils";
+import { playKeyClick } from "@/lib/sfx";
+import { DialogModal } from "@/components/DialogModal";
+import { GameCartridge, LcdReadout } from "@/components/HardwarePrimitives";
+import { useAuth } from "@/components/Providers";
+
+function ProjectHubInner() {
+  const params = useParams<{ slug: string }>();
+  const slug = decodeURIComponent(params.slug);
+  const searchParams = useSearchParams();
+  const refParam = searchParams.get("ref") || "";
+
+  const { user, contracts, features, openAuthModal, refreshChainBalances } = useAuth();
+  const { address: walletAddress } = useAccount();
+  const publicClient = usePublicClient();
+  const { writeContractAsync } = useWriteContract();
+
+  const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
+  const [proposals, setProposals] = useState<FeatureProposalItem[]>([]);
+  const [votedProposalIds, setVotedProposalIds] = useState<Set<string>>(new Set());
+  const [openBounties, setOpenBounties] = useState<BountyListItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [actionBusy, setActionBusy] = useState(false);
+
+  // Checkout modal state
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [checkoutMode, setCheckoutMode] = useState<"subscribe" | "donate">("subscribe");
+  const [selectedTier, setSelectedTier] = useState<ProjectTier | null>(null);
+  const [donateAmount, setDonateAmount] = useState("15");
+  const [paymentRail, setPaymentRail] = useState<PaymentRail>("USDC_ONCHAIN");
+  const [selectedCuratorId, setSelectedCuratorId] = useState<string>("");
+  const [splitPreview, setSplitPreview] = useState<SplitPreviewResponse | null>(null);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+
+  // Release access & Malware report
+  const [unlockedAsset, setUnlockedAsset] = useState<{
+    assetId: string;
+    url: string;
+    sha256: string | null;
+    accessToken?: string;
+  } | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [malwareOpen, setMalwareOpen] = useState(false);
+  const [malwareAssetId, setMalwareAssetId] = useState<string>("");
+  const [reportCategoryChoice, setReportCategoryChoice] = useState("Unsafe or suspicious build");
+  const [malwareReason, setMalwareReason] = useState("");
+  const [malwareEvidenceUrl, setMalwareEvidenceUrl] = useState("");
+  const [malwareBusy, setMalwareBusy] = useState(false);
+
+  // Creator management modals / forms
+  const [tierModalOpen, setTierModalOpen] = useState(false);
+  const [tierName, setTierName] = useState("");
+  const [tierDesc, setTierDesc] = useState("");
+  const [tierPrice, setTierPrice] = useState("10");
+  const [tierVoteWeight, setTierVoteWeight] = useState("2");
+
+  const [releaseModalOpen, setReleaseModalOpen] = useState(false);
+  const [relVersion, setRelVersion] = useState("");
+  const [relTitle, setRelTitle] = useState("");
+  const [relKind, setRelKind] = useState<AssetKind>("BUILD_BINARY");
+  const [relUrl, setRelUrl] = useState("");
+  const [relSha256, setRelSha256] = useState("");
+  const [relGated, setRelGated] = useState(true);
+  const [relUnlockType, setRelUnlockType] = useState<UnlockConditionType>("TIME");
+  const [relUnlockAt, setRelUnlockAt] = useState("");
+  const [relFundingGoal, setRelFundingGoal] = useState("100");
+  const [relBranch, setRelBranch] = useState("");
+
+  // Patron Access Request
+  const [patronGithub, setPatronGithub] = useState("");
+  const [patronAccessBusy, setPatronAccessBusy] = useState(false);
+  const [localAccessRequests, setLocalAccessRequests] = useState<PatronAccessRequestItem[]>([]);
+
+  // Proposals
+  const [proposalTitle, setProposalTitle] = useState("");
+  const [proposalDesc, setProposalDesc] = useState("");
+  const [proposalMode, setProposalMode] = useState<VotingMode>("ONE_PATRON_ONE_VOTE");
+  const [proposalBusy, setProposalBusy] = useState(false);
+
+  // Playtime Telemetry live demo (inside collapsible Developer / SDK panel)
+  const [playSessionToken, setPlaySessionToken] = useState<string | null>(null);
+  const [telemetryStatus, setTelemetryStatus] = useState<{
+    durationSeconds: number;
+    verified: boolean;
+    sybilScore: number;
+    projectVerifiedPlaytimeSeconds: number;
+    discoveryScore: number;
+  } | null>(null);
+  const [telemetryBusy, setTelemetryBusy] = useState(false);
+  const [similarProjects, setSimilarProjects] = useState<SemanticSearchResult[]>([]);
+  const [liked, setLiked] = useState(false);
+  const [bookmarked, setBookmarked] = useState(false);
+  const [interactionBusy, setInteractionBusy] = useState(false);
+  const viewRecordedSlugRef = useRef<string | null>(null);
+  const curatorInitRef = useRef(false);
+  const patronGithubInitRef = useRef(false);
+
+  useEffect(() => {
+    curatorInitRef.current = false;
+    setLiked(false);
+    setBookmarked(false);
+  }, [slug]);
+
+  useEffect(() => {
+    document.title = detail ? `${detail.project.title} — ForkPlay` : "Project Hub — ForkPlay";
+  }, [detail]);
+
+  const loadProject = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [data, propsRes, bountiesRes, similarRes] = await Promise.all([
+        api.getProject(slug),
+        api.listProposals(slug).catch(() => ({ proposals: [], votedProposalIds: [] })),
+        api.listBounties({ projectSlug: slug, status: "OPEN" }).catch(() => [] as BountyListItem[]),
+        api.getSimilarProjects(slug, 4).catch(() => ({ anchorSlug: slug, results: [] })),
+      ]);
+      setDetail(data);
+      setProposals(propsRes.proposals);
+      setVotedProposalIds(new Set(propsRes.votedProposalIds));
+      setOpenBounties(bountiesRes);
+      setSimilarProjects(similarRes.results ?? []);
+
+      if (data.project.discoveryStatus === "PUBLIC" && viewRecordedSlugRef.current !== slug) {
+        viewRecordedSlugRef.current = slug;
+        void api.recordInteraction({ projectSlug: slug, eventType: "VIEW" }).catch(() => undefined);
+      }
+      if (!curatorInitRef.current) {
+        curatorInitRef.current = true;
+        // Never auto-select a curator unless explicitly passed via ?ref= query parameter
+        if (refParam) {
+          const matching = data.curatorEntries?.find(
+            (c) => c.status === "ACTIVE" && (c.curatorId === refParam || c.list?.slug === refParam),
+          );
+          setSelectedCuratorId(matching?.curatorId ?? "");
+        } else {
+          setSelectedCuratorId("");
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load project");
+    } finally {
+      setLoading(false);
+    }
+  }, [slug, refParam]);
+
+  useEffect(() => {
+    void loadProject();
+  }, [loadProject]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (user?.githubLogin && !patronGithubInitRef.current) {
+      patronGithubInitRef.current = true;
+      setPatronGithub((prev) => prev || user.githubLogin || "");
+    }
+  }, [user?.githubLogin]);
+
+  const fiatAvailable = features.fiatCheckoutEnabled || features.devAuthEnabled;
+  const tributeAvailable = Boolean(
+    features.tributeConfigured ||
+    features.devAuthEnabled ||
+    detail?.creatorProfile?.tributeUrl ||
+    detail?.creatorProfile?.tributeDonateUrl,
+  );
+  useEffect(() => {
+    if (!fiatAvailable && paymentRail === "FIAT_ADAPTER") {
+      setPaymentRail("USDC_ONCHAIN");
+    }
+    if (!tributeAvailable && paymentRail === "TELEGRAM_TRIBUTE") {
+      setPaymentRail("USDC_ONCHAIN");
+    }
+  }, [fiatAvailable, tributeAvailable, paymentRail]);
+
+  const activeAmountUsdc = useMemo(() => {
+    if (checkoutMode === "subscribe" && selectedTier) {
+      return selectedTier.priceUsdc;
+    }
+    return donateAmount;
+  }, [checkoutMode, selectedTier, donateAmount]);
+
+  const selectedCuratorEntry = useMemo(() => {
+    if (!detail?.curatorEntries || !selectedCuratorId) return null;
+    return (
+      detail.curatorEntries.find(
+        (c) => c.curatorId === selectedCuratorId && c.status === "ACTIVE",
+      ) ?? null
+    );
+  }, [detail?.curatorEntries, selectedCuratorId]);
+
+  useEffect(() => {
+    if (!checkoutOpen || !detail) return;
+    const numeric = Number.parseFloat(activeAmountUsdc);
+    if (!Number.isFinite(numeric) || numeric <= 0) return;
+
+    let cancelled = false;
+    const loadPreview = async () => {
+      try {
+        const preview = await api.splitPreview(
+          slug,
+          activeAmountUsdc,
+          selectedCuratorEntry?.curatorId || undefined,
+        );
+        if (!cancelled) setSplitPreview(preview);
+      } catch {
+        const recipients = detail.splitConfig?.recipients ?? detail.splitRecipients ?? [];
+        if (recipients.length > 0 && !cancelled) {
+          const validSplits = recipients
+            .map((r) => {
+              const addr = r.recipient ?? r.recipientAddress;
+              const pid = r.projectId ?? r.recipientProjectId;
+              if (!addr) return null;
+              return {
+                recipient: addr as `0x${string}`,
+                bps: r.bps,
+                role: r.role,
+                depthFromChild: r.depthFromChild,
+                ...(pid ? { projectId: pid } : {}),
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => x !== null);
+          if (validSplits.length > 0) {
+            const calc = previewPaymentBreakdownUsdc({
+              flattenedSplits: validSplits,
+              amountUsdc: activeAmountUsdc,
+              curator: selectedCuratorEntry?.curator?.walletAddress ?? undefined,
+              curatorBps: selectedCuratorEntry?.curatorSplitBps ?? 0,
+            });
+            setSplitPreview({
+              amountUsdc: calc.totalAmountUsdc,
+              netAmountUsdc: calc.netAmountUsdc,
+              curatorEntry: calc.curatorEntry
+                ? {
+                    recipient: calc.curatorEntry.recipient,
+                    role: calc.curatorEntry.role,
+                    bps: calc.curatorEntry.bps,
+                    amountUsdc: calc.curatorEntry.amountUsdc,
+                  }
+                : null,
+              entries: calc.entries.map((e) => ({
+                recipient: e.recipient,
+                role: e.role,
+                bps: e.bps,
+                amountUsdc: e.amountUsdc,
+                projectId: e.projectId,
+              })),
+            });
+          }
+        }
+      }
+    };
+    void loadPreview();
+    return () => {
+      cancelled = true;
+    };
+  }, [checkoutOpen, detail, slug, activeAmountUsdc, selectedCuratorEntry]);
+
+  async function copyText(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 2000);
+    } catch {
+      setFeedback("Clipboard copy failed; select and copy manually.");
+    }
+  }
+
+  function openSubscribeModal(tier: ProjectTier) {
+    setCheckoutMode("subscribe");
+    setSelectedTier(tier);
+    setCheckoutError(null);
+    setCheckoutOpen(true);
+  }
+
+  function openDonateModal() {
+    setCheckoutMode("donate");
+    setSelectedTier(null);
+    setCheckoutError(null);
+    setCheckoutOpen(true);
+  }
+
+  async function handleCheckoutSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!detail) return;
+    setCheckoutBusy(true);
+    setCheckoutError(null);
+    setFeedback(null);
+
+    try {
+      if (paymentRail === "USDC_ONCHAIN") {
+        if (!walletAddress || !publicClient) {
+          throw new Error(
+            "Connect your Web3 wallet in Account settings to pay on-chain with USDC.",
+          );
+        }
+        const amountUnits = parseUsdcToBaseUnits(activeAmountUsdc);
+        const onChainId =
+          (detail.project.onChainProjectId as `0x${string}` | null) ||
+          computeOnChainProjectId(detail.project.slug);
+
+        const currentAllowance = (await publicClient.readContract({
+          address: contracts.mockUsdc,
+          abi: mockUsdcAbi,
+          functionName: "allowance",
+          args: [walletAddress, contracts.patronageVault],
+        })) as bigint;
+
+        if (currentAllowance < amountUnits) {
+          const approveHash = await writeContractAsync({
+            address: contracts.mockUsdc,
+            abi: mockUsdcAbi,
+            functionName: "approve",
+            args: [contracts.patronageVault, amountUnits],
+          });
+          await publicClient.waitForTransactionReceipt({ hash: approveHash });
+        }
+
+        const curatorAddr = (selectedCuratorEntry?.curator?.walletAddress ||
+          ZERO_ADDRESS) as `0x${string}`;
+        const curatorBps = selectedCuratorEntry?.curator?.walletAddress
+          ? selectedCuratorEntry.curatorSplitBps
+          : 0;
+
+        let txHash: `0x${string}`;
+        if (checkoutMode === "subscribe" && selectedTier) {
+          const durationSec = BigInt(selectedTier.billingPeriodDays * 86400);
+          txHash = await writeContractAsync({
+            address: contracts.patronageVault,
+            abi: patronageVaultAbi,
+            functionName: "subscribe",
+            args: [
+              onChainId,
+              BigInt(Math.max(1, selectedTier.sortOrder + 1)),
+              amountUnits,
+              durationSec,
+              curatorAddr,
+              curatorBps,
+            ],
+          });
+          await publicClient.waitForTransactionReceipt({ hash: txHash });
+          await api.subscribe(slug, {
+            tierId: selectedTier.id,
+            paymentRail: "USDC_ONCHAIN",
+            txHash,
+            ...(selectedCuratorEntry ? { curatorRefId: selectedCuratorEntry.curatorId } : {}),
+          });
+          setFeedback(`Subscribed to ${selectedTier.name} on-chain!`);
+        } else {
+          txHash = await writeContractAsync({
+            address: contracts.patronageVault,
+            abi: patronageVaultAbi,
+            functionName: "donate",
+            args: [onChainId, amountUnits, curatorAddr, curatorBps],
+          });
+          await publicClient.waitForTransactionReceipt({ hash: txHash });
+          await api.donate(slug, {
+            paymentRail: "USDC_ONCHAIN",
+            amountUsdc: activeAmountUsdc,
+            txHash,
+            ...(selectedCuratorEntry ? { curatorRefId: selectedCuratorEntry.curatorId } : {}),
+          });
+          setFeedback(`Donated ${formatUsdc(activeAmountUsdc)} on-chain!`);
+        }
+        refreshChainBalances();
+      } else {
+        // Real server-issued Checkout Session flow (Card or Telegram Tribute)
+        const provider = paymentRail === "TELEGRAM_TRIBUTE" ? "TELEGRAM_TRIBUTE" : "FIAT_ADAPTER";
+        const session = await api.createCheckoutSession(slug, {
+          kind: checkoutMode === "subscribe" ? "SUBSCRIPTION" : "DONATION",
+          provider,
+          ...(checkoutMode === "subscribe" && selectedTier
+            ? { tierId: selectedTier.id }
+            : { amountUsdc: activeAmountUsdc }),
+          ...(selectedCuratorEntry ? { curatorRefId: selectedCuratorEntry.curatorId } : {}),
+        });
+
+        if (paymentRail === "TELEGRAM_TRIBUTE" && !features.devAuthEnabled) {
+          window.open(session.checkoutUrl, "_blank", "noopener,noreferrer");
+          setFeedback("Opened Telegram @tribute. Subscription activates after confirmation.");
+          setCheckoutOpen(false);
+          return;
+        }
+
+        if (features.devAuthEnabled) {
+          await api.completeMockCheckout(session.externalPaymentId);
+        }
+
+        const railLabel = paymentRail === "TELEGRAM_TRIBUTE" ? " via Tribute" : "";
+        if (checkoutMode === "subscribe" && selectedTier) {
+          await api.subscribe(slug, {
+            tierId: selectedTier.id,
+            paymentRail,
+            externalPaymentId: session.externalPaymentId,
+            ...(selectedCuratorEntry ? { curatorRefId: selectedCuratorEntry.curatorId } : {}),
+          });
+          setFeedback(`Subscribed to ${selectedTier.name}${railLabel}!`);
+        } else {
+          await api.donate(slug, {
+            paymentRail,
+            amountUsdc: activeAmountUsdc,
+            externalPaymentId: session.externalPaymentId,
+            ...(selectedCuratorEntry ? { curatorRefId: selectedCuratorEntry.curatorId } : {}),
+          });
+          setFeedback(`Donated ${formatUsdc(activeAmountUsdc)}${railLabel}!`);
+        }
+      }
+      setCheckoutOpen(false);
+      await loadProject();
+    } catch (err) {
+      setCheckoutError(err instanceof Error ? err.message : "Payment failed");
+    } finally {
+      setCheckoutBusy(false);
+    }
+  }
+
+  async function handleReleaseListingBond() {
+    if (!detail) return;
+    setActionBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      let txHash: `0x${string}` | undefined;
+      if (!user?.isModerator && walletAddress && publicClient) {
+        const onChainId =
+          (detail.project.onChainProjectId as `0x${string}` | null) ||
+          computeOnChainProjectId(detail.project.slug);
+        txHash = await writeContractAsync({
+          address: contracts.listingAndCurationStake,
+          abi: listingAndCurationStakeAbi,
+          functionName: "releaseListingBond",
+          args: [onChainId],
+        });
+        await publicClient.waitForTransactionReceipt({ hash: txHash });
+        refreshChainBalances();
+      }
+      await api.releaseListingBond(slug, txHash);
+      setFeedback("Listing bond released back to depositor.");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to release listing bond");
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleUnfreezeProject() {
+    setActionBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await api.unfreezeProject(slug, {
+        resolution: "Safety review cleared by moderator",
+        targetStatus: "PUBLIC",
+        dismissReports: true,
+      });
+      setFeedback("Project unfrozen and restored to Public discovery.");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to unfreeze project");
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleAccessRelease(asset: ReleaseAssetItem) {
+    setFeedback(null);
+    setError(null);
+    try {
+      const res = await api.accessRelease(asset.id);
+      if (!res.url) {
+        throw new Error("Release URL is unavailable (gated or frozen).");
+      }
+      setUnlockedAsset({
+        assetId: asset.id,
+        url: res.url,
+        sha256: res.sha256,
+        accessToken: res.accessToken,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Access denied for this release");
+    }
+  }
+
+  async function handleUnlockCheck() {
+    setFeedback(null);
+    try {
+      const res = await api.triggerUnlockCheck(slug);
+      setFeedback(`Unlock evaluation complete (${res.unlockedCount} newly unlocked).`);
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unlock check failed");
+    }
+  }
+
+  async function handleRequestPatronAccess(e: React.FormEvent) {
+    e.preventDefault();
+    if (!patronGithub.trim()) return;
+    setPatronAccessBusy(true);
+    setError(null);
+    try {
+      const res = await api.requestPatronAccess(slug, patronGithub.trim());
+      const reqItem = res.accessRequest ?? res.request;
+      if (reqItem) {
+        setLocalAccessRequests((prev) => [reqItem, ...prev.filter((r) => r.id !== reqItem.id)]);
+      }
+      setFeedback(`Submitted GitHub collaborator access request for @${patronGithub.trim()}.`);
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to submit access request");
+    } finally {
+      setPatronAccessBusy(false);
+    }
+  }
+
+  async function handleApproveOrRevokeAccess(requestId: string, action: "approve" | "revoke") {
+    setError(null);
+    try {
+      const res =
+        action === "approve"
+          ? await api.approvePatronAccess(slug, requestId)
+          : await api.revokePatronAccess(slug, requestId);
+      const reqItem = res.accessRequest ?? res.request;
+      if (reqItem) {
+        setLocalAccessRequests((prev) => [reqItem, ...prev.filter((r) => r.id !== reqItem.id)]);
+      }
+      setFeedback(
+        action === "approve" ? "Approved patron GitHub access." : "Revoked patron GitHub access.",
+      );
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update patron access");
+    }
+  }
+
+  async function handleMalwareSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setMalwareBusy(true);
+    setError(null);
+    try {
+      const category: MalwareReportCategory =
+        reportCategoryChoice === "Broken download or checksum mismatch"
+          ? "BROKEN_DOWNLOAD"
+          : "MALWARE";
+
+      const res = await api.reportMalware(slug, {
+        ...(malwareAssetId ? { assetId: malwareAssetId } : {}),
+        category,
+        reason: `[${reportCategoryChoice}] ${malwareReason.trim()}`,
+        ...(malwareEvidenceUrl.trim() ? { evidenceUrl: malwareEvidenceUrl.trim() } : {}),
+      });
+      setMalwareOpen(false);
+      setMalwareReason("");
+      setMalwareEvidenceUrl("");
+      setFeedback(
+        res.frozen
+          ? "Report submitted — downloads have been paused pending safety review."
+          : category === "BROKEN_DOWNLOAD"
+            ? "Broken download reported to the creator."
+            : "Report submitted for safety review.",
+      );
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to submit report");
+    } finally {
+      setMalwareBusy(false);
+    }
+  }
+
+  async function handleCreateTier(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    try {
+      await api.upsertTier(slug, {
+        name: tierName,
+        description: tierDesc,
+        priceUsdc: tierPrice,
+        billingPeriodDays: 30,
+        voteWeight: Number.parseInt(tierVoteWeight, 10) || 1,
+        grantsPrivateBranch: true,
+        grantsGatedBuilds: true,
+        sortOrder: detail?.tiers.length ?? 0,
+        isActive: true,
+      });
+      setTierModalOpen(false);
+      setTierName("");
+      setTierDesc("");
+      setFeedback("Patronage tier created.");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create tier");
+    }
+  }
+
+  async function handleCreateRelease(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    try {
+      await api.createRelease(slug, {
+        versionTag: relVersion,
+        title: relTitle,
+        kind: relKind,
+        url: relUrl,
+        ...(relSha256.trim() ? { sha256: relSha256.trim() } : {}),
+        isGated: relGated,
+        unlockConditionType: relUnlockType,
+        ...(relUnlockType === "TIME" && relUnlockAt
+          ? { unlockAt: new Date(relUnlockAt).toISOString() }
+          : {}),
+        ...(relUnlockType === "FUNDING_GOAL" && relFundingGoal
+          ? { fundingGoalUsdc: relFundingGoal }
+          : {}),
+        ...(relBranch.trim() ? { githubBranch: relBranch.trim() } : {}),
+      });
+      setReleaseModalOpen(false);
+      setRelVersion("");
+      setRelTitle("");
+      setRelUrl("");
+      setRelSha256("");
+      setRelBranch("");
+      setFeedback("Release asset published with link-safety & checksum verification.");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create release");
+    }
+  }
+
+  async function handleCreateProposal(e: React.FormEvent) {
+    e.preventDefault();
+    setProposalBusy(true);
+    setError(null);
+    try {
+      await api.createProposal(slug, {
+        title: proposalTitle,
+        description: proposalDesc,
+        votingMode: proposalMode,
+      });
+      setProposalTitle("");
+      setProposalDesc("");
+      setFeedback("Roadmap proposal created.");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create proposal");
+    } finally {
+      setProposalBusy(false);
+    }
+  }
+
+  async function handleVote(proposalId: string) {
+    setError(null);
+    try {
+      await api.voteProposal(proposalId, true);
+      setFeedback("Vote recorded!");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Vote failed (active patronage required)");
+    }
+  }
+
+  async function handleToggleInteraction(eventType: "LIKE" | "BOOKMARK") {
+    if (!detail || detail.project.discoveryStatus !== "PUBLIC") return;
+    setInteractionBusy(true);
+    try {
+      const nextActive = eventType === "LIKE" ? !liked : !bookmarked;
+      const res = await api.recordInteraction({
+        projectSlug: slug,
+        eventType,
+        active: nextActive,
+      });
+      const finalActive = res.active ?? nextActive;
+      if (eventType === "LIKE") {
+        setLiked(finalActive);
+        setFeedback(
+          finalActive
+            ? `Liked ${detail.project.title} — recommendations updated.`
+            : `Removed like from ${detail.project.title}.`,
+        );
+      } else {
+        setBookmarked(finalActive);
+        setFeedback(
+          finalActive
+            ? `Bookmarked ${detail.project.title}.`
+            : `Removed bookmark from ${detail.project.title}.`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to record reaction");
+    } finally {
+      setInteractionBusy(false);
+    }
+  }
+
+  async function handleStartPlaySession() {
+    setTelemetryBusy(true);
+    setError(null);
+    try {
+      const res = await api.startPlaytimeSession(slug);
+      setPlaySessionToken(res.sessionToken);
+      setFeedback("Playtime telemetry session started.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to start telemetry session");
+    } finally {
+      setTelemetryBusy(false);
+    }
+  }
+
+  async function handleSendHeartbeat() {
+    if (!playSessionToken) return;
+    setTelemetryBusy(true);
+    setError(null);
+    try {
+      const res = await api.heartbeatPlaytime(playSessionToken);
+      setTelemetryStatus(res);
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Heartbeat failed");
+    } finally {
+      setTelemetryBusy(false);
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="space-y-4">
+        <div className="hw-plate h-44 animate-pulse" />
+        <div className="hw-plate h-96 animate-pulse" />
+      </div>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <div className="rounded-xl border border-[#d67a8a] bg-[#fde2e6] p-6 text-[#841426]">
+        <h1 className="text-xl font-bold">Project Unavailable</h1>
+        <p className="mt-2 text-sm">{error || "Project could not be loaded."}</p>
+        <Link
+          href="/"
+          className="mt-4 inline-block font-mono text-xs font-bold uppercase text-[#b83600]"
+        >
+          ← Back to Discovery
+        </Link>
+      </div>
+    );
+  }
+
+  const { project, creator, tiers, releases } = detail;
+  const splitRecipients = detail.splitConfig?.recipients ?? detail.splitRecipients ?? [];
+  const statusMeta = getDiscoveryStatusMeta(project.discoveryStatus);
+  const isFrozenOrBanned =
+    project.discoveryStatus === "FROZEN" || project.discoveryStatus === "BANNED";
+  const isCreator = Boolean(user && user.id === project.creatorId);
+  const isPatron = Boolean(
+    detail.viewerContext?.isActivePatron ?? detail.viewerContext?.hasActiveSubscription,
+  );
+
+  // Separate Step 1 (protocol fee / curator referral) and Step 2 (net split entries summing to 100%)
+  const netSplitEntries = splitPreview
+    ? splitPreview.entries.filter((e) => e.role !== "CURATOR_POOL")
+    : [];
+
+  const sdkSnippet = `// Embeddable ForkPlay Playtime Telemetry SDK
+const start = await fetch('/api/telemetry/sessions/start', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ projectSlug: '${project.slug}', clientVersion: '1.0.0' })
+}).then(r => r.json());
+
+setInterval(() => {
+  fetch('/api/telemetry/sessions/heartbeat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionToken: start.sessionToken })
+  });
+}, start.heartbeatIntervalSeconds * 1000);`;
+
+  return (
+    <div className="space-y-6">
+      {isFrozenOrBanned ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[#b81d35] bg-[#fde2e6] p-4 text-[#841426]"
+        >
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-[#b81d35]" aria-hidden="true" />
+            <div>
+              <h2 className="font-bold text-[#841426]">
+                Security Hold: Project Status is {project.discoveryStatus}
+              </h2>
+              <p className="mt-1 text-sm text-[#781424]">
+                Release downloads and asset access have been temporarily paused pending safety
+                review or moderation action. Inspect{" "}
+                <Link href="/governance/provenance" className="font-semibold underline">
+                  Provenance &amp; Moderation Queue
+                </Link>{" "}
+                for details.
+              </p>
+            </div>
+          </div>
+          {project.discoveryStatus === "FROZEN" && user?.isModerator ? (
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => void handleUnfreezeProject()}
+              className="hw-btn-yellow inline-flex min-h-9 items-center rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+            >
+              {actionBusy ? "Unfreezing…" : "Unfreeze"}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {error ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-[#d67a8a] bg-[#fde2e6] px-4 py-3 text-sm font-medium text-[#841426]"
+        >
+          {error}
+        </div>
+      ) : null}
+
+      {feedback ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="hw-lcd px-4 py-3 text-sm font-semibold text-[#112418]"
+        >
+          {feedback}
+        </div>
+      ) : null}
+
+      {/* Header Hardware Module */}
+      <section className="hw-plate p-5 sm:p-6">
+        <span className="hw-rivet pointer-events-none left-2.5 top-2.5" aria-hidden="true" />
+        <span className="hw-rivet pointer-events-none right-2.5 top-2.5" aria-hidden="true" />
+        <span className="hw-rivet pointer-events-none bottom-2.5 left-2.5" aria-hidden="true" />
+        <span className="hw-rivet pointer-events-none bottom-2.5 right-2.5" aria-hidden="true" />
+
+        <div className="flex flex-col gap-6 lg:flex-row lg:items-start">
+          {/* Molded Cartridge Showcase */}
+          <div className="hw-cartridge-bay w-full shrink-0 p-3 sm:w-56">
+            <GameCartridge
+              slug={project.slug}
+              title={project.title}
+              engine={project.engine}
+              language={project.language}
+              active
+            />
+          </div>
+
+          <div className="flex min-w-0 flex-1 flex-col justify-between gap-5">
+            <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
+              <div className="min-w-0 space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={cn(
+                      "rounded border px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase",
+                      statusMeta.className,
+                    )}
+                  >
+                    {statusMeta.label}
+                  </span>
+                  {detail.parentFork?.edge ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-[#df9470] bg-[#ffe5d6] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#8c2b00]">
+                      <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
+                      Fork of{" "}
+                      {detail.parentFork.project?.title ||
+                        detail.parentFork.project?.slug ||
+                        "Upstream"}{" "}
+                      ({formatBps(detail.parentFork.edge.upstreamBps)} upstream)
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded border border-[#78a68a] bg-[#d4e8da] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#114429]">
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      Original
+                    </span>
+                  )}
+                  {project.timeDelayedEnabled ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-[#c9a32a] bg-[#fff1b8] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#5c3d00]">
+                      <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                      Timed Source
+                    </span>
+                  ) : null}
+                </div>
+
+                <h1 className="text-3xl font-bold tracking-tight text-[#181a1d]">
+                  {project.title}
+                </h1>
+                <p className="max-w-2xl text-sm leading-relaxed text-[#45494f]">
+                  {project.description}
+                </p>
+
+                {creator ? (
+                  <div className="flex flex-wrap items-center gap-4 font-mono text-xs text-[#45494f]">
+                    <Link
+                      href={`/creators/${encodeURIComponent(creator.githubLogin || creator.id)}`}
+                      className="font-bold text-[#b83600] hover:underline"
+                    >
+                      {creator.displayName} ({shortenAddress(creator.walletAddress)})
+                    </Link>
+                    <span>
+                      {project.githubOwner}/{project.githubRepo}
+                    </span>
+                    <span>Min Split: {formatBps(project.defaultMinUpstreamBps)}</span>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap gap-2">
+                <Link
+                  href={`/projects/${encodeURIComponent(slug)}/forks`}
+                  onClick={playKeyClick}
+                  className="hw-btn-orange inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+                >
+                  <GitFork className="h-4 w-4" aria-hidden="true" />
+                  Forks
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playKeyClick();
+                    openDonateModal();
+                  }}
+                  className="hw-btn-dark inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+                >
+                  <Heart className="h-4 w-4 text-[#ff681a]" aria-hidden="true" />
+                  Donate
+                </button>
+                <Link
+                  href={`/wallet?to=${encodeURIComponent(creator?.telegramUsername || creator?.githubLogin || creator?.id || "")}&project=${encodeURIComponent(slug)}`}
+                  onClick={playKeyClick}
+                  className="hw-btn-yellow inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  @wallet
+                </Link>
+                {detail.creatorProfile?.tributeUrl || detail.creatorProfile?.tributeDonateUrl ? (
+                  <a
+                    href={
+                      detail.creatorProfile.tributeDonateUrl || detail.creatorProfile.tributeUrl!
+                    }
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={playKeyClick}
+                    className="hw-btn-pill inline-flex min-h-10 items-center gap-1 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+                  >
+                    Tribute
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                ) : null}
+                {project.discoveryStatus === "PUBLIC" ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={interactionBusy}
+                      aria-pressed={liked}
+                      onClick={() => {
+                        playKeyClick();
+                        void handleToggleInteraction("LIKE");
+                      }}
+                      className={cn(
+                        "inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase",
+                        liked
+                          ? "border border-[#78a68a] bg-[#d4e8da] text-[#114429]"
+                          : "hw-btn-pill",
+                      )}
+                    >
+                      <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      {liked ? "Liked" : "Like"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={interactionBusy}
+                      aria-pressed={bookmarked}
+                      onClick={() => {
+                        playKeyClick();
+                        void handleToggleInteraction("BOOKMARK");
+                      }}
+                      className={cn(
+                        "inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase",
+                        bookmarked
+                          ? "border border-[#7cb0c4] bg-[#d7edf5] text-[#094359]"
+                          : "hw-btn-pill",
+                      )}
+                    >
+                      <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
+                      {bookmarked ? "Saved" : "Save"}
+                    </button>
+                  </>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    playKeyClick();
+                    setMalwareAssetId("");
+                    setMalwareOpen(true);
+                  }}
+                  className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#45494f] hover:text-[#181a1d]"
+                >
+                  <Flag className="h-3.5 w-3.5" aria-hidden="true" />
+                  Report
+                </button>
+                {project.listingBondStatus === "BONDED" && (isCreator || user?.isModerator) ? (
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => void handleReleaseListingBond()}
+                    className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#0b6b49]"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    {actionBusy ? "Releasing…" : "Release Bond"}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {/* Key LCD Stats */}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <LcdReadout label="RAISED" value={formatUsdc(project.totalRaisedUsdc)} />
+              <LcdReadout label="PATRONS" value={String(project.activePatronsCount)} />
+              <LcdReadout
+                label="PLAYTIME"
+                value={formatPlaytime(project.verifiedPlaytimeSeconds)}
+              />
+              <LcdReadout
+                label="RETENTION"
+                value={`${Math.round(project.retentionD1 * 100)}% / ${Math.round(project.retentionD7 * 100)}%`}
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Main 2-column content */}
+      <div className="grid gap-6 lg:grid-cols-3">
+        {/* Left 2 columns */}
+        <div className="min-w-0 space-y-6 lg:col-span-2">
+          {/* Patronage Tiers */}
+          <section className="hw-plate p-5">
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
+                <Users className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                Tiers
+              </h2>
+              <div className="flex items-center gap-2">
+                {detail.creatorProfile?.tributeUrl ? (
+                  <a
+                    href={detail.creatorProfile.tributeUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="hw-btn-pill inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold uppercase"
+                  >
+                    Tribute
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                ) : null}
+                {isCreator ? (
+                  <button
+                    type="button"
+                    onClick={() => setTierModalOpen(true)}
+                    className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                    Add Tier
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {tiers.length === 0 ? (
+              <p className="mt-3 text-sm text-[#45494f]">
+                No monthly patronage tiers configured yet. Use Donate above to support this game.
+              </p>
+            ) : (
+              <div
+                className={cn(
+                  "mt-4 grid gap-3",
+                  tiers.length === 1 ? "grid-cols-1" : "sm:grid-cols-2",
+                )}
+              >
+                {tiers.map((tier) => (
+                  <div
+                    key={tier.id}
+                    className="flex flex-col justify-between rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-bold text-[#181a1d]">{tier.name}</h3>
+                        <span className="font-mono text-base font-bold text-[#0b6b49]">
+                          {formatUsdc(tier.priceUsdc)}
+                          <span className="text-xs font-normal text-[#45494f]">
+                            /{tier.billingPeriodDays}d
+                          </span>
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-xs text-[#45494f]">{tier.description}</p>
+                      <div className="mt-3 flex flex-wrap gap-1.5 font-mono text-[10px] font-bold uppercase">
+                        <span className="rounded border border-[#7cb0c4] bg-[#d7edf5] px-2 py-0.5 text-[#094359]">
+                          {tier.voteWeight}x Vote
+                        </span>
+                        {tier.grantsGatedBuilds ? (
+                          <span className="rounded border border-[#78a68a] bg-[#d4e8da] px-2 py-0.5 text-[#114429]">
+                            Early Builds
+                          </span>
+                        ) : null}
+                        {tier.grantsPrivateBranch ? (
+                          <span className="rounded border border-[#c9a32a] bg-[#fff1b8] px-2 py-0.5 text-[#5c3d00]">
+                            Dev Branch
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playKeyClick();
+                        openSubscribeModal(tier);
+                      }}
+                      className="hw-btn-orange mt-4 inline-flex min-h-10 w-full items-center justify-center rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+                    >
+                      {isPatron ? "Extend" : "Subscribe"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Safe Release Downloads & Time-Delayed Open Source */}
+          <section className="hw-plate p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
+                <ShieldCheck className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
+                Releases
+              </h2>
+              <div className="flex flex-wrap gap-2">
+                {isCreator || user?.isModerator ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playKeyClick();
+                      void handleUnlockCheck();
+                    }}
+                    className="hw-btn-yellow inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
+                  >
+                    <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
+                    Check Unlocks
+                  </button>
+                ) : null}
+                {isCreator ? (
+                  <button
+                    type="button"
+                    onClick={() => setReleaseModalOpen(true)}
+                    className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                    Add Release
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {unlockedAsset ? (
+              <div className="hw-lcd mt-4 p-4 text-xs">
+                <div className="font-mono font-bold uppercase text-[#114429]">
+                  Authorized Download Ready
+                </div>
+                <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[#181a1d]">
+                  <a
+                    href={unlockedAsset.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 break-all font-bold text-[#0b5e7a] underline"
+                  >
+                    {unlockedAsset.url}
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  </a>
+                </div>
+                {unlockedAsset.sha256 ? (
+                  <div className="mt-1 break-all font-mono text-[#1f422c]">
+                    SHA-256: {unlockedAsset.sha256}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {releases.length === 0 ? (
+              <p className="mt-3 text-sm text-[#45494f]">No release builds uploaded yet.</p>
+            ) : (
+              <div className="mt-4 space-y-3">
+                {releases.map((asset) => {
+                  const trustMeta = getTrustTierMeta(asset.trustTier);
+                  const goalNum = asset.fundingGoalUsdc
+                    ? Number.parseFloat(asset.fundingGoalUsdc)
+                    : 0;
+                  const raisedNum = Number.parseFloat(project.totalRaisedUsdc || "0");
+                  const pct =
+                    goalNum > 0 ? Math.min(100, Math.round((raisedNum / goalNum) * 100)) : 0;
+
+                  return (
+                    <div
+                      key={asset.id}
+                      className="rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-4"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded bg-[#25282c] px-2 py-0.5 font-mono text-xs font-bold text-[#ffd400]">
+                              {asset.versionTag}
+                            </span>
+                            <h3 className="font-bold text-[#181a1d]">{asset.title}</h3>
+                            <span
+                              className={cn(
+                                "rounded border px-2 py-0.5 font-mono text-[10px] font-bold uppercase",
+                                trustMeta.className,
+                              )}
+                            >
+                              {trustMeta.label}
+                            </span>
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] font-bold uppercase",
+                                asset.unlockStatus === "PUBLIC_FORKABLE"
+                                  ? "border-[#78a68a] bg-[#d4e8da] text-[#114429]"
+                                  : "border-[#c9a32a] bg-[#fff1b8] text-[#5c3d00]",
+                              )}
+                            >
+                              {asset.unlockStatus === "PUBLIC_FORKABLE" ? (
+                                <LockOpen className="h-3 w-3" aria-hidden="true" />
+                              ) : (
+                                <Lock className="h-3 w-3" aria-hidden="true" />
+                              )}
+                              {formatUnlockStatus(asset.unlockStatus)}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-[#45494f]">
+                            <span>{formatReleaseKind(asset.kind)}</span>
+                            {asset.githubBranch ? <span>Branch: {asset.githubBranch}</span> : null}
+                            {asset.sha256 ? (
+                              <button
+                                type="button"
+                                onClick={() => void copyText(`sha:${asset.id}`, asset.sha256!)}
+                                className="inline-flex min-h-7 items-center gap-1 font-semibold text-[#181a1d] hover:text-[#b83600]"
+                              >
+                                {copiedKey === `sha:${asset.id}` ? (
+                                  <Check
+                                    className="h-3.5 w-3.5 text-[#0b6b49]"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                                )}
+                                SHA-256: {asset.sha256.slice(0, 12)}…
+                              </button>
+                            ) : null}
+                          </div>
+
+                          {asset.unlockConditionType === "TIME" && asset.unlockAt ? (
+                            <div className="hw-lcd mt-2 inline-flex items-center gap-2 px-3 py-1 font-mono text-xs">
+                              <Clock className="h-3.5 w-3.5 text-[#0b6b49]" aria-hidden="true" />
+                              <span>
+                                Public Source Unlock in:{" "}
+                                <strong>{formatCountdown(asset.unlockAt, nowMs)}</strong>
+                              </span>
+                            </div>
+                          ) : null}
+
+                          {asset.unlockConditionType === "FUNDING_GOAL" && goalNum > 0 ? (
+                            <div className="mt-2 max-w-md space-y-1">
+                              <div className="flex justify-between font-mono text-xs text-[#2d3138]">
+                                <span>Funding Goal Unlock</span>
+                                <span className="font-bold">
+                                  {formatUsdc(raisedNum)} / {formatUsdc(goalNum)} ({pct}%)
+                                </span>
+                              </div>
+                              <div className="h-2.5 overflow-hidden rounded-full border border-[#b0b0a6] bg-[#dadad2]">
+                                <div
+                                  className="h-full bg-[#c93b00] transition-all"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+
+                        <div className="flex shrink-0 flex-wrap gap-2">
+                          {!isFrozenOrBanned ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playKeyClick();
+                                void handleAccessRelease(asset);
+                              }}
+                              className="hw-btn-dark inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+                            >
+                              <Download className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
+                              Download
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Manual Patron Private-Branch Access Request */}
+            <div className="hw-well mt-5 p-4">
+              <h3 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
+                <GitBranch className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                Dev Branch
+              </h3>
+              {!user ? (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[#45494f]">
+                  <span>Sign in as a patron to request private branch access.</span>
+                  <button
+                    type="button"
+                    onClick={openAuthModal}
+                    className="hw-btn-orange inline-flex min-h-8 items-center rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase"
+                  >
+                    Sign In
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <p className="mt-1 text-xs text-[#45494f]">
+                    Enter your GitHub handle for collaborator access.
+                  </p>
+                  <form onSubmit={handleRequestPatronAccess} className="mt-3 flex flex-wrap gap-2">
+                    <label htmlFor="patron-github-input" className="visually-hidden">
+                      GitHub Username
+                    </label>
+                    <input
+                      id="patron-github-input"
+                      type="text"
+                      value={patronGithub}
+                      onChange={(e) => setPatronGithub(e.target.value)}
+                      placeholder="your-github-username"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="hw-input min-h-9 min-w-0 flex-1 px-3 text-sm"
+                    />
+                    <button
+                      type="submit"
+                      disabled={patronAccessBusy || !patronGithub.trim()}
+                      className="hw-btn-pill min-h-9 rounded-lg px-3.5 font-mono text-xs font-bold uppercase"
+                    >
+                      {patronAccessBusy ? "Sending…" : "Request"}
+                    </button>
+                  </form>
+                </>
+              )}
+
+              {(detail.patronAccessRequests ?? localAccessRequests).length > 0 ? (
+                <ul className="mt-3 space-y-2">
+                  {(detail.patronAccessRequests ?? localAccessRequests).map((req) => (
+                    <li
+                      key={req.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#bdbdb4] bg-[#f7f7f4] px-3 py-2 text-xs"
+                    >
+                      <div>
+                        <span className="font-mono font-bold text-[#181a1d]">
+                          @{req.githubUsername}
+                        </span>
+                        <span className="ml-2 font-mono text-[#45494f]">({req.status})</span>
+                      </div>
+                      {isCreator ? (
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleApproveOrRevokeAccess(req.id, "approve")}
+                            className="rounded border border-[#78a68a] bg-[#d4e8da] px-2.5 py-1 font-mono font-bold text-[#114429]"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleApproveOrRevokeAccess(req.id, "revoke")}
+                            className="rounded border border-[#d67a8a] bg-[#fde2e6] px-2.5 py-1 font-mono font-bold text-[#841426]"
+                          >
+                            Revoke
+                          </button>
+                        </div>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          </section>
+
+          {/* Roadmap Feature Voting */}
+          <section className="hw-plate p-5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
+                <ThumbsUp className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                Roadmap
+              </h2>
+              <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
+                PATRON VOTING
+              </span>
+            </div>
+
+            <div className="mt-4 space-y-3">
+              {proposals.length === 0 ? (
+                <p className="text-sm text-[#45494f]">No roadmap proposals yet.</p>
+              ) : (
+                proposals.map((prop) => (
+                  <div
+                    key={prop.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-4"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="font-bold text-[#181a1d]">{prop.title}</h3>
+                        <span className="rounded border border-[#7cb0c4] bg-[#d7edf5] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#094359]">
+                          {prop.status}
+                        </span>
+                        <span className="font-mono text-[11px] text-[#45494f]">
+                          {formatVotingMode(prop.votingMode)}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#45494f]">{prop.description}</p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-3">
+                      <div className="hw-lcd px-3 py-1 text-right font-mono">
+                        <div className="text-base font-bold text-[#112418]">
+                          {prop.totalVotesWeight}
+                        </div>
+                        <div className="text-[9px] uppercase text-[#1f422c]">votes</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleVote(prop.id)}
+                        disabled={prop.hasVoted || votedProposalIds.has(prop.id)}
+                        className={cn(
+                          "inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase",
+                          prop.hasVoted || votedProposalIds.has(prop.id)
+                            ? "border border-[#78a68a] bg-[#d4e8da] text-[#114429]"
+                            : "hw-btn-orange",
+                        )}
+                      >
+                        <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" />
+                        {prop.hasVoted || votedProposalIds.has(prop.id) ? "Voted" : "Vote"}
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {user ? (
+              <form
+                onSubmit={handleCreateProposal}
+                className="mt-5 space-y-3 border-t border-[#c4c4bb] pt-4"
+              >
+                <h3 className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#45494f]">
+                  New Proposal
+                </h3>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="sm:col-span-2">
+                    <label
+                      htmlFor="prop-title"
+                      className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
+                    >
+                      Title
+                    </label>
+                    <input
+                      id="prop-title"
+                      type="text"
+                      required
+                      minLength={3}
+                      value={proposalTitle}
+                      onChange={(e) => setProposalTitle(e.target.value)}
+                      placeholder="Add co-op rollback netcode diagnostics HUD"
+                      className="hw-input min-h-10 w-full px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="prop-mode"
+                      className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
+                    >
+                      Voting
+                    </label>
+                    <select
+                      id="prop-mode"
+                      value={proposalMode}
+                      onChange={(e) => setProposalMode(e.target.value as VotingMode)}
+                      className="hw-input min-h-10 w-full px-3 text-sm"
+                    >
+                      <option value="ONE_PATRON_ONE_VOTE">1 Patron = 1 Vote</option>
+                      <option value="TIER_WEIGHTED">Tier Weighted</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label
+                    htmlFor="prop-desc"
+                    className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
+                  >
+                    Details
+                  </label>
+                  <textarea
+                    id="prop-desc"
+                    required
+                    minLength={10}
+                    rows={2}
+                    value={proposalDesc}
+                    onChange={(e) => setProposalDesc(e.target.value)}
+                    placeholder="Scope or mod hooks needed…"
+                    className="hw-input w-full px-3 py-2 text-sm"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={proposalBusy}
+                  className="hw-btn-dark min-h-9 rounded-lg px-4 font-mono text-xs font-bold uppercase"
+                >
+                  {proposalBusy ? "Sending…" : "Submit"}
+                </button>
+              </form>
+            ) : null}
+          </section>
+        </div>
+
+        {/* Right sidebar (min-w-0 prevents mobile horizontal overflow) */}
+        <aside className="min-w-0 space-y-6">
+          {/* Revenue Split Tree */}
+          <section className="hw-plate p-5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
+                <GitFork className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                Revenue Split
+              </h2>
+              <span className="hw-dots h-3 w-10 shrink-0" aria-hidden="true" />
+            </div>
+            <p className="mt-1.5 text-xs text-[#45494f]">
+              Automatic payout split across creator and upstream forks:
+            </p>
+            <ul className="mt-3 space-y-2.5">
+              {splitRecipients.map((r, idx) => {
+                const addr = r.recipient ?? r.recipientAddress ?? "";
+                const pct = Math.min(100, Math.round(r.bps / 100));
+                const barColor = idx === 0 ? "#c93b00" : idx === 1 ? "#eab800" : "#e05b1b";
+                const humanName =
+                  r.recipientTitle ||
+                  r.recipientName ||
+                  r.recipientSlug ||
+                  (r.role === "CREATOR" ? project.title : `Upstream #${idx}`);
+                return (
+                  <li
+                    key={`${addr || r.role}-${idx}`}
+                    className="rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate font-bold text-[#181a1d]">{humanName}</div>
+                        <div className="truncate font-mono text-[11px] text-[#45494f]">
+                          {shortenAddress(addr)} · {r.role}
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-mono text-base font-bold text-[#181a1d]">
+                        {formatBps(r.bps)}
+                      </span>
+                    </div>
+                    <div className="mt-2 h-2 overflow-hidden rounded-full bg-[#dadad2]">
+                      <div
+                        className="h-full rounded-full"
+                        style={{ width: `${pct}%`, backgroundColor: barColor }}
+                      />
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+            <Link
+              href={`/projects/${encodeURIComponent(slug)}/forks`}
+              className="hw-btn-pill mt-3 inline-flex w-full items-center justify-center rounded-lg py-2 font-mono text-xs font-bold uppercase"
+            >
+              Fork Graph →
+            </Link>
+          </section>
+
+          {/* SIMILAR PROJECTS (Semantic + Fork-Lineage) */}
+          <section className="hw-plate p-5" aria-labelledby="similar-projects-heading">
+            <div className="flex items-center justify-between gap-2">
+              <h2
+                id="similar-projects-heading"
+                className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]"
+              >
+                <Sparkles className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                Similar
+              </h2>
+              <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
+                SEMANTIC
+              </span>
+            </div>
+            {similarProjects.length === 0 ? (
+              <p className="mt-2 text-xs text-[#45494f]">No similar public projects indexed yet.</p>
+            ) : (
+              <ul className="mt-3 space-y-2.5">
+                {similarProjects.map((item) => (
+                  <li
+                    key={item.project.id}
+                    className="rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <Link
+                        href={`/projects/${encodeURIComponent(item.project.slug)}`}
+                        onClick={playKeyClick}
+                        className="truncate font-bold text-[#181a1d] hover:text-[#b83600]"
+                      >
+                        {item.project.title}
+                      </Link>
+                      <span className="shrink-0 rounded bg-[#25282c] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#ffd400]">
+                        {Math.round(item.similarityScore * 100)}%
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                      {item.lineageRelation ? (
+                        <span className="rounded border border-[#df9470] bg-[#fff3ec] px-1.5 py-0.5 font-bold uppercase text-[#8c2b00]">
+                          {item.lineageRelation}
+                        </span>
+                      ) : null}
+                      <span className="text-[#4e5258]">
+                        {item.project.engine} · {item.project.language}
+                      </span>
+                    </div>
+                    {item.matchedConcepts.length > 0 ? (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {item.matchedConcepts.slice(0, 3).map((c) => (
+                          <span
+                            key={c}
+                            className="rounded border border-[#c4c4bb] bg-[#ecece6] px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-[#3a3e44]"
+                          >
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {/* Open Bounties */}
+          <section className="hw-plate p-5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
+                <Trophy className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                Bounties
+              </h2>
+              <Link
+                href="/bounties"
+                className="font-mono text-[11px] font-bold uppercase text-[#b83600] hover:underline"
+              >
+                All →
+              </Link>
+            </div>
+            {openBounties.length > 0 ? (
+              <ul className="mt-3 space-y-2">
+                {openBounties.map((b) => (
+                  <li
+                    key={b.id}
+                    className="rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-3 text-xs"
+                  >
+                    <Link
+                      href={`/bounties/${encodeURIComponent(b.id)}`}
+                      className="font-bold text-[#181a1d] hover:text-[#b83600]"
+                    >
+                      #{b.githubIssueNumber}: {b.title}
+                    </Link>
+                    <div className="mt-1 flex justify-between font-mono">
+                      <span className="font-bold text-[#0b6b49]">
+                        {formatUsdc(b.totalEscrowedUsdc)}
+                      </span>
+                      <span className="text-[#45494f]">{formatRelativeDate(b.deadline)}</span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-2 text-xs text-[#45494f]">No open bounties on this project.</p>
+            )}
+          </section>
+
+          {/* Collapsible Playtime SDK */}
+          <details className="hw-plate group p-5">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
+              <span className="flex items-center gap-2">
+                <Activity className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
+                Playtime SDK
+              </span>
+              <ChevronDown
+                className="h-4 w-4 text-[#45494f] transition-transform group-open:rotate-180"
+                aria-hidden="true"
+              />
+            </summary>
+
+            <div className="mt-3 space-y-3 border-t border-[#c9c9c0] pt-3">
+              <p className="text-xs text-[#45494f]">
+                Integrate verified playtime telemetry in your build.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playKeyClick();
+                    void handleStartPlaySession();
+                  }}
+                  disabled={telemetryBusy}
+                  className="hw-btn-pill min-h-9 rounded-lg px-3 font-mono text-xs font-bold uppercase"
+                >
+                  Start
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playKeyClick();
+                    void handleSendHeartbeat();
+                  }}
+                  disabled={telemetryBusy || !playSessionToken}
+                  className="hw-btn-orange min-h-9 rounded-lg px-3 font-mono text-xs font-bold uppercase"
+                >
+                  Ping
+                </button>
+              </div>
+              {playSessionToken ? (
+                <div className="truncate font-mono text-[11px] text-[#45494f]">
+                  Session: {playSessionToken.slice(0, 14)}…
+                </div>
+              ) : null}
+              {telemetryStatus ? (
+                <div className="hw-lcd p-3 font-mono text-xs">
+                  <div>Duration: {telemetryStatus.durationSeconds}s</div>
+                  <div>Verified: {telemetryStatus.verified ? "true" : "false"}</div>
+                  <div>Sybil Score: {telemetryStatus.sybilScore.toFixed(2)}</div>
+                  <div className="font-bold">
+                    Discovery Score: {telemetryStatus.discoveryScore.toFixed(2)}
+                  </div>
+                </div>
+              ) : null}
+
+              <div>
+                <div className="flex items-center justify-between text-xs text-[#2d3138]">
+                  <span className="flex items-center gap-1 font-mono font-bold uppercase">
+                    <Code2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    SDK Snippet
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyText("sdk", sdkSnippet)}
+                    className="font-mono font-bold uppercase text-[#b83600] hover:underline"
+                  >
+                    {copiedKey === "sdk" ? "Copied!" : "Copy"}
+                  </button>
+                </div>
+                <pre className="mt-1.5 max-h-40 max-w-full overflow-x-auto rounded-lg border border-[#2c3036] bg-[#1c1f24] p-3 font-mono text-[11px] text-[#cde6d4]">
+                  {sdkSnippet}
+                </pre>
+              </div>
+            </div>
+          </details>
+        </aside>
+      </div>
+
+      {/* Checkout / Revenue Split Modal */}
+      <DialogModal
+        open={checkoutOpen}
+        onClose={() => setCheckoutOpen(false)}
+        title={
+          checkoutMode === "subscribe" && selectedTier
+            ? `Subscribe — ${selectedTier.name}`
+            : `Support ${project.title}`
+        }
+        subtitle="Split preview"
+      >
+        <form onSubmit={handleCheckoutSubmit} className="space-y-4">
+          {checkoutError ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-[#d67a8a] bg-[#fde2e6] p-3 text-xs font-medium text-[#841426]"
+            >
+              {checkoutError}
+            </div>
+          ) : null}
+
+          {checkoutMode === "donate" ? (
+            <div>
+              <label
+                htmlFor="donate-amount"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Amount (USDC)
+              </label>
+              <input
+                id="donate-amount"
+                type="text"
+                inputMode="decimal"
+                required
+                value={donateAmount}
+                onChange={(e) => setDonateAmount(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 font-mono text-sm"
+              />
+            </div>
+          ) : null}
+
+          {detail.curatorEntries && detail.curatorEntries.length > 0 ? (
+            <div>
+              <label
+                htmlFor="checkout-curator"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Curator (1–2%)
+              </label>
+              <select
+                id="checkout-curator"
+                value={selectedCuratorId}
+                onChange={(e) => setSelectedCuratorId(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 text-sm"
+              >
+                <option value="">None (0%)</option>
+                {detail.curatorEntries
+                  .filter((c) => c.status === "ACTIVE")
+                  .map((c) => (
+                    <option key={c.id} value={c.curatorId}>
+                      {c.curator?.displayName || "Curator"} — {c.list?.title || "List"} (
+                      {formatBps(c.curatorSplitBps)})
+                    </option>
+                  ))}
+              </select>
+            </div>
+          ) : null}
+
+          {/* Two-step Pre-Payment Revenue Split Breakdown (never sums to 102%) */}
+          <div className="hw-well space-y-3 p-4">
+            <div className="flex items-center justify-between font-mono text-xs font-bold text-[#181a1d]">
+              <span>SPLIT</span>
+              <span className="text-[#0b6b49]">{formatUsdc(activeAmountUsdc, 2)}</span>
+            </div>
+            {splitPreview ? (
+              <div className="space-y-3 text-xs">
+                {splitPreview.protocolFeeEntry || splitPreview.curatorEntry ? (
+                  <div className="space-y-1.5">
+                    <div className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
+                      Fees
+                    </div>
+                    {splitPreview.protocolFeeEntry ? (
+                      <div className="flex items-center justify-between rounded-lg border border-[#c4c4bb] bg-[#f7f7f4] px-3 py-2">
+                        <div>
+                          <span className="font-bold text-[#181a1d]">Protocol</span>
+                          <span className="ml-2 font-mono text-[11px] text-[#45494f]">
+                            ({formatBps(splitPreview.protocolFeeEntry.bps)})
+                          </span>
+                        </div>
+                        <span className="font-mono font-bold text-[#0b6b49]">
+                          {formatUsdc(splitPreview.protocolFeeEntry.amountUsdc, 2)}
+                        </span>
+                      </div>
+                    ) : null}
+                    {splitPreview.curatorEntry ? (
+                      <div className="flex items-center justify-between rounded-lg border border-[#c4c4bb] bg-[#f7f7f4] px-3 py-2">
+                        <div>
+                          <span className="font-bold text-[#181a1d]">
+                            {selectedCuratorEntry?.curator?.displayName || "Curator"}
+                          </span>
+                          <span className="ml-2 font-mono text-[11px] text-[#45494f]">
+                            {shortenAddress(splitPreview.curatorEntry.recipient)} (
+                            {formatBps(splitPreview.curatorEntry.bps)})
+                          </span>
+                        </div>
+                        <span className="font-mono font-bold text-[#0b6b49]">
+                          {formatUsdc(splitPreview.curatorEntry.amountUsdc, 2)}
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between font-mono text-[10px] font-bold uppercase text-[#4e5258]">
+                    <span>Net Split</span>
+                    <span>{formatUsdc(splitPreview.netAmountUsdc, 2)}</span>
+                  </div>
+                  <ul className="space-y-1.5">
+                    {netSplitEntries.map((entry, idx) => {
+                      const entryLabel =
+                        entry.projectTitle ||
+                        entry.projectSlug ||
+                        (entry.role === "CREATOR" ? project.title : `Upstream #${idx}`);
+                      return (
+                        <li
+                          key={`${entry.recipient}-${entry.role}-${idx}`}
+                          className="flex items-center justify-between rounded-lg border border-[#c4c4bb] bg-[#f7f7f4] px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-[#181a1d]">{entryLabel}</span>
+                            <span className="ml-2 font-mono text-[11px] text-[#45494f]">
+                              {shortenAddress(entry.recipient)} ({formatBps(entry.bps)})
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-mono font-bold text-[#0b6b49]">
+                            {formatUsdc(entry.amountUsdc, 2)}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#45494f]">Calculating split…</p>
+            )}
+          </div>
+
+          <fieldset className="space-y-2">
+            <legend className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#45494f]">
+              Method
+            </legend>
+            <div
+              className={cn(
+                "grid gap-2",
+                tributeAvailable && fiatAvailable
+                  ? "grid-cols-3"
+                  : tributeAvailable || fiatAvailable
+                    ? "grid-cols-2"
+                    : "grid-cols-1",
+              )}
+            >
+              <label
+                className={cn(
+                  "flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2.5 font-mono text-xs font-bold",
+                  paymentRail === "USDC_ONCHAIN"
+                    ? "border-[#b83600] bg-[#fff3ec] text-[#8c2b00]"
+                    : "border-[#bdbdb4] bg-[#f7f7f4] text-[#2d3138]",
+                )}
+              >
+                <input
+                  type="radio"
+                  name="paymentRail"
+                  value="USDC_ONCHAIN"
+                  checked={paymentRail === "USDC_ONCHAIN"}
+                  onChange={() => setPaymentRail("USDC_ONCHAIN")}
+                />
+                <span>USDC</span>
+              </label>
+
+              {tributeAvailable ? (
+                <label
+                  className={cn(
+                    "flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2.5 font-mono text-xs font-bold",
+                    paymentRail === "TELEGRAM_TRIBUTE"
+                      ? "border-[#c9a32a] bg-[#fff7d6] text-[#5c3d00]"
+                      : "border-[#bdbdb4] bg-[#f7f7f4] text-[#2d3138]",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="paymentRail"
+                    value="TELEGRAM_TRIBUTE"
+                    checked={paymentRail === "TELEGRAM_TRIBUTE"}
+                    onChange={() => setPaymentRail("TELEGRAM_TRIBUTE")}
+                  />
+                  <span>Tribute</span>
+                </label>
+              ) : null}
+
+              {fiatAvailable ? (
+                <label
+                  className={cn(
+                    "flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2.5 font-mono text-xs font-bold",
+                    paymentRail === "FIAT_ADAPTER"
+                      ? "border-[#094359] bg-[#d7edf5] text-[#094359]"
+                      : "border-[#bdbdb4] bg-[#f7f7f4] text-[#2d3138]",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="paymentRail"
+                    value="FIAT_ADAPTER"
+                    checked={paymentRail === "FIAT_ADAPTER"}
+                    onChange={() => setPaymentRail("FIAT_ADAPTER")}
+                  />
+                  <span>Card</span>
+                </label>
+              ) : null}
+            </div>
+
+            {paymentRail === "TELEGRAM_TRIBUTE" ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#c9a32a] bg-[#fff7d6] px-3 py-2 text-xs text-[#5c3d00]">
+                <span>
+                  {checkoutMode === "subscribe"
+                    ? "Telegram @tribute subscription"
+                    : "Telegram @tribute donation"}
+                </span>
+                <a
+                  href={
+                    checkoutMode === "subscribe"
+                      ? detail.creatorProfile?.tributeUrl || "https://t.me/tribute/app"
+                      : detail.creatorProfile?.tributeDonateUrl ||
+                        detail.creatorProfile?.tributeUrl ||
+                        "https://t.me/tribute/app"
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-mono text-[11px] font-bold uppercase underline"
+                >
+                  @tribute <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              </div>
+            ) : null}
+          </fieldset>
+
+          <button
+            type="submit"
+            disabled={checkoutBusy}
+            className="hw-btn-orange min-h-11 w-full rounded-lg px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+          >
+            {checkoutBusy
+              ? "Processing…"
+              : paymentRail === "TELEGRAM_TRIBUTE"
+                ? `Tribute ${formatUsdc(activeAmountUsdc, 2)}`
+                : `Pay ${formatUsdc(activeAmountUsdc, 2)}`}
+          </button>
+        </form>
+      </DialogModal>
+
+      {/* Project Report Modal */}
+      <DialogModal
+        open={malwareOpen}
+        onClose={() => setMalwareOpen(false)}
+        title="Report Project"
+        subtitle="Flag unsafe builds, unattributed forks, broken downloads, or policy violations."
+      >
+        <form onSubmit={handleMalwareSubmit} className="space-y-4">
+          <div>
+            <label
+              htmlFor="report-cat"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Reason
+            </label>
+            <select
+              id="report-cat"
+              value={reportCategoryChoice}
+              onChange={(e) => setReportCategoryChoice(e.target.value)}
+              className="hw-input min-h-10 w-full px-3 text-sm"
+            >
+              <option value="Unsafe or suspicious build">
+                Unsafe or suspicious build (Malware)
+              </option>
+              <option value="Unattributed fork / copyright">Unattributed fork / copyright</option>
+              <option value="Misleading listing or spam">Misleading listing or spam</option>
+              <option value="Broken download or checksum mismatch">
+                Broken download or checksum mismatch (Maintenance)
+              </option>
+            </select>
+          </div>
+          <div>
+            <label
+              htmlFor="mal-asset"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Affected Release (optional)
+            </label>
+            <select
+              id="mal-asset"
+              value={malwareAssetId}
+              onChange={(e) => setMalwareAssetId(e.target.value)}
+              className="hw-input min-h-10 w-full px-3 text-sm"
+            >
+              <option value="">Entire project</option>
+              {releases.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.versionTag} — {r.title}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label
+              htmlFor="mal-reason"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Details *
+            </label>
+            <textarea
+              id="mal-reason"
+              required
+              minLength={10}
+              rows={3}
+              value={malwareReason}
+              onChange={(e) => setMalwareReason(e.target.value)}
+              placeholder="Explain what is wrong and how reviewers can verify it…"
+              className="hw-input w-full px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="mal-evidence"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Reference Link (optional)
+            </label>
+            <input
+              id="mal-evidence"
+              type="url"
+              value={malwareEvidenceUrl}
+              onChange={(e) => setMalwareEvidenceUrl(e.target.value)}
+              placeholder="https://..."
+              className="hw-input min-h-10 w-full px-3 text-sm"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={malwareBusy}
+            className="hw-btn-danger inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg px-4 font-mono text-xs font-bold uppercase"
+          >
+            <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+            {malwareBusy ? "Submitting…" : "Submit Report"}
+          </button>
+        </form>
+      </DialogModal>
+
+      {/* Creator Add Tier Modal */}
+      <DialogModal
+        open={tierModalOpen}
+        onClose={() => setTierModalOpen(false)}
+        title="Add Patronage Tier"
+      >
+        <form onSubmit={handleCreateTier} className="space-y-3">
+          <div>
+            <label
+              htmlFor="tier-name"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Tier Name
+            </label>
+            <input
+              id="tier-name"
+              required
+              value={tierName}
+              onChange={(e) => setTierName(e.target.value)}
+              placeholder="Patron Supporter"
+              className="hw-input min-h-10 w-full px-3 text-sm"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="tier-price"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Price (USDC / 30d)
+              </label>
+              <input
+                id="tier-price"
+                required
+                value={tierPrice}
+                onChange={(e) => setTierPrice(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 font-mono text-sm"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="tier-weight"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Vote Weight
+              </label>
+              <input
+                id="tier-weight"
+                type="number"
+                min={1}
+                max={100}
+                value={tierVoteWeight}
+                onChange={(e) => setTierVoteWeight(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 font-mono text-sm"
+              />
+            </div>
+          </div>
+          <div>
+            <label
+              htmlFor="tier-desc"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Description
+            </label>
+            <textarea
+              id="tier-desc"
+              required
+              rows={2}
+              value={tierDesc}
+              onChange={(e) => setTierDesc(e.target.value)}
+              placeholder="Access to gated dev builds, private branch, and roadmap voting."
+              className="hw-input w-full px-3 py-2 text-sm"
+            />
+          </div>
+          <button
+            type="submit"
+            className="hw-btn-orange min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
+          >
+            Save Tier
+          </button>
+        </form>
+      </DialogModal>
+
+      {/* Creator Add Release Modal */}
+      <DialogModal
+        open={releaseModalOpen}
+        onClose={() => setReleaseModalOpen(false)}
+        title="Publish Safe Release / Time-Delayed Asset"
+      >
+        <form onSubmit={handleCreateRelease} className="space-y-3">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="rel-ver"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Version Tag
+              </label>
+              <input
+                id="rel-ver"
+                required
+                value={relVersion}
+                onChange={(e) => setRelVersion(e.target.value)}
+                placeholder="v0.2.0"
+                className="hw-input min-h-10 w-full px-3 font-mono text-sm"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="rel-kind"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Asset Kind
+              </label>
+              <select
+                id="rel-kind"
+                value={relKind}
+                onChange={(e) => setRelKind(e.target.value as AssetKind)}
+                className="hw-input min-h-10 w-full px-3 text-sm"
+              >
+                <option value="BUILD_BINARY">Build Binary</option>
+                <option value="DEV_BRANCH">Dev Branch</option>
+                <option value="SOURCE_ARCHIVE">Source Archive</option>
+                <option value="ASSET_PACK">Asset Pack</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label
+              htmlFor="rel-title"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Release Title
+            </label>
+            <input
+              id="rel-title"
+              required
+              value={relTitle}
+              onChange={(e) => setRelTitle(e.target.value)}
+              placeholder="Early Access Build"
+              className="hw-input min-h-10 w-full px-3 text-sm"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="rel-url"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Download / Repository URL
+            </label>
+            <input
+              id="rel-url"
+              type="url"
+              required
+              value={relUrl}
+              onChange={(e) => setRelUrl(e.target.value)}
+              placeholder="https://github.com/org/repo/releases/download/v0.2.0/build.zip"
+              className="hw-input min-h-10 w-full px-3 font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="rel-sha"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              SHA-256 Digest (64 hex chars, required for binaries)
+            </label>
+            <input
+              id="rel-sha"
+              value={relSha256}
+              onChange={(e) => setRelSha256(e.target.value)}
+              placeholder="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              className="hw-input min-h-10 w-full px-3 font-mono text-xs"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="rel-unlock-type"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Unlock Condition
+              </label>
+              <select
+                id="rel-unlock-type"
+                value={relUnlockType}
+                onChange={(e) => setRelUnlockType(e.target.value as UnlockConditionType)}
+                className="hw-input min-h-10 w-full px-3 text-sm"
+              >
+                <option value="NONE">Immediate Public</option>
+                <option value="TIME">Scheduled Time Unlock</option>
+                <option value="FUNDING_GOAL">Funding Goal (USDC)</option>
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor="rel-branch"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                GitHub Branch
+              </label>
+              <input
+                id="rel-branch"
+                value={relBranch}
+                onChange={(e) => setRelBranch(e.target.value)}
+                placeholder="dev-early-access"
+                className="hw-input min-h-10 w-full px-3 font-mono text-sm"
+              />
+            </div>
+          </div>
+          {relUnlockType === "TIME" ? (
+            <div>
+              <label
+                htmlFor="rel-unlock-at"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Public Unlock Date/Time
+              </label>
+              <input
+                id="rel-unlock-at"
+                type="datetime-local"
+                required
+                value={relUnlockAt}
+                onChange={(e) => setRelUnlockAt(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 text-sm"
+              />
+            </div>
+          ) : null}
+          {relUnlockType === "FUNDING_GOAL" ? (
+            <div>
+              <label
+                htmlFor="rel-goal"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Funding Goal (USDC)
+              </label>
+              <input
+                id="rel-goal"
+                required
+                value={relFundingGoal}
+                onChange={(e) => setRelFundingGoal(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 font-mono text-sm"
+              />
+            </div>
+          ) : null}
+          <label className="flex items-center gap-2 text-xs text-[#2d3138]">
+            <input
+              type="checkbox"
+              checked={relGated}
+              onChange={(e) => setRelGated(e.target.checked)}
+            />
+            <span>Gate early access to active patrons until unlocked</span>
+          </label>
+          <button
+            type="submit"
+            className="hw-btn-orange min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
+          >
+            Publish Release
+          </button>
+        </form>
+      </DialogModal>
+    </div>
+  );
+}
+
+export default function ProjectHubPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="space-y-4">
+          <div className="hw-plate h-44 animate-pulse" />
+          <div className="hw-plate h-96 animate-pulse" />
+        </div>
+      }
+    >
+      <ProjectHubInner />
+    </Suspense>
+  );
+}

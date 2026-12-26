@@ -1,0 +1,2012 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import { and, desc, eq, gt, ilike, inArray, isNotNull, lt, ne, or, sql } from "drizzle-orm";
+import { z } from "zod";
+import {
+  ApiErrorCode,
+  BondConfirmRequestSchema,
+  CheckoutSessionRequestSchema,
+  computeFlattenedSplits,
+  computeOnChainProjectId,
+  CreateProjectRequestSchema,
+  CreateTierRequestSchema,
+  DonateRequestSchema,
+  formatBaseUnitsToUsdc,
+  listingAndCurationStakeAbi,
+  MAX_CURATOR_BPS,
+  MAX_UPSTREAM_BPS,
+  parseUsdcToBaseUnits,
+  patronageVaultAbi,
+  previewPaymentBreakdownUsdc,
+  ProjectRegistrationSigRequestSchema,
+  ProjectsListQuerySchema,
+  PublishProjectRequestSchema,
+  revenueSplitDagAbi,
+  SplitPreviewQuerySchema,
+  SubscribeRequestSchema,
+  UpdateProjectRequestSchema,
+  VouchProjectRequestSchema,
+  ZERO_BYTES32,
+} from "@forkplay/shared";
+import { OctokitClient } from "@forkplay/provenance";
+import { env } from "../config/env.js";
+import {
+  creatorProfiles,
+  curationEntries,
+  curationLists,
+  db,
+  donations,
+  forkEdges,
+  patronAccessRequests,
+  projects,
+  projectTiers,
+  projectVouches,
+  provenanceReports,
+  releaseAssets,
+  slugReservations,
+  splitConfigs,
+  splitLedgerEntries,
+  splitRecipients,
+  subscriptions,
+  users,
+} from "../db/index.js";
+import { optionalAuth, requireAuth, toUserSummary } from "../services/auth/session.js";
+import {
+  contractAddresses,
+  recordIndexedEventTx,
+  signProjectRegistration,
+  verifyTxEvent,
+} from "../services/blockchain/client.js";
+import { recalculateProjectDiscoveryScore } from "../services/discovery.js";
+import { dispatchNotification } from "../services/notifications/dispatcher.js";
+import { defaultPaymentAdapter, recordSplitLedgerEntries } from "../services/payments/adapter.js";
+import { scanProjectProvenance, upsertProjectFingerprint } from "../services/provenance.js";
+import { recordServerInteractionBestEffort } from "../services/recommendations.js";
+import { upsertProjectEmbedding } from "../services/semantic-search.js";
+import { evaluateProjectUnlocks } from "../services/unlocks.js";
+import { AppError } from "../utils/errors.js";
+import {
+  getFlattenedSplitsForProject,
+  getProjectBySlugOrThrow,
+  getProjectPayoutAddress,
+} from "./helpers.js";
+
+const SLUG_RESERVATION_TTL_MS = 30 * 60 * 1000;
+
+async function resolveCuratorForPayment(
+  projectId: string,
+  curatorRefId?: string,
+  caller?: { id: string; walletAddress?: string | null } | null,
+): Promise<{
+  curatorUserId: string;
+  curatorWallet: string;
+  curatorBps: number;
+} | null> {
+  if (!curatorRefId) return null;
+
+  const [curatorUser] = await db.select().from(users).where(eq(users.id, curatorRefId)).limit(1);
+
+  if (!curatorUser) {
+    throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Referenced curator user not found");
+  }
+
+  if (caller) {
+    if (curatorUser.id === caller.id) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Curator self-referral is not allowed",
+      );
+    }
+    if (
+      caller.walletAddress &&
+      curatorUser.walletAddress &&
+      curatorUser.walletAddress.toLowerCase() === caller.walletAddress.toLowerCase()
+    ) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Curator self-referral is not allowed",
+      );
+    }
+  }
+
+  const [activeRow] = await db
+    .select({ entry: curationEntries })
+    .from(curationEntries)
+    .innerJoin(curationLists, eq(curationEntries.listId, curationLists.id))
+    .where(
+      and(
+        eq(curationEntries.projectId, projectId),
+        eq(curationEntries.curatorId, curatorRefId),
+        eq(curationEntries.status, "ACTIVE"),
+        eq(curationLists.isPublic, true),
+        isNotNull(curationEntries.onChainStakeId),
+        gt(curationEntries.curatorSplitBps, 0),
+        sql`${curationEntries.stakeAmountUsdc}::numeric >= 5`,
+      ),
+    )
+    .orderBy(desc(curationEntries.stakeAmountUsdc))
+    .limit(1);
+
+  if (!activeRow) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      "curatorRefId must reference an active, publicly listed, on-chain staked curation entry (>= 5 USDC) for this project",
+    );
+  }
+
+  if (!curatorUser.walletAddress) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      "Referenced curator does not have a payout wallet address",
+    );
+  }
+
+  const bps = Math.min(MAX_CURATOR_BPS, activeRow.entry.curatorSplitBps);
+  return {
+    curatorUserId: curatorUser.id,
+    curatorWallet: curatorUser.walletAddress,
+    curatorBps: bps,
+  };
+}
+
+function verifyStripeWebhookSignature(
+  rawBody: Buffer,
+  sigHeader: string | undefined,
+  secret: string,
+): boolean {
+  if (!sigHeader || !secret) return false;
+  const parts = sigHeader.split(",").map((p) => p.trim());
+  const timestamp = parts.find((p) => p.startsWith("t="))?.slice(2);
+  const signatures = parts.filter((p) => p.startsWith("v1=")).map((p) => p.slice(3));
+  if (!timestamp || signatures.length === 0) return false;
+
+  const expected = createHmac("sha256", secret)
+    .update(`${timestamp}.${rawBody.toString("utf8")}`)
+    .digest("hex");
+  const expectedBuf = Buffer.from(expected, "hex");
+
+  return signatures.some((sig) => {
+    if (!/^[a-fA-F0-9]{64}$/.test(sig)) return false;
+    const providedBuf = Buffer.from(sig, "hex");
+    return expectedBuf.length === providedBuf.length && timingSafeEqual(expectedBuf, providedBuf);
+  });
+}
+
+export async function projectRoutes(app: FastifyInstance): Promise<void> {
+  app.get("/api/projects", async (request) => {
+    const caller = await optionalAuth(request);
+    const query = ProjectsListQuerySchema.parse(request.query);
+    const conditions = [];
+
+    if (query.status === "DRAFT") {
+      if (!caller) {
+        return { projects: [] };
+      }
+      conditions.push(eq(projects.discoveryStatus, "DRAFT"));
+      if (!caller.isModerator) {
+        conditions.push(eq(projects.creatorId, caller.id));
+      }
+    } else if (query.status) {
+      conditions.push(eq(projects.discoveryStatus, query.status));
+    } else {
+      conditions.push(eq(projects.discoveryStatus, "PUBLIC"));
+    }
+
+    if (query.engine) {
+      conditions.push(ilike(projects.engine, `%${query.engine}%`));
+    }
+    if (query.language) {
+      conditions.push(ilike(projects.language, `%${query.language}%`));
+    }
+    if (query.genre) {
+      conditions.push(ilike(projects.genre, `%${query.genre}%`));
+    }
+    if (query.q) {
+      const pattern = `%${query.q.trim()}%`;
+      conditions.push(
+        or(
+          ilike(projects.title, pattern),
+          ilike(projects.description, pattern),
+          ilike(projects.slug, pattern),
+        ),
+      );
+    }
+
+    if (query.curatorSlug) {
+      const [list] = await db
+        .select()
+        .from(curationLists)
+        .where(eq(curationLists.slug, query.curatorSlug))
+        .limit(1);
+
+      if (!list) {
+        return { projects: [] };
+      }
+
+      const entries = await db
+        .select({ projectId: curationEntries.projectId })
+        .from(curationEntries)
+        .where(and(eq(curationEntries.listId, list.id), eq(curationEntries.status, "ACTIVE")));
+
+      const ids = entries.map((e) => e.projectId);
+      if (ids.length === 0) {
+        return { projects: [] };
+      }
+      conditions.push(inArray(projects.id, ids));
+    }
+
+    const orderByClause =
+      query.sort === "playtime"
+        ? desc(projects.verifiedPlaytimeSeconds)
+        : query.sort === "patrons"
+          ? desc(projects.activePatronsCount)
+          : query.sort === "newest"
+            ? desc(projects.createdAt)
+            : desc(projects.discoveryScore);
+
+    const rows = await db
+      .select({
+        project: projects,
+        creator: users,
+      })
+      .from(projects)
+      .innerJoin(users, eq(projects.creatorId, users.id))
+      .where(and(...conditions))
+      .orderBy(orderByClause)
+      .limit(100);
+
+    const projectIds = rows.map((r) => r.project.id);
+    const edges =
+      projectIds.length > 0
+        ? await db.select().from(forkEdges).where(inArray(forkEdges.childProjectId, projectIds))
+        : [];
+    const edgeByChild = new Map(edges.map((e) => [e.childProjectId, e]));
+
+    const stakes =
+      projectIds.length > 0
+        ? await db
+            .select({
+              projectId: curationEntries.projectId,
+              totalStakeUsdc: sql<string>`COALESCE(SUM(${curationEntries.stakeAmountUsdc}), 0)`,
+              count: sql<number>`COUNT(*)::int`,
+            })
+            .from(curationEntries)
+            .where(
+              and(
+                inArray(curationEntries.projectId, projectIds),
+                eq(curationEntries.status, "ACTIVE"),
+              ),
+            )
+            .groupBy(curationEntries.projectId)
+        : [];
+    const stakeByProject = new Map(stakes.map((s) => [s.projectId, s]));
+
+    return {
+      projects: rows.map((r) => ({
+        ...r.project,
+        creator: toUserSummary(r.creator),
+        forkEdge: edgeByChild.get(r.project.id) ?? null,
+        curationSummary: stakeByProject.get(r.project.id) ?? {
+          totalStakeUsdc: "0",
+          count: 0,
+        },
+      })),
+    };
+  });
+
+  async function issueRegistrationSignatureForSlug(params: {
+    user: typeof users.$inferSelect;
+    slug: string;
+    payoutAddress?: string;
+    parentSlug?: string;
+    upstreamBps: number;
+    minUpstreamBps: number;
+  }) {
+    const { user, slug } = params;
+    const now = new Date();
+    await db.delete(slugReservations).where(lt(slugReservations.expiresAt, now));
+
+    const [existingProject] = await db
+      .select()
+      .from(projects)
+      .where(eq(projects.slug, slug))
+      .limit(1);
+
+    if (existingProject && existingProject.creatorId !== user.id && !user.isModerator) {
+      throw new AppError(409, ApiErrorCode.CONFLICT, `Slug "${slug}" is already taken`);
+    }
+
+    const [existingReservation] = await db
+      .select()
+      .from(slugReservations)
+      .where(and(eq(slugReservations.slug, slug), gt(slugReservations.expiresAt, now)))
+      .limit(1);
+
+    if (existingReservation && existingReservation.userId !== user.id && !user.isModerator) {
+      throw new AppError(
+        409,
+        ApiErrorCode.CONFLICT,
+        `Slug "${slug}" is currently reserved by another creator`,
+      );
+    }
+
+    const [creatorProfile] = await db
+      .select()
+      .from(creatorProfiles)
+      .where(eq(creatorProfiles.userId, user.id))
+      .limit(1);
+
+    const resolvedPayout = (
+      params.payoutAddress ??
+      creatorProfile?.payoutAddress ??
+      user.walletAddress
+    )?.trim();
+
+    if (!resolvedPayout || !/^0x[a-fA-F0-9]{40}$/.test(resolvedPayout)) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "A connected wallet address or payoutAddress is required to sign on-chain registration",
+      );
+    }
+
+    let parentId = ZERO_BYTES32 as `0x${string}`;
+    let upstreamBps = 0;
+    const minUpstreamBps = params.minUpstreamBps;
+
+    if (params.parentSlug) {
+      if (params.parentSlug === slug) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Project cannot fork itself");
+      }
+      const parentProject = await getProjectBySlugOrThrow(params.parentSlug);
+      if (params.upstreamBps > MAX_UPSTREAM_BPS || minUpstreamBps > MAX_UPSTREAM_BPS) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `upstreamBps and minUpstreamBps cannot exceed ${MAX_UPSTREAM_BPS} bps`,
+        );
+      }
+      if (minUpstreamBps < parentProject.defaultMinUpstreamBps) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `minUpstreamBps (${minUpstreamBps}) must be >= parent defaultMinUpstreamBps (${parentProject.defaultMinUpstreamBps})`,
+        );
+      }
+      if (params.upstreamBps < parentProject.defaultMinUpstreamBps) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `upstreamBps (${params.upstreamBps}) is below parent minimum (${parentProject.defaultMinUpstreamBps})`,
+        );
+      }
+      parentId = (parentProject.onChainProjectId ??
+        computeOnChainProjectId(parentProject.slug)) as `0x${string}`;
+      upstreamBps = params.upstreamBps;
+    } else if (params.upstreamBps !== 0) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Root project registration must have upstreamBps === 0",
+      );
+    }
+
+    await db
+      .insert(slugReservations)
+      .values({
+        slug,
+        userId: user.id,
+        expiresAt: new Date(now.getTime() + SLUG_RESERVATION_TTL_MS),
+      })
+      .onConflictDoUpdate({
+        target: slugReservations.slug,
+        set: {
+          userId: user.id,
+          expiresAt: new Date(now.getTime() + SLUG_RESERVATION_TTL_MS),
+        },
+      });
+
+    const projectId = computeOnChainProjectId(slug);
+    return signProjectRegistration({
+      projectId,
+      payout: resolvedPayout as `0x${string}`,
+      parentId,
+      upstreamBps,
+      minUpstreamBps,
+    });
+  }
+
+  app.post("/api/projects/registration-sig", async (request) => {
+    const user = await requireAuth(request);
+    const body = ProjectRegistrationSigRequestSchema.parse(request.body);
+    return issueRegistrationSignatureForSlug({
+      user,
+      slug: body.slug,
+      payoutAddress: body.payoutAddress,
+      parentSlug: body.parentSlug,
+      upstreamBps: body.upstreamBps,
+      minUpstreamBps: body.minUpstreamBps,
+    });
+  });
+
+  app.post("/api/projects/:slug/registration-sig", async (request) => {
+    const user = await requireAuth(request);
+    const { slug } = request.params as { slug: string };
+    const rawBody =
+      request.body && typeof request.body === "object"
+        ? (request.body as Record<string, unknown>)
+        : {};
+    const body = ProjectRegistrationSigRequestSchema.parse({
+      ...rawBody,
+      slug,
+    });
+    return issueRegistrationSignatureForSlug({
+      user,
+      slug,
+      payoutAddress: body.payoutAddress,
+      parentSlug: body.parentSlug,
+      upstreamBps: body.upstreamBps,
+      minUpstreamBps: body.minUpstreamBps,
+    });
+  });
+
+  app.post("/api/projects", async (request, reply) => {
+    const user = await requireAuth(request);
+    const body = CreateProjectRequestSchema.parse(request.body);
+
+    const [existing] = await db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(eq(projects.slug, body.slug))
+      .limit(1);
+
+    if (existing) {
+      throw new AppError(409, ApiErrorCode.CONFLICT, `Slug "${body.slug}" is already taken`);
+    }
+
+    const now = new Date();
+    const [reservation] = await db
+      .select()
+      .from(slugReservations)
+      .where(and(eq(slugReservations.slug, body.slug), gt(slugReservations.expiresAt, now)))
+      .limit(1);
+
+    if (reservation && reservation.userId !== user.id && !user.isModerator) {
+      throw new AppError(
+        409,
+        ApiErrorCode.CONFLICT,
+        `Slug "${body.slug}" is currently reserved by another creator`,
+      );
+    }
+
+    if (body.forkplayJson && body.forkplayJson.slug !== body.slug) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "forkplayJson.slug must match project slug",
+      );
+    }
+
+    const onChainProjectId = computeOnChainProjectId(body.slug);
+
+    let verifiedEvent: Awaited<ReturnType<typeof verifyTxEvent>> | null = null;
+    if (body.txHash) {
+      verifiedEvent = await verifyTxEvent({
+        txHash: body.txHash as `0x${string}`,
+        contractAddress: contractAddresses.revenueSplitDag,
+        abi: revenueSplitDagAbi,
+        expectedEventName: "ProjectRegistered",
+      });
+    }
+
+    const [creatorProfile] = await db
+      .select()
+      .from(creatorProfiles)
+      .where(eq(creatorProfiles.userId, user.id))
+      .limit(1);
+
+    const payoutAddress = (
+      creatorProfile?.payoutAddress ??
+      user.walletAddress ??
+      "0x0000000000000000000000000000000000000001"
+    ).toLowerCase();
+
+    const flattened = computeFlattenedSplits({
+      payout: payoutAddress,
+      upstreamBps: 0,
+    });
+
+    const createdProject = await db.transaction(async (tx) => {
+      if (verifiedEvent) {
+        const eventProjectId =
+          typeof verifiedEvent.args.projectId === "string"
+            ? verifiedEvent.args.projectId.toLowerCase()
+            : null;
+        if (!eventProjectId || eventProjectId !== onChainProjectId.toLowerCase()) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "ProjectRegistered txHash does not match this project's onChainProjectId",
+          );
+        }
+
+        const dedup = await recordIndexedEventTx(tx, {
+          chainId: env.CHAIN_ID,
+          contractAddress: verifiedEvent.contractAddress,
+          eventName: verifiedEvent.eventName,
+          txHash: body.txHash!,
+          logIndex: verifiedEvent.logIndex,
+          blockNumber: verifiedEvent.blockNumber,
+          payloadJson: verifiedEvent.args,
+        });
+        if (!dedup.inserted) {
+          const [existingCfg] = await tx
+            .select({ id: splitConfigs.id })
+            .from(splitConfigs)
+            .where(eq(splitConfigs.txHash, body.txHash!.toLowerCase()))
+            .limit(1);
+          if (existingCfg) {
+            throw new AppError(
+              409,
+              ApiErrorCode.CONFLICT,
+              `Transaction ${body.txHash} has already been processed`,
+            );
+          }
+        }
+      }
+
+      const [project] = await tx
+        .insert(projects)
+        .values({
+          creatorId: user.id,
+          slug: body.slug,
+          title: body.title,
+          description: body.description,
+          engine: body.engine,
+          language: body.language,
+          buildFromScratch: body.buildFromScratch,
+          genre: body.genre ?? null,
+          githubOwner: body.githubOwner,
+          githubRepo: body.githubRepo,
+          defaultBranch: body.defaultBranch,
+          discoveryStatus: "DRAFT",
+          listingBondStatus: "NONE",
+          timeDelayedEnabled: body.timeDelayedEnabled,
+          defaultMinUpstreamBps: body.defaultMinUpstreamBps,
+          forkplayJson: body.forkplayJson ?? null,
+          onChainProjectId,
+        })
+        .returning();
+
+      if (!project) {
+        throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to insert project");
+      }
+
+      const [splitCfg] = await tx
+        .insert(splitConfigs)
+        .values({
+          projectId: project.id,
+          onChainSplitId: onChainProjectId,
+          splitHash: flattened.splitHash,
+          depth: flattened.depth,
+          totalBps: flattened.totalBps,
+          txHash: body.txHash ?? null,
+          syncedAt: body.txHash ? new Date() : null,
+        })
+        .returning();
+
+      if (splitCfg) {
+        await tx.insert(splitRecipients).values({
+          splitConfigId: splitCfg.id,
+          recipientProjectId: project.id,
+          recipientAddress: payoutAddress,
+          role: "CREATOR",
+          bps: 10_000,
+          depthFromChild: 0,
+        });
+      }
+
+      if (body.files && body.files.length > 0) {
+        await upsertProjectFingerprint(tx, project.id, body.files);
+      }
+
+      await tx.delete(slugReservations).where(eq(slugReservations.slug, body.slug));
+
+      return project;
+    });
+
+    if ((!body.files || body.files.length === 0) && env.GITHUB_TOKEN) {
+      try {
+        const octokit = new OctokitClient({ token: env.GITHUB_TOKEN });
+        const snapshot = await octokit.fetchRepoSourceSnapshot(
+          createdProject.githubOwner,
+          createdProject.githubRepo,
+        );
+        if (snapshot.length > 0) {
+          await upsertProjectFingerprint(db, createdProject.id, snapshot);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    await recalculateProjectDiscoveryScore(db, createdProject.id);
+    await upsertProjectEmbedding(db, createdProject.id).catch(() => undefined);
+
+    return reply.status(201).send({ project: createdProject });
+  });
+
+  app.get("/api/projects/:slug", async (request) => {
+    const { slug } = request.params as { slug: string };
+    const caller = await optionalAuth(request);
+    const project = await getProjectBySlugOrThrow(slug);
+
+    const isCreatorOrMod = Boolean(
+      caller && (caller.id === project.creatorId || caller.isModerator),
+    );
+    if (project.discoveryStatus === "DRAFT" && !isCreatorOrMod) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${slug}" not found`);
+    }
+
+    const [creator] = await db.select().from(users).where(eq(users.id, project.creatorId)).limit(1);
+
+    const [creatorProfile] = await db
+      .select()
+      .from(creatorProfiles)
+      .where(eq(creatorProfiles.userId, project.creatorId))
+      .limit(1);
+
+    const tiers = await db
+      .select()
+      .from(projectTiers)
+      .where(eq(projectTiers.projectId, project.id))
+      .orderBy(projectTiers.sortOrder);
+
+    const now = new Date();
+    let activeSubscription: typeof subscriptions.$inferSelect | null = null;
+    let activeTier: typeof projectTiers.$inferSelect | null = null;
+
+    if (caller) {
+      const [sub] = await db
+        .select()
+        .from(subscriptions)
+        .where(
+          and(
+            eq(subscriptions.projectId, project.id),
+            eq(subscriptions.subscriberId, caller.id),
+            eq(subscriptions.status, "ACTIVE"),
+            gt(subscriptions.expiresAt, now),
+          ),
+        )
+        .limit(1);
+      if (sub) {
+        activeSubscription = sub;
+        activeTier = tiers.find((t) => t.id === sub.tierId) ?? null;
+      }
+    }
+
+    const canAccessGatedBuilds = Boolean(
+      isCreatorOrMod || (activeSubscription && (activeTier?.grantsGatedBuilds ?? true)),
+    );
+    const canAccessDevBranch = Boolean(
+      isCreatorOrMod || (activeSubscription && (activeTier?.grantsPrivateBranch ?? true)),
+    );
+    const isFrozenOrBanned =
+      project.discoveryStatus === "FROZEN" || project.discoveryStatus === "BANNED";
+
+    const rawReleases = await db
+      .select()
+      .from(releaseAssets)
+      .where(eq(releaseAssets.projectId, project.id))
+      .orderBy(desc(releaseAssets.createdAt));
+
+    const releases = rawReleases.map((asset) => {
+      const lockedByFreeze = isFrozenOrBanned;
+      const canAccessThisAsset =
+        asset.kind === "DEV_BRANCH" ? canAccessDevBranch : canAccessGatedBuilds;
+      const lockedByGate = asset.isGated && asset.unlockStatus === "GATED" && !canAccessThisAsset;
+
+      const masked = lockedByFreeze || lockedByGate;
+      return {
+        ...asset,
+        url: masked ? null : asset.url,
+        githubBranch: masked ? null : asset.githubBranch,
+        accessGranted: !masked,
+        accessDeniedReason: lockedByFreeze
+          ? `PROJECT_${project.discoveryStatus}`
+          : lockedByGate
+            ? "PATRON_TIER_REQUIRED"
+            : null,
+      };
+    });
+
+    const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
+    const splitData = await getFlattenedSplitsForProject(project.id, payoutAddr);
+
+    const [parentEdge] = await db
+      .select()
+      .from(forkEdges)
+      .where(eq(forkEdges.childProjectId, project.id))
+      .limit(1);
+
+    let parentProject: { id: string; slug: string; title: string } | null = null;
+    if (parentEdge) {
+      const [p] = await db
+        .select({ id: projects.id, slug: projects.slug, title: projects.title })
+        .from(projects)
+        .where(eq(projects.id, parentEdge.parentProjectId))
+        .limit(1);
+      parentProject = p ?? null;
+    }
+
+    const childEdges = await db
+      .select({
+        edge: forkEdges,
+        child: {
+          id: projects.id,
+          slug: projects.slug,
+          title: projects.title,
+          discoveryStatus: projects.discoveryStatus,
+        },
+      })
+      .from(forkEdges)
+      .innerJoin(projects, eq(forkEdges.childProjectId, projects.id))
+      .where(eq(forkEdges.parentProjectId, project.id));
+
+    const reports = await db
+      .select()
+      .from(provenanceReports)
+      .where(eq(provenanceReports.candidateProjectId, project.id))
+      .orderBy(desc(provenanceReports.createdAt));
+
+    const activeCurations = await db
+      .select({
+        entry: curationEntries,
+        curator: users,
+        list: curationLists,
+      })
+      .from(curationEntries)
+      .innerJoin(users, eq(curationEntries.curatorId, users.id))
+      .innerJoin(curationLists, eq(curationEntries.listId, curationLists.id))
+      .where(and(eq(curationEntries.projectId, project.id), eq(curationEntries.status, "ACTIVE")));
+
+    const accessRequests = isCreatorOrMod
+      ? await db
+          .select()
+          .from(patronAccessRequests)
+          .where(eq(patronAccessRequests.projectId, project.id))
+          .orderBy(desc(patronAccessRequests.createdAt))
+      : caller
+        ? await db
+            .select()
+            .from(patronAccessRequests)
+            .where(
+              and(
+                eq(patronAccessRequests.projectId, project.id),
+                eq(patronAccessRequests.patronId, caller.id),
+              ),
+            )
+            .orderBy(desc(patronAccessRequests.createdAt))
+        : [];
+
+    return {
+      project,
+      creator: creator ? toUserSummary(creator) : null,
+      creatorProfile: creatorProfile ?? null,
+      tiers,
+      releases,
+      frozen: isFrozenOrBanned,
+      splitConfig: splitData.splitConfig,
+      splitRecipients: splitData.splits,
+      parentFork: parentEdge ? { edge: parentEdge, project: parentProject } : null,
+      childForks: childEdges.map((c) => ({ edge: c.edge, project: c.child })),
+      provenanceReports: reports,
+      curatorEntries: activeCurations.map((c) => ({
+        ...c.entry,
+        curator: toUserSummary(c.curator),
+        list: { id: c.list.id, slug: c.list.slug, title: c.list.title },
+      })),
+      patronAccessRequests: accessRequests,
+      viewerContext: {
+        isCreator: Boolean(caller && caller.id === project.creatorId),
+        isModerator: Boolean(caller?.isModerator),
+        isActivePatron: Boolean(activeSubscription),
+        activeSubscription,
+      },
+    };
+  });
+
+  app.patch("/api/projects/:slug", async (request) => {
+    const user = await requireAuth(request);
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+
+    if (project.creatorId !== user.id && !user.isModerator) {
+      throw new AppError(403, ApiErrorCode.FORBIDDEN, "Only the project creator can edit");
+    }
+
+    const body = UpdateProjectRequestSchema.parse(request.body);
+    const [updated] = await db
+      .update(projects)
+      .set({
+        ...(body.title !== undefined ? { title: body.title } : {}),
+        ...(body.description !== undefined ? { description: body.description } : {}),
+        ...(body.engine !== undefined ? { engine: body.engine } : {}),
+        ...(body.language !== undefined ? { language: body.language } : {}),
+        ...(body.genre !== undefined ? { genre: body.genre } : {}),
+        ...(body.defaultBranch !== undefined ? { defaultBranch: body.defaultBranch } : {}),
+        ...(body.timeDelayedEnabled !== undefined
+          ? { timeDelayedEnabled: body.timeDelayedEnabled }
+          : {}),
+        ...(body.defaultMinUpstreamBps !== undefined
+          ? { defaultMinUpstreamBps: body.defaultMinUpstreamBps }
+          : {}),
+        ...(body.forkplayJson !== undefined ? { forkplayJson: body.forkplayJson } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(projects.id, project.id))
+      .returning();
+
+    if (updated) {
+      await upsertProjectEmbedding(db, updated.id).catch(() => undefined);
+    }
+
+    return { project: updated };
+  });
+
+  app.post("/api/projects/:slug/bond-confirm", async (request) => {
+    const user = await requireAuth(request);
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+
+    if (project.creatorId !== user.id && !user.isModerator) {
+      throw new AppError(403, ApiErrorCode.FORBIDDEN, "Only creator or moderator can confirm bond");
+    }
+
+    const body = BondConfirmRequestSchema.parse(request.body);
+    const verified = await verifyTxEvent({
+      txHash: body.txHash as `0x${string}`,
+      contractAddress: contractAddresses.listingAndCurationStake,
+      abi: listingAndCurationStakeAbi,
+      expectedEventName: "ListingBondPosted",
+    });
+
+    const eventProjectId =
+      typeof verified.args.projectId === "string" ? verified.args.projectId.toLowerCase() : null;
+    if (
+      project.onChainProjectId &&
+      eventProjectId &&
+      eventProjectId !== project.onChainProjectId.toLowerCase()
+    ) {
+      throw new AppError(
+        400,
+        ApiErrorCode.CHAIN_TX_INVALID,
+        "ListingBondPosted txHash does not match this project's onChainProjectId",
+      );
+    }
+
+    const updated = await db.transaction(async (tx) => {
+      const dedup = await recordIndexedEventTx(tx, {
+        chainId: env.CHAIN_ID,
+        contractAddress: verified.contractAddress,
+        eventName: verified.eventName,
+        txHash: body.txHash,
+        logIndex: verified.logIndex,
+        blockNumber: verified.blockNumber,
+        payloadJson: verified.args,
+      });
+
+      if (!dedup.inserted && project.listingBondStatus !== "BONDED") {
+        const [otherProject] = project.onChainProjectId
+          ? await tx
+              .select({ id: projects.id })
+              .from(projects)
+              .where(
+                and(
+                  eq(projects.onChainProjectId, project.onChainProjectId.toLowerCase()),
+                  ne(projects.id, project.id),
+                ),
+              )
+              .limit(1)
+          : [];
+        if (otherProject) {
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            `Transaction ${body.txHash} has already been processed`,
+          );
+        }
+      }
+
+      if (project.listingBondStatus === "BONDED") {
+        return project;
+      }
+
+      const [row] = await tx
+        .update(projects)
+        .set({
+          listingBondStatus: "BONDED",
+          updatedAt: new Date(),
+        })
+        .where(eq(projects.id, project.id))
+        .returning();
+
+      return row;
+    });
+
+    return { project: updated };
+  });
+
+  app.post("/api/projects/:slug/vouch", async (request) => {
+    const user = await requireAuth(request);
+    if (!user.isVerifiedCreator && !user.isVerifiedCurator && !user.isModerator) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "Only verified creators, verified curators, or moderators can vouch for projects",
+      );
+    }
+
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+
+    if (project.creatorId === user.id && !user.isModerator) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "Creators cannot vouch for their own project",
+      );
+    }
+
+    const body = VouchProjectRequestSchema.parse(request.body ?? {});
+
+    await db
+      .insert(projectVouches)
+      .values({
+        projectId: project.id,
+        voucherId: user.id,
+        comment: body.comment ?? null,
+      })
+      .onConflictDoNothing({
+        target: [projectVouches.projectId, projectVouches.voucherId],
+      });
+
+    let nextBondStatus = project.listingBondStatus;
+    if (nextBondStatus === "NONE") {
+      nextBondStatus = "VOUCHED";
+    }
+
+    let nextDiscoveryStatus = project.discoveryStatus;
+    if (project.discoveryStatus === "PENDING_BOND" || project.discoveryStatus === "DRAFT") {
+      const scan = await scanProjectProvenance({
+        candidateProjectId: project.id,
+        triggeredByUserId: user.id,
+      });
+      if (!scan.isSuspectedParasite) {
+        nextDiscoveryStatus = "PUBLIC";
+      } else {
+        nextDiscoveryStatus = "SUSPECTED_PARASITE";
+      }
+    }
+
+    const [updated] = await db
+      .update(projects)
+      .set({
+        listingBondStatus: nextBondStatus,
+        discoveryStatus: nextDiscoveryStatus,
+        updatedAt: new Date(),
+      })
+      .where(eq(projects.id, project.id))
+      .returning();
+
+    if (updated) {
+      await upsertProjectEmbedding(db, updated.id).catch(() => undefined);
+    }
+
+    return { project: updated };
+  });
+
+  app.post("/api/projects/:slug/publish", async (request) => {
+    const user = await requireAuth(request);
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+
+    if (project.creatorId !== user.id && !user.isModerator) {
+      throw new AppError(403, ApiErrorCode.FORBIDDEN, "Only creator or moderator can publish");
+    }
+
+    if (project.discoveryStatus === "FROZEN" || project.discoveryStatus === "BANNED") {
+      throw new AppError(
+        403,
+        ApiErrorCode.PROJECT_FROZEN,
+        `Cannot publish project while discoveryStatus is ${project.discoveryStatus}`,
+      );
+    }
+
+    const body = PublishProjectRequestSchema.parse(request.body ?? {});
+
+    let currentBondStatus = project.listingBondStatus;
+
+    if (body.txHash) {
+      let matched = false;
+      let bondEvt: Awaited<ReturnType<typeof verifyTxEvent>> | null = null;
+      try {
+        bondEvt = await verifyTxEvent({
+          txHash: body.txHash as `0x${string}`,
+          contractAddress: contractAddresses.listingAndCurationStake,
+          abi: listingAndCurationStakeAbi,
+          expectedEventName: "ListingBondPosted",
+        });
+      } catch {
+        bondEvt = null;
+      }
+
+      if (bondEvt) {
+        const eventProjectId =
+          typeof bondEvt.args.projectId === "string" ? bondEvt.args.projectId.toLowerCase() : null;
+        if (
+          project.onChainProjectId &&
+          (!eventProjectId || eventProjectId !== project.onChainProjectId.toLowerCase())
+        ) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "ListingBondPosted txHash does not match this project's onChainProjectId",
+          );
+        }
+
+        await db.transaction(async (tx) => {
+          const dedup = await recordIndexedEventTx(tx, {
+            chainId: env.CHAIN_ID,
+            contractAddress: bondEvt.contractAddress,
+            eventName: bondEvt.eventName,
+            txHash: body.txHash!,
+            logIndex: bondEvt.logIndex,
+            blockNumber: bondEvt.blockNumber,
+            payloadJson: bondEvt.args,
+          });
+          if (!dedup.inserted && currentBondStatus !== "BONDED") {
+            const [otherProject] = project.onChainProjectId
+              ? await tx
+                  .select({ id: projects.id })
+                  .from(projects)
+                  .where(
+                    and(
+                      eq(projects.onChainProjectId, project.onChainProjectId.toLowerCase()),
+                      ne(projects.id, project.id),
+                    ),
+                  )
+                  .limit(1)
+              : [];
+            if (otherProject) {
+              throw new AppError(
+                409,
+                ApiErrorCode.CONFLICT,
+                `Transaction ${body.txHash} has already been processed`,
+              );
+            }
+          }
+          if (currentBondStatus !== "BONDED") {
+            await tx
+              .update(projects)
+              .set({ listingBondStatus: "BONDED", updatedAt: new Date() })
+              .where(eq(projects.id, project.id));
+          }
+        });
+        currentBondStatus = "BONDED";
+        matched = true;
+      }
+
+      if (!matched) {
+        const regEvt = await verifyTxEvent({
+          txHash: body.txHash as `0x${string}`,
+          contractAddress: contractAddresses.revenueSplitDag,
+          abi: revenueSplitDagAbi,
+          expectedEventName: "ProjectRegistered",
+        });
+        const eventProjectId =
+          typeof regEvt.args.projectId === "string" ? regEvt.args.projectId.toLowerCase() : null;
+        if (
+          project.onChainProjectId &&
+          (!eventProjectId || eventProjectId !== project.onChainProjectId.toLowerCase())
+        ) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "ProjectRegistered txHash does not match this project's onChainProjectId",
+          );
+        }
+
+        await db.transaction(async (tx) => {
+          const dedup = await recordIndexedEventTx(tx, {
+            chainId: env.CHAIN_ID,
+            contractAddress: regEvt.contractAddress,
+            eventName: regEvt.eventName,
+            txHash: body.txHash!,
+            logIndex: regEvt.logIndex,
+            blockNumber: regEvt.blockNumber,
+            payloadJson: regEvt.args,
+          });
+          if (!dedup.inserted) {
+            const [otherCfg] = await tx
+              .select({ id: splitConfigs.id })
+              .from(splitConfigs)
+              .where(
+                and(
+                  eq(splitConfigs.txHash, body.txHash!.toLowerCase()),
+                  ne(splitConfigs.projectId, project.id),
+                ),
+              )
+              .limit(1);
+            if (otherCfg) {
+              throw new AppError(
+                409,
+                ApiErrorCode.CONFLICT,
+                `Transaction ${body.txHash} has already been processed`,
+              );
+            }
+          }
+          await tx
+            .update(splitConfigs)
+            .set({
+              txHash: body.txHash!,
+              syncedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(splitConfigs.projectId, project.id));
+        });
+      }
+    }
+
+    const vouches = await db
+      .select({ id: projectVouches.id })
+      .from(projectVouches)
+      .where(eq(projectVouches.projectId, project.id));
+
+    const isBondOrVouchSatisfied =
+      currentBondStatus === "BONDED" || currentBondStatus === "VOUCHED" || vouches.length >= 1;
+
+    if (!isBondOrVouchSatisfied) {
+      await db
+        .update(projects)
+        .set({
+          discoveryStatus: "PENDING_BOND",
+          updatedAt: new Date(),
+        })
+        .where(eq(projects.id, project.id));
+
+      throw new AppError(
+        402,
+        ApiErrorCode.PENDING_BOND,
+        "Project requires a listing bond or a vouch from a verified creator/curator before publishing to PUBLIC discovery.",
+      );
+    }
+
+    const scan = await scanProjectProvenance({
+      candidateProjectId: project.id,
+      files: body.files,
+      triggeredByUserId: user.id,
+    });
+
+    if (scan.isSuspectedParasite) {
+      throw new AppError(
+        409,
+        ApiErrorCode.PARASITE_DETECTED,
+        "Provenance scan detected high codebase overlap without an upstream revenue split; project flagged as SUSPECTED_PARASITE.",
+        { scan },
+      );
+    }
+
+    const [published] = await db
+      .update(projects)
+      .set({
+        discoveryStatus: "PUBLIC",
+        listingBondStatus:
+          currentBondStatus === "NONE" && vouches.length >= 1 ? "VOUCHED" : currentBondStatus,
+        updatedAt: new Date(),
+      })
+      .where(eq(projects.id, project.id))
+      .returning();
+
+    if (published) {
+      await upsertProjectEmbedding(db, published.id).catch(() => undefined);
+    }
+
+    return { project: published, provenanceScan: scan };
+  });
+
+  app.post("/api/projects/:slug/tiers", async (request, reply) => {
+    const user = await requireAuth(request);
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+
+    if (project.creatorId !== user.id && !user.isModerator) {
+      throw new AppError(403, ApiErrorCode.FORBIDDEN, "Only creator can manage tiers");
+    }
+
+    const body = CreateTierRequestSchema.parse(request.body);
+    if (body.id) {
+      const [updated] = await db
+        .update(projectTiers)
+        .set({
+          name: body.name,
+          description: body.description,
+          priceUsdc: body.priceUsdc,
+          billingPeriodDays: body.billingPeriodDays,
+          voteWeight: body.voteWeight,
+          grantsPrivateBranch: body.grantsPrivateBranch,
+          grantsGatedBuilds: body.grantsGatedBuilds,
+          sortOrder: body.sortOrder,
+          isActive: body.isActive,
+        })
+        .where(and(eq(projectTiers.id, body.id), eq(projectTiers.projectId, project.id)))
+        .returning();
+
+      if (!updated) {
+        throw new AppError(404, ApiErrorCode.NOT_FOUND, "Tier not found for project");
+      }
+      return { tier: updated };
+    }
+
+    const [tier] = await db
+      .insert(projectTiers)
+      .values({
+        projectId: project.id,
+        name: body.name,
+        description: body.description,
+        priceUsdc: body.priceUsdc,
+        billingPeriodDays: body.billingPeriodDays,
+        voteWeight: body.voteWeight,
+        grantsPrivateBranch: body.grantsPrivateBranch,
+        grantsGatedBuilds: body.grantsGatedBuilds,
+        sortOrder: body.sortOrder,
+        isActive: body.isActive,
+      })
+      .returning();
+
+    return reply.status(201).send({ tier });
+  });
+
+  app.get("/api/projects/:slug/split-preview", async (request) => {
+    const caller = await optionalAuth(request);
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+    const query = SplitPreviewQuerySchema.parse(request.query);
+
+    const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
+    const { splits } = await getFlattenedSplitsForProject(project.id, payoutAddr);
+
+    const curator = await resolveCuratorForPayment(project.id, query.curatorId, caller);
+
+    const breakdown = previewPaymentBreakdownUsdc({
+      flattenedSplits: splits,
+      amountUsdc: query.amountUsdc,
+      curator: curator?.curatorWallet ?? null,
+      curatorBps: curator?.curatorBps ?? 0,
+      protocolFeeBps: env.PROTOCOL_FEE_BPS,
+      protocolTreasury: env.PROTOCOL_TREASURY_ADDRESS || null,
+    });
+
+    return {
+      projectSlug: project.slug,
+      amountUsdc: breakdown.totalAmountUsdc,
+      protocolFeeBaseUnits: breakdown.protocolFeeBaseUnits.toString(),
+      protocolFeeUsdc: breakdown.protocolFeeUsdc,
+      protocolFeeEntry: breakdown.protocolFeeEntry
+        ? {
+            ...breakdown.protocolFeeEntry,
+            amountBaseUnits: breakdown.protocolFeeEntry.amountBaseUnits.toString(),
+          }
+        : null,
+      netAmountUsdc: breakdown.netAmountUsdc,
+      curatorEntry: breakdown.curatorEntry
+        ? {
+            ...breakdown.curatorEntry,
+            amountBaseUnits: breakdown.curatorEntry.amountBaseUnits.toString(),
+          }
+        : null,
+      entries: breakdown.entries.map((e) => ({
+        ...e,
+        amountBaseUnits: e.amountBaseUnits.toString(),
+      })),
+    };
+  });
+
+  app.post("/api/projects/:slug/checkout-session", async (request, reply) => {
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+    const body = CheckoutSessionRequestSchema.parse(request.body);
+
+    let buyerId = "anonymous";
+    let caller: Awaited<ReturnType<typeof optionalAuth>> = null;
+    let amountUsdc = body.amountUsdc ?? "0";
+    let tierId: string | undefined;
+
+    if (body.kind === "SUBSCRIPTION") {
+      const user = await requireAuth(request);
+      caller = user;
+      buyerId = user.id;
+
+      const [tier] = await db
+        .select()
+        .from(projectTiers)
+        .where(
+          and(
+            eq(projectTiers.id, body.tierId!),
+            eq(projectTiers.projectId, project.id),
+            eq(projectTiers.isActive, true),
+          ),
+        )
+        .limit(1);
+
+      if (!tier) {
+        throw new AppError(404, ApiErrorCode.NOT_FOUND, "Active subscription tier not found");
+      }
+
+      tierId = tier.id;
+      amountUsdc = tier.priceUsdc;
+    } else {
+      caller = await optionalAuth(request);
+      buyerId = caller?.id ?? "anonymous";
+    }
+
+    const curator = await resolveCuratorForPayment(project.id, body.curatorRefId, caller);
+
+    let customCheckoutUrl: string | undefined;
+    if (body.provider === "TELEGRAM_TRIBUTE") {
+      const [creatorProfile] = await db
+        .select({
+          tributeUrl: creatorProfiles.tributeUrl,
+          tributeDonateUrl: creatorProfiles.tributeDonateUrl,
+        })
+        .from(creatorProfiles)
+        .where(eq(creatorProfiles.userId, project.creatorId))
+        .limit(1);
+
+      const safeSlug = project.slug.replace(/[^a-zA-Z0-9_]/g, "_");
+      customCheckoutUrl =
+        body.kind === "SUBSCRIPTION"
+          ? (creatorProfile?.tributeUrl ?? `${env.TRIBUTE_APP_URL}?startapp=s_${safeSlug}`)
+          : (creatorProfile?.tributeDonateUrl ??
+            creatorProfile?.tributeUrl ??
+            `${env.TRIBUTE_APP_URL}?startapp=d_${safeSlug}`);
+    }
+
+    const session = await defaultPaymentAdapter.createCheckoutSession({
+      kind: body.kind,
+      provider: body.provider,
+      customCheckoutUrl,
+      projectId: project.id,
+      tierId,
+      amountUsdc,
+      buyerId,
+      curatorRefId: curator?.curatorUserId,
+    });
+
+    return reply.status(201).send(session);
+  });
+
+  app.post("/api/dev/mock-stripe/complete", async (request) => {
+    if (!env.ENABLE_DEV_AUTH || env.NODE_ENV === "production") {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "Mock Stripe completion endpoint is disabled in this environment",
+      );
+    }
+
+    const body = z
+      .object({
+        externalPaymentId: z.string().min(1).max(128),
+      })
+      .parse(request.body);
+
+    return defaultPaymentAdapter.completeCheckoutSession(body.externalPaymentId);
+  });
+
+  app.post("/api/webhooks/stripe", async (request) => {
+    if (!env.STRIPE_WEBHOOK_SECRET) {
+      throw new AppError(
+        501,
+        ApiErrorCode.NOT_CONFIGURED,
+        "STRIPE_WEBHOOK_SECRET is not configured",
+      );
+    }
+
+    const rawBody = request.rawBody ?? Buffer.from(JSON.stringify(request.body ?? {}));
+    const sigHeader = request.headers["stripe-signature"];
+    const normalizedSig = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+
+    if (!verifyStripeWebhookSignature(rawBody, normalizedSig, env.STRIPE_WEBHOOK_SECRET)) {
+      throw new AppError(401, ApiErrorCode.INVALID_SIGNATURE, "Invalid Stripe webhook signature");
+    }
+
+    const payload = (request.body ?? {}) as {
+      type?: string;
+      data?: { object?: { id?: string } };
+    };
+    if (payload.type === "checkout.session.completed" && payload.data?.object?.id) {
+      await defaultPaymentAdapter.completeCheckoutSession(payload.data.object.id);
+      return { ok: true, completedSessionId: payload.data.object.id };
+    }
+
+    return { ok: true, ignored: true };
+  });
+
+  app.post("/api/projects/:slug/subscribe", async (request, reply) => {
+    const user = await requireAuth(request);
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+    const body = SubscribeRequestSchema.parse(request.body);
+
+    const [tier] = await db
+      .select()
+      .from(projectTiers)
+      .where(
+        and(
+          eq(projectTiers.id, body.tierId),
+          eq(projectTiers.projectId, project.id),
+          eq(projectTiers.isActive, true),
+        ),
+      )
+      .limit(1);
+
+    if (!tier) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, "Active subscription tier not found");
+    }
+
+    const curator = await resolveCuratorForPayment(project.id, body.curatorRefId, user);
+    const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
+    const { splitConfig } = await getFlattenedSplitsForProject(project.id, payoutAddr);
+
+    let verifiedOnChain: Awaited<ReturnType<typeof verifyTxEvent>> | null = null;
+    const externalSubscriptionId: string | null = body.externalPaymentId ?? null;
+    let amountUsdc = tier.priceUsdc;
+
+    if (body.paymentRail === "USDC_ONCHAIN") {
+      if (!user.walletAddress) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Authenticated account must have a linked walletAddress for USDC_ONCHAIN subscriptions",
+        );
+      }
+      if (!body.txHash) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "txHash is required for USDC_ONCHAIN subscriptions",
+        );
+      }
+      verifiedOnChain = await verifyTxEvent({
+        txHash: body.txHash as `0x${string}`,
+        contractAddress: contractAddresses.patronageVault,
+        abi: patronageVaultAbi,
+        expectedEventName: "Subscribed",
+      });
+      const eventProjectId =
+        typeof verifiedOnChain.args.projectId === "string"
+          ? verifiedOnChain.args.projectId.toLowerCase()
+          : null;
+      if (
+        project.onChainProjectId &&
+        (!eventProjectId || eventProjectId !== project.onChainProjectId.toLowerCase())
+      ) {
+        throw new AppError(
+          400,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "Subscribed txHash does not match this project's onChainProjectId",
+        );
+      }
+      const eventSubscriber =
+        typeof verifiedOnChain.args.subscriber === "string"
+          ? verifiedOnChain.args.subscriber.toLowerCase()
+          : null;
+      if (!eventSubscriber || eventSubscriber !== user.walletAddress.toLowerCase()) {
+        throw new AppError(
+          403,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "Subscribed txHash payer does not match authenticated wallet address",
+        );
+      }
+      if (curator) {
+        const eventCurator =
+          typeof verifiedOnChain.args.curator === "string"
+            ? verifiedOnChain.args.curator.toLowerCase()
+            : null;
+        const eventCuratorBps = Number(verifiedOnChain.args.curatorBps ?? 0);
+        if (
+          eventCurator !== curator.curatorWallet.toLowerCase() ||
+          eventCuratorBps !== curator.curatorBps
+        ) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "On-chain curator referral does not match curatorRefId",
+          );
+        }
+      }
+      if (typeof verifiedOnChain.args.amount === "string") {
+        const onChainBase = BigInt(verifiedOnChain.args.amount);
+        if (onChainBase < parseUsdcToBaseUnits(tier.priceUsdc)) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "On-chain subscription amount is below tier price",
+          );
+        }
+        amountUsdc = formatBaseUnitsToUsdc(onChainBase);
+      }
+    } else {
+      const expectedProvider =
+        body.paymentRail === "TELEGRAM_TRIBUTE" ? "TELEGRAM_TRIBUTE" : "FIAT_ADAPTER";
+      if (!body.externalPaymentId) {
+        throw new AppError(
+          402,
+          ApiErrorCode.PAYMENT_REQUIRED,
+          `externalPaymentId from a confirmed checkout session is required for ${body.paymentRail}`,
+        );
+      }
+      const check = await defaultPaymentAdapter.verifyPayment(body.externalPaymentId, {
+        kind: "SUBSCRIPTION",
+        provider: expectedProvider,
+        projectId: project.id,
+        tierId: tier.id,
+        amountUsdc: tier.priceUsdc,
+      });
+      if (!check.confirmed) {
+        throw new AppError(
+          402,
+          ApiErrorCode.PAYMENT_REQUIRED,
+          check.reason ?? "Checkout session is not confirmed",
+        );
+      }
+      defaultPaymentAdapter.consumePayment(body.externalPaymentId);
+    }
+
+    const now = new Date();
+    const durationMs = tier.billingPeriodDays * 24 * 60 * 60 * 1000;
+
+    const txResult = await db.transaction(async (tx) => {
+      if (verifiedOnChain && body.txHash) {
+        const dedup = await recordIndexedEventTx(tx, {
+          chainId: env.CHAIN_ID,
+          contractAddress: verifiedOnChain.contractAddress,
+          eventName: verifiedOnChain.eventName,
+          txHash: body.txHash,
+          logIndex: verifiedOnChain.logIndex,
+          blockNumber: verifiedOnChain.blockNumber,
+          payloadJson: verifiedOnChain.args,
+        });
+
+        if (!dedup.inserted) {
+          const txHashLower = body.txHash.toLowerCase();
+          const [existingSub] = await tx
+            .select()
+            .from(subscriptions)
+            .where(eq(subscriptions.txHash, txHashLower))
+            .limit(1);
+
+          if (
+            existingSub &&
+            existingSub.projectId === project.id &&
+            existingSub.subscriberId === user.id
+          ) {
+            const ledger = await tx
+              .select()
+              .from(splitLedgerEntries)
+              .where(
+                and(
+                  eq(splitLedgerEntries.paymentType, "SUBSCRIPTION"),
+                  eq(splitLedgerEntries.paymentId, existingSub.id),
+                ),
+              );
+            return {
+              duplicate: true,
+              subscription: existingSub,
+              ledgerEntries: ledger,
+            };
+          }
+
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            `Transaction ${body.txHash} has already been processed`,
+          );
+        }
+      }
+
+      const [existingActive] = await tx
+        .select()
+        .from(subscriptions)
+        .where(
+          and(
+            eq(subscriptions.projectId, project.id),
+            eq(subscriptions.subscriberId, user.id),
+            eq(subscriptions.status, "ACTIVE"),
+          ),
+        )
+        .limit(1);
+
+      const baseMs =
+        existingActive && existingActive.expiresAt.getTime() > now.getTime()
+          ? existingActive.expiresAt.getTime()
+          : now.getTime();
+      const expiresAt = new Date(baseMs + durationMs);
+
+      let subRow: typeof subscriptions.$inferSelect | undefined;
+      if (existingActive) {
+        const [updated] = await tx
+          .update(subscriptions)
+          .set({
+            tierId: tier.id,
+            amountUsdc,
+            paymentRail: body.paymentRail,
+            curatorRefId: curator?.curatorUserId ?? existingActive.curatorRefId,
+            txHash: body.txHash?.toLowerCase() ?? existingActive.txHash,
+            externalSubscriptionId: externalSubscriptionId ?? existingActive.externalSubscriptionId,
+            expiresAt,
+            updatedAt: now,
+          })
+          .where(eq(subscriptions.id, existingActive.id))
+          .returning();
+        subRow = updated;
+      } else {
+        const [inserted] = await tx
+          .insert(subscriptions)
+          .values({
+            projectId: project.id,
+            tierId: tier.id,
+            subscriberId: user.id,
+            subscriberWallet: user.walletAddress ?? null,
+            paymentRail: body.paymentRail,
+            amountUsdc,
+            curatorRefId: curator?.curatorUserId ?? null,
+            txHash: body.txHash?.toLowerCase() ?? null,
+            externalSubscriptionId,
+            status: "ACTIVE",
+            startedAt: now,
+            expiresAt,
+          })
+          .returning();
+        subRow = inserted;
+      }
+
+      if (!subRow) {
+        throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to persist subscription");
+      }
+
+      const activePatrons = await tx
+        .select({ subscriberId: subscriptions.subscriberId })
+        .from(subscriptions)
+        .where(
+          and(
+            eq(subscriptions.projectId, project.id),
+            eq(subscriptions.status, "ACTIVE"),
+            gt(subscriptions.expiresAt, now),
+          ),
+        );
+      const uniquePatronsCount = new Set(activePatrons.map((p) => p.subscriberId)).size;
+
+      await tx
+        .update(projects)
+        .set({
+          activePatronsCount: uniquePatronsCount,
+          totalRaisedUsdc: sql`${projects.totalRaisedUsdc} + ${amountUsdc}::numeric`,
+          updatedAt: now,
+        })
+        .where(eq(projects.id, project.id));
+
+      const ledger = await recordSplitLedgerEntries(tx, {
+        paymentType: "SUBSCRIPTION",
+        paymentId: subRow.id,
+        projectId: project.id,
+        splitConfigId: splitConfig?.id ?? null,
+        fallbackRecipientAddress: payoutAddr,
+        amountUsdc,
+        paymentRail: body.paymentRail,
+        curatorAddress: curator?.curatorWallet ?? null,
+        curatorUserId: curator?.curatorUserId ?? null,
+        curatorBps: curator?.curatorBps ?? 0,
+        txHash: body.txHash?.toLowerCase() ?? null,
+      });
+
+      await recalculateProjectDiscoveryScore(tx, project.id);
+
+      return {
+        duplicate: false,
+        subscription: subRow,
+        ledgerEntries: ledger,
+      };
+    });
+
+    if (!txResult.duplicate && txResult.subscription) {
+      await evaluateProjectUnlocks(project.id);
+      await recordServerInteractionBestEffort({
+        userId: user.id,
+        projectId: project.id,
+        eventType: "SUBSCRIBE",
+        context: { tierId: tier.id },
+      });
+
+      await dispatchNotification({
+        userId: project.creatorId,
+        projectId: project.id,
+        type: "SUBSCRIPTION_CREATED",
+        title: `New Patron on ${project.title}`,
+        body: `${user.displayName} subscribed to "${tier.name}" (${amountUsdc} USDC via ${body.paymentRail}).`,
+        payloadJson: {
+          projectSlug: project.slug,
+          tierId: tier.id,
+          amountUsdc,
+          paymentRail: body.paymentRail,
+        },
+      });
+
+      if (tier.grantsPrivateBranch && user.githubLogin) {
+        await db
+          .insert(patronAccessRequests)
+          .values({
+            projectId: project.id,
+            patronId: user.id,
+            githubUsername: user.githubLogin,
+            status: "APPROVED",
+            reviewedById: project.creatorId,
+          })
+          .onConflictDoUpdate({
+            target: [patronAccessRequests.projectId, patronAccessRequests.patronId],
+            set: {
+              githubUsername: user.githubLogin,
+              status: "APPROVED",
+              reviewedById: project.creatorId,
+              updatedAt: now,
+            },
+          });
+
+        try {
+          const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
+          await octokit.addCollaborator(
+            project.githubOwner,
+            project.githubRepo,
+            user.githubLogin,
+            "pull",
+          );
+        } catch {
+          // Best-effort collaborator grant
+        }
+      }
+    }
+
+    return reply.status(txResult.duplicate ? 200 : 201).send({
+      subscription: txResult.subscription,
+      ledgerEntries: txResult.ledgerEntries,
+      duplicate: txResult.duplicate,
+    });
+  });
+
+  app.post("/api/projects/:slug/donate", async (request, reply) => {
+    const caller = await optionalAuth(request);
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+    const body = DonateRequestSchema.parse(request.body);
+
+    const curator = await resolveCuratorForPayment(project.id, body.curatorRefId, caller);
+    const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
+    const { splitConfig } = await getFlattenedSplitsForProject(project.id, payoutAddr);
+
+    let verifiedOnChain: Awaited<ReturnType<typeof verifyTxEvent>> | null = null;
+    const externalPaymentId: string | null = body.externalPaymentId ?? null;
+    let amountUsdc = body.amountUsdc;
+
+    if (body.paymentRail === "USDC_ONCHAIN") {
+      if (!body.txHash) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "txHash is required for USDC_ONCHAIN donations",
+        );
+      }
+      verifiedOnChain = await verifyTxEvent({
+        txHash: body.txHash as `0x${string}`,
+        contractAddress: contractAddresses.patronageVault,
+        abi: patronageVaultAbi,
+        expectedEventName: "Donated",
+      });
+      const eventProjectId =
+        typeof verifiedOnChain.args.projectId === "string"
+          ? verifiedOnChain.args.projectId.toLowerCase()
+          : null;
+      if (
+        project.onChainProjectId &&
+        (!eventProjectId || eventProjectId !== project.onChainProjectId.toLowerCase())
+      ) {
+        throw new AppError(
+          400,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "Donated txHash does not match this project's onChainProjectId",
+        );
+      }
+      if (caller?.walletAddress) {
+        const eventDonor =
+          typeof verifiedOnChain.args.donor === "string"
+            ? verifiedOnChain.args.donor.toLowerCase()
+            : null;
+        if (!eventDonor || eventDonor !== caller.walletAddress.toLowerCase()) {
+          throw new AppError(
+            403,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "Donated txHash donor does not match authenticated wallet address",
+          );
+        }
+      }
+      if (curator) {
+        const eventCurator =
+          typeof verifiedOnChain.args.curator === "string"
+            ? verifiedOnChain.args.curator.toLowerCase()
+            : null;
+        const eventCuratorBps = Number(verifiedOnChain.args.curatorBps ?? 0);
+        if (
+          eventCurator !== curator.curatorWallet.toLowerCase() ||
+          eventCuratorBps !== curator.curatorBps
+        ) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "On-chain curator referral does not match curatorRefId",
+          );
+        }
+      }
+      if (typeof verifiedOnChain.args.amount === "string") {
+        amountUsdc = formatBaseUnitsToUsdc(BigInt(verifiedOnChain.args.amount));
+      }
+    } else {
+      const expectedProvider =
+        body.paymentRail === "TELEGRAM_TRIBUTE" ? "TELEGRAM_TRIBUTE" : "FIAT_ADAPTER";
+      if (!body.externalPaymentId) {
+        throw new AppError(
+          402,
+          ApiErrorCode.PAYMENT_REQUIRED,
+          `externalPaymentId from a confirmed checkout session is required for ${body.paymentRail} donations`,
+        );
+      }
+      const check = await defaultPaymentAdapter.verifyPayment(body.externalPaymentId, {
+        kind: "DONATION",
+        provider: expectedProvider,
+        projectId: project.id,
+        amountUsdc: body.amountUsdc,
+      });
+      if (!check.confirmed) {
+        throw new AppError(
+          402,
+          ApiErrorCode.PAYMENT_REQUIRED,
+          check.reason ?? "Donation payment is not confirmed",
+        );
+      }
+      defaultPaymentAdapter.consumePayment(body.externalPaymentId);
+    }
+
+    const txResult = await db.transaction(async (tx) => {
+      if (verifiedOnChain && body.txHash) {
+        const dedup = await recordIndexedEventTx(tx, {
+          chainId: env.CHAIN_ID,
+          contractAddress: verifiedOnChain.contractAddress,
+          eventName: verifiedOnChain.eventName,
+          txHash: body.txHash,
+          logIndex: verifiedOnChain.logIndex,
+          blockNumber: verifiedOnChain.blockNumber,
+          payloadJson: verifiedOnChain.args,
+        });
+
+        if (!dedup.inserted) {
+          const txHashLower = body.txHash.toLowerCase();
+          const [existingDon] = await tx
+            .select()
+            .from(donations)
+            .where(eq(donations.txHash, txHashLower))
+            .limit(1);
+
+          const sameDonor =
+            !caller ||
+            (existingDon &&
+              (existingDon.donorId === caller.id ||
+                (caller.walletAddress &&
+                  existingDon.donorWallet === caller.walletAddress.toLowerCase())));
+
+          if (existingDon && existingDon.projectId === project.id && sameDonor) {
+            const ledger = await tx
+              .select()
+              .from(splitLedgerEntries)
+              .where(
+                and(
+                  eq(splitLedgerEntries.paymentType, "DONATION"),
+                  eq(splitLedgerEntries.paymentId, existingDon.id),
+                ),
+              );
+            return {
+              duplicate: true,
+              donation: existingDon,
+              ledgerEntries: ledger,
+            };
+          }
+
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            `Transaction ${body.txHash} has already been processed`,
+          );
+        }
+      }
+
+      const [donation] = await tx
+        .insert(donations)
+        .values({
+          projectId: project.id,
+          donorId: caller?.id ?? null,
+          donorWallet: caller?.walletAddress ?? null,
+          paymentRail: body.paymentRail,
+          amountUsdc,
+          fiatCurrency: body.paymentRail === "FIAT_ADAPTER" ? "USD" : null,
+          fiatAmountMinor:
+            body.paymentRail === "FIAT_ADAPTER" ? Math.round(Number(amountUsdc) * 100) : null,
+          externalPaymentId,
+          txHash: body.txHash?.toLowerCase() ?? null,
+          curatorRefId: curator?.curatorUserId ?? null,
+          status: "CONFIRMED",
+        })
+        .returning();
+
+      if (!donation) {
+        throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to record donation");
+      }
+
+      await tx
+        .update(projects)
+        .set({
+          totalRaisedUsdc: sql`${projects.totalRaisedUsdc} + ${amountUsdc}::numeric`,
+          updatedAt: new Date(),
+        })
+        .where(eq(projects.id, project.id));
+
+      const ledger = await recordSplitLedgerEntries(tx, {
+        paymentType: "DONATION",
+        paymentId: donation.id,
+        projectId: project.id,
+        splitConfigId: splitConfig?.id ?? null,
+        fallbackRecipientAddress: payoutAddr,
+        amountUsdc,
+        paymentRail: body.paymentRail,
+        curatorAddress: curator?.curatorWallet ?? null,
+        curatorUserId: curator?.curatorUserId ?? null,
+        curatorBps: curator?.curatorBps ?? 0,
+        txHash: body.txHash?.toLowerCase() ?? null,
+      });
+
+      return {
+        duplicate: false,
+        donation,
+        ledgerEntries: ledger,
+      };
+    });
+
+    const unlocked = txResult.duplicate ? [] : await evaluateProjectUnlocks(project.id);
+    if (!txResult.duplicate && caller) {
+      await recordServerInteractionBestEffort({
+        userId: caller.id,
+        projectId: project.id,
+        eventType: "DONATE",
+        context: { amountUsdc },
+      });
+    }
+
+    return reply.status(txResult.duplicate ? 200 : 201).send({
+      donation: txResult.donation,
+      ledgerEntries: txResult.ledgerEntries,
+      unlockedReleases: unlocked,
+      duplicate: txResult.duplicate,
+    });
+  });
+}

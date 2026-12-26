@@ -1,0 +1,10 @@
+pnpm-lock.yaml
+packages/contracts/lib/**
+packages/contracts/out/**
+packages/contracts/broadcast/**
+packages/shared/src/contracts/abis.ts
+apps/api/drizzle/**
+.next/**
+dist/**
+e2e/playwright-report/**
+e2e/test-results/**

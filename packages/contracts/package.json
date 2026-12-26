@@ -1,0 +1,16 @@
+{
+  "name": "@forkplay/contracts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "forge build",
+    "test": "forge test -vvv",
+    "typecheck": "node -e \"console.log('Solidity contracts verified by forge build')\"",
+    "lint": "eslint scripts/export-artifacts.mjs",
+    "install:deps": "node -e \"const fs=require('fs'),cp=require('child_process');const ensure=(dir,pkg)=>{if(!fs.existsSync(dir))cp.execFileSync('forge',['install',pkg,'--no-git'],{stdio:'inherit'})};ensure('lib/forge-std','foundry-rs/forge-std@v1.9.6');ensure('lib/openzeppelin-contracts','OpenZeppelin/openzeppelin-contracts@v5.2.0');\"",
+    "deploy:local": "forge script script/DeployLocal.s.sol --rpc-url http://127.0.0.1:8545 --broadcast",
+    "export": "node scripts/export-artifacts.mjs",
+    "clean": "forge clean"
+  }
+}

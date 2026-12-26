@@ -1,0 +1,253 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { closeDb, db, notificationChannelConfigs, notifications } from "../src/db/index.js";
+import { recordIndexedEventTx } from "../src/services/blockchain/client.js";
+import {
+  deliverExternalNotification,
+  dispatchNotification,
+  getLocalNotificationOutbox,
+} from "../src/services/notifications/dispatcher.js";
+import { ssrfSafeFetch } from "@forkplay/provenance";
+import { defaultPaymentAdapter } from "../src/services/payments/adapter.js";
+import { loadEnv } from "../src/config/env.js";
+import { runSeed } from "../src/db/seed.js";
+import { users } from "../src/db/schema.js";
+
+describe("ForkPlay Services Unit & Integration Tests", () => {
+  afterAll(async () => {
+    await closeDb();
+  });
+
+  it("loadEnv fails fast in production on default keys/secrets or dev flags and enforces >=3 confirmations on live L2s", () => {
+    expect(() =>
+      loadEnv({
+        NODE_ENV: "production",
+        CHAIN_ID: "8453",
+        ENABLE_DEV_AUTH: "true",
+      }),
+    ).toThrow(/Unsafe production environment/);
+
+    const prodEnv = loadEnv({
+      NODE_ENV: "production",
+      CHAIN_ID: "8453",
+      DEPLOYER_PRIVATE_KEY: `0x${"1".repeat(64)}`,
+      ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`,
+      SESSION_SECRET: "a-very-secure-random-production-session-secret-64chars",
+      GITHUB_WEBHOOK_SECRET: "prod-github-webhook-hmac-secret",
+      ENABLE_DEV_AUTH: "false",
+      ENABLE_WEBHOOK_SIMULATOR: "false",
+      INDEXER_CONFIRMATIONS: "1",
+    });
+    expect(prodEnv.INDEXER_CONFIRMATIONS).toBe(3);
+  });
+
+  it("MockStripeAdapter enforces PENDING -> CONFIRMED binding, blocks forged IDs, and prevents replay", async () => {
+    const projectId = randomUUID();
+    const session = await defaultPaymentAdapter.createCheckoutSession({
+      kind: "DONATION",
+      projectId,
+      amountUsdc: "25.000000",
+      buyerId: randomUUID(),
+    });
+    expect(session.status).toBe("PENDING");
+    expect(session.fiatAmountMinor).toBe(2500);
+
+    // Must not confirm while still PENDING
+    const pendingCheck = await defaultPaymentAdapter.verifyPayment(session.externalPaymentId, {
+      kind: "DONATION",
+      projectId,
+      amountUsdc: "25.000000",
+    });
+    expect(pendingCheck.confirmed).toBe(false);
+
+    // Forged / unknown session IDs must always fail
+    const forgedCheck = await defaultPaymentAdapter.verifyPayment("mock_stripe_forged123456");
+    expect(forgedCheck.confirmed).toBe(false);
+
+    // Complete checkout session
+    const completed = await defaultPaymentAdapter.completeCheckoutSession(
+      session.externalPaymentId,
+    );
+    expect(completed.confirmed).toBe(true);
+
+    // Wrong project/amount binding must fail
+    const wrongBinding = await defaultPaymentAdapter.verifyPayment(session.externalPaymentId, {
+      kind: "DONATION",
+      projectId: randomUUID(),
+      amountUsdc: "25.000000",
+    });
+    expect(wrongBinding.confirmed).toBe(false);
+
+    // Correct binding succeeds
+    const verified = await defaultPaymentAdapter.verifyPayment(session.externalPaymentId, {
+      kind: "DONATION",
+      projectId,
+      amountUsdc: "25.000000",
+    });
+    expect(verified.confirmed).toBe(true);
+
+    // Consuming prevents replay; refunding also invalidates
+    defaultPaymentAdapter.consumePayment(session.externalPaymentId);
+    const afterConsume = await defaultPaymentAdapter.verifyPayment(session.externalPaymentId);
+    expect(afterConsume.confirmed).toBe(false);
+
+    const session2 = await defaultPaymentAdapter.createCheckoutSession({
+      kind: "DONATION",
+      projectId,
+      amountUsdc: "10.000000",
+      buyerId: randomUUID(),
+    });
+    await defaultPaymentAdapter.completeCheckoutSession(session2.externalPaymentId);
+    const refunded = await defaultPaymentAdapter.refund(session2.externalPaymentId);
+    expect(refunded.refunded).toBe(true);
+    const afterRefund = await defaultPaymentAdapter.verifyPayment(session2.externalPaymentId);
+    expect(afterRefund.confirmed).toBe(false);
+  });
+
+  it("recordIndexedEventTx deduplicates identical (chainId, txHash, logIndex) atomically", async () => {
+    const txHash = `0x${randomUUID().replace(/-/g, "").padEnd(64, "a")}`;
+    const first = await db.transaction((tx) =>
+      recordIndexedEventTx(tx, {
+        chainId: 31337,
+        contractAddress: "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+        eventName: "PaymentRouted",
+        txHash,
+        logIndex: 0,
+        blockNumber: 123,
+        payloadJson: { amount: "10000000" },
+      }),
+    );
+    expect(first.inserted).toBe(true);
+
+    const second = await db.transaction((tx) =>
+      recordIndexedEventTx(tx, {
+        chainId: 31337,
+        contractAddress: "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+        eventName: "PaymentRouted",
+        txHash,
+        logIndex: 0,
+        blockNumber: 123,
+        payloadJson: { amount: "10000000" },
+      }),
+    );
+    expect(second.inserted).toBe(false);
+  });
+
+  it("NotificationDispatcher delivers IN_APP, TELEGRAM local outbox, EMAIL local outbox, and blocks SSRF WEBHOOK", async () => {
+    await runSeed({ withBlockchain: false });
+    const [alice] = await db
+      .select()
+      .from(users)
+      .where(eq(users.githubLogin, "nora-reef"))
+      .limit(1);
+    expect(alice).toBeTruthy();
+
+    await db
+      .insert(notificationChannelConfigs)
+      .values([
+        {
+          userId: alice!.id,
+          channel: "TELEGRAM",
+          endpointOrTarget: "@alice_tg",
+          enabled: true,
+        },
+        {
+          userId: alice!.id,
+          channel: "EMAIL",
+          endpointOrTarget: "alice@example.com",
+          enabled: true,
+        },
+        {
+          userId: alice!.id,
+          channel: "WEBHOOK",
+          endpointOrTarget: "http://127.0.0.1:9999/ssrf",
+          enabled: true,
+        },
+      ])
+      .onConflictDoUpdate({
+        target: [notificationChannelConfigs.userId, notificationChannelConfigs.channel],
+        set: { enabled: true },
+      });
+
+    await dispatchNotification({
+      userId: alice!.id,
+      type: "SUBSCRIPTION_CREATED",
+      title: "Dispatcher Test",
+      body: "Testing multi-channel dispatch",
+    });
+
+    const outbox = getLocalNotificationOutbox();
+    expect(outbox.some((o) => o.channel === "TELEGRAM" && o.target === "@alice_tg")).toBe(true);
+    expect(outbox.some((o) => o.channel === "EMAIL" && o.target === "alice@example.com")).toBe(
+      true,
+    );
+
+    const rows = await db.select().from(notifications).where(eq(notifications.userId, alice!.id));
+    expect(
+      rows.some(
+        (r) =>
+          r.channel === "WEBHOOK" && r.deliveryStatus === "FAILED" && r.title === "Dispatcher Test",
+      ),
+    ).toBe(true);
+  });
+
+  it("outbound WEBHOOK delivery uses ssrfSafeFetch (undici) without invalid onRequestStart method error", async () => {
+    await runSeed({ withBlockchain: false });
+    const [alice] = await db
+      .select()
+      .from(users)
+      .where(eq(users.githubLogin, "nora-reef"))
+      .limit(1);
+    expect(alice).toBeTruthy();
+
+    // Verify real ssrfSafeFetch + createSsrfSafeDispatcher() does not throw Node global-fetch/undici mismatch
+    let realFetchError = "";
+    try {
+      await ssrfSafeFetch("https://nonexistent.forkplay.invalid/webhook", {
+        method: "POST",
+        body: "{}",
+        signal: AbortSignal.timeout(1500),
+      });
+    } catch (err) {
+      realFetchError =
+        err instanceof Error ? `${err.message} ${String(err.cause ?? "")}` : String(err);
+    }
+    expect(realFetchError).not.toMatch(/invalid onRequestStart method/i);
+
+    let capturedSig: string | undefined;
+    await deliverExternalNotification(
+      {
+        userId: alice!.id,
+        projectId: null,
+        type: "SUBSCRIPTION_CREATED",
+        title: "Webhook Delivered Test",
+        body: "Testing outbound webhook dispatch",
+        payload: { event: "test" },
+        channel: "WEBHOOK",
+        endpointOrTarget: "https://hooks.example.com/forkplay",
+        secretOrToken: "webhook-secret-123",
+      },
+      db,
+      {
+        skipDnsPrecheck: true,
+        webhookFetch: async (_url, init) => {
+          const hdrs = (init?.headers ?? {}) as Record<string, string>;
+          capturedSig = hdrs["x-forkplay-signature"];
+          return { ok: true, status: 200 };
+        },
+      },
+    );
+
+    expect(capturedSig).toMatch(/^sha256=[a-f0-9]{64}$/);
+    const rows = await db.select().from(notifications).where(eq(notifications.userId, alice!.id));
+    expect(
+      rows.some(
+        (r) =>
+          r.channel === "WEBHOOK" &&
+          r.deliveryStatus === "DELIVERED" &&
+          r.title === "Webhook Delivered Test",
+      ),
+    ).toBe(true);
+  });
+});

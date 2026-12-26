@@ -1,0 +1,368 @@
+import { and, eq, ne, or, sql } from "drizzle-orm";
+import {
+  compareFingerprints,
+  extractSimHashBuckets,
+  fingerprintCodebase,
+  OctokitClient,
+  type CodebaseFingerprint,
+  type SourceFileInput,
+} from "@forkplay/provenance";
+import { env } from "../config/env.js";
+import {
+  curationEntries,
+  db,
+  disputes,
+  forkEdges,
+  projectFingerprints,
+  projects,
+  provenanceReports,
+  splitConfigs,
+  type DbExecutor,
+} from "../db/index.js";
+import { executeSetCurationLock, executeSetListingBondLock } from "./blockchain/client.js";
+import { dispatchNotification } from "./notifications/dispatcher.js";
+
+export async function upsertProjectFingerprint(
+  executor: DbExecutor,
+  projectId: string,
+  files: readonly SourceFileInput[],
+): Promise<CodebaseFingerprint> {
+  const fp = fingerprintCodebase(files);
+  const bands = extractSimHashBuckets(fp.simhash64);
+
+  await executor
+    .insert(projectFingerprints)
+    .values({
+      projectId,
+      simhash64: fp.simhash64,
+      band0: bands[0] ?? null,
+      band1: bands[1] ?? null,
+      band2: bands[2] ?? null,
+      band3: bands[3] ?? null,
+      winnowingHashesJson: fp.winnowingHashes,
+      fileCount: fp.fileCount,
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: projectFingerprints.projectId,
+      set: {
+        simhash64: fp.simhash64,
+        band0: bands[0] ?? null,
+        band1: bands[1] ?? null,
+        band2: bands[2] ?? null,
+        band3: bands[3] ?? null,
+        winnowingHashesJson: fp.winnowingHashes,
+        fileCount: fp.fileCount,
+        updatedAt: new Date(),
+      },
+    });
+  return fp;
+}
+
+export interface ProvenanceScanOutcome {
+  candidateProjectId: string;
+  candidateSlug: string;
+  hasUpstreamSplit: boolean;
+  isSuspectedParasite: boolean;
+  highestMatch: {
+    matchedProjectId: string;
+    matchedProjectSlug: string;
+    jaccardScore: number;
+    simhashDistance: number;
+    matchedFileCount: number;
+    sampleMatchedHashes: string[];
+    reportId: string;
+  } | null;
+  reports: Array<typeof provenanceReports.$inferSelect>;
+}
+
+export async function lockProjectStakesAndBond(projectId: string): Promise<void> {
+  const [project] = await db
+    .select({ onChainProjectId: projects.onChainProjectId })
+    .from(projects)
+    .where(eq(projects.id, projectId))
+    .limit(1);
+
+  if (project?.onChainProjectId) {
+    await executeSetListingBondLock(project.onChainProjectId as `0x${string}`, true);
+  }
+
+  const activeStakes = await db
+    .select({ onChainStakeId: curationEntries.onChainStakeId })
+    .from(curationEntries)
+    .where(and(eq(curationEntries.projectId, projectId), eq(curationEntries.status, "ACTIVE")));
+
+  for (const stake of activeStakes) {
+    if (stake.onChainStakeId) {
+      await executeSetCurationLock(stake.onChainStakeId as `0x${string}`, true);
+    }
+  }
+}
+
+export async function scanProjectProvenance(params: {
+  candidateProjectId: string;
+  files?: readonly SourceFileInput[];
+  triggeredByUserId?: string;
+}): Promise<ProvenanceScanOutcome> {
+  const [candidate] = await db
+    .select()
+    .from(projects)
+    .where(eq(projects.id, params.candidateProjectId))
+    .limit(1);
+
+  if (!candidate) {
+    throw new Error(`Candidate project not found: ${params.candidateProjectId}`);
+  }
+
+  let candidateFp: CodebaseFingerprint | null = null;
+  if (params.files && params.files.length > 0) {
+    candidateFp = await upsertProjectFingerprint(db, candidate.id, params.files);
+  } else {
+    const [existingFp] = await db
+      .select()
+      .from(projectFingerprints)
+      .where(eq(projectFingerprints.projectId, candidate.id))
+      .limit(1);
+
+    if (existingFp) {
+      candidateFp = {
+        simhash64: existingFp.simhash64,
+        winnowingHashes: existingFp.winnowingHashesJson,
+        fileCount: existingFp.fileCount,
+      };
+    } else if (env.GITHUB_TOKEN) {
+      const octokit = new OctokitClient({ token: env.GITHUB_TOKEN });
+      const fetched = await octokit.fetchRepoSourceSnapshot(
+        candidate.githubOwner,
+        candidate.githubRepo,
+      );
+      if (fetched.length > 0) {
+        candidateFp = await upsertProjectFingerprint(db, candidate.id, fetched);
+      }
+    }
+  }
+
+  // Compute hasUpstreamSplit strictly from confirmed DB forkEdges + splitConfigs (never unverified forkplayJson)
+  const allForkEdges = await db.select().from(forkEdges);
+  const edgeByChild = new Map<string, typeof forkEdges.$inferSelect>();
+  for (const edge of allForkEdges) {
+    edgeByChild.set(edge.childProjectId, edge);
+  }
+
+  const ancestorIds = new Set<string>();
+  let cursor: string | undefined = candidate.id;
+  let hasPositiveUpstreamBps = false;
+  for (let depth = 0; depth < 12; depth += 1) {
+    const edge: typeof forkEdges.$inferSelect | undefined = cursor
+      ? edgeByChild.get(cursor)
+      : undefined;
+    if (!edge) break;
+    if (edge.upstreamBps > 0) {
+      hasPositiveUpstreamBps = true;
+    }
+    ancestorIds.add(edge.parentProjectId);
+    cursor = edge.parentProjectId;
+  }
+
+  const [candidateSplitCfg] = await db
+    .select({ depth: splitConfigs.depth })
+    .from(splitConfigs)
+    .where(eq(splitConfigs.projectId, candidate.id))
+    .limit(1);
+
+  const hasUpstreamSplit =
+    ancestorIds.size > 0 && hasPositiveUpstreamBps && (candidateSplitCfg?.depth ?? 0) > 0;
+
+  if (!candidateFp || candidateFp.winnowingHashes.length === 0) {
+    return {
+      candidateProjectId: candidate.id,
+      candidateSlug: candidate.slug,
+      hasUpstreamSplit,
+      isSuspectedParasite: false,
+      highestMatch: null,
+      reports: [],
+    };
+  }
+
+  // Pre-filter candidate references in SQL via LSH bands, 64-bit SimHash Hamming <= 24, or Winnowing sample overlap
+  const candidateBands = extractSimHashBuckets(candidateFp.simhash64);
+  const sampleHashes: string[] = [];
+  const totalHashes = candidateFp.winnowingHashes.length;
+  const maxSamples = Math.min(24, totalHashes);
+  for (let i = 0; i < maxSamples; i += 1) {
+    const idx = Math.floor((i * totalHashes) / maxSamples);
+    const h = candidateFp.winnowingHashes[idx];
+    if (h) sampleHashes.push(h);
+  }
+
+  const prefilterClauses = [
+    eq(projectFingerprints.band0, candidateBands[0] ?? ""),
+    eq(projectFingerprints.band1, candidateBands[1] ?? ""),
+    eq(projectFingerprints.band2, candidateBands[2] ?? ""),
+    eq(projectFingerprints.band3, candidateBands[3] ?? ""),
+  ];
+
+  if (/^[0-9a-fA-F]{16}$/.test(candidateFp.simhash64)) {
+    prefilterClauses.push(
+      sql`(${projectFingerprints.simhash64} ~ '^[0-9a-fA-F]{16}$' AND bit_count((('x' || ${projectFingerprints.simhash64})::bit(64) # ('x' || ${candidateFp.simhash64})::bit(64))) <= 24)`,
+    );
+  }
+
+  if (sampleHashes.length > 0) {
+    prefilterClauses.push(
+      sql`jsonb_exists_any(${projectFingerprints.winnowingHashesJson}, ARRAY[${sql.join(
+        sampleHashes.map((h) => sql`${h}`),
+        sql`, `,
+      )}]::text[])`,
+    );
+  }
+
+  const references = await db
+    .select({
+      fingerprint: projectFingerprints,
+      project: projects,
+    })
+    .from(projectFingerprints)
+    .innerJoin(projects, eq(projectFingerprints.projectId, projects.id))
+    .where(and(ne(projectFingerprints.projectId, candidate.id), or(...prefilterClauses)))
+    .limit(200);
+
+  const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
+  let githubParentFullName: string | null = null;
+  try {
+    const lineage = await octokit.getRepoLineage(candidate.githubOwner, candidate.githubRepo);
+    if (lineage.parent) {
+      githubParentFullName = `${lineage.parent.owner}/${lineage.parent.repo}`.toLowerCase();
+    }
+  } catch {
+    githubParentFullName = null;
+  }
+
+  const createdReports: Array<typeof provenanceReports.$inferSelect> = [];
+  let topSuspect: {
+    matchedProject: typeof projects.$inferSelect;
+    jaccardScore: number;
+    simhashDistance: number;
+    matchedFileCount: number;
+    sampleMatchedHashes: string[];
+    report: typeof provenanceReports.$inferSelect;
+  } | null = null;
+
+  for (const ref of references) {
+    // Do not flag legitimate registered ancestors
+    if (ancestorIds.has(ref.project.id)) continue;
+
+    const comparison = compareFingerprints(
+      candidateFp,
+      {
+        simhash64: ref.fingerprint.simhash64,
+        winnowingHashes: ref.fingerprint.winnowingHashesJson,
+        fileCount: ref.fingerprint.fileCount,
+      },
+      { hasUpstream: hasUpstreamSplit },
+    );
+
+    const refFullName = `${ref.project.githubOwner}/${ref.project.githubRepo}`.toLowerCase();
+    const githubLineageMatch = githubParentFullName === refFullName;
+
+    const verdict = comparison.isSuspectedParasite
+      ? "SUSPECTED_PARASITE"
+      : hasUpstreamSplit
+        ? "RESOLVED_SPLIT"
+        : "CLEAN";
+
+    if (comparison.isSuspectedParasite || comparison.jaccardScore >= 0.15) {
+      const [insertedReport] = await db
+        .insert(provenanceReports)
+        .values({
+          candidateProjectId: candidate.id,
+          matchedProjectId: ref.project.id,
+          jaccardScore: comparison.jaccardScore,
+          simhashDistance: comparison.simhashDistance,
+          matchedFileCount: comparison.matchedFileCount,
+          matchedKgramsJson: comparison.sampleMatchedHashes,
+          githubLineageMatch,
+          verdict,
+        })
+        .returning();
+
+      if (insertedReport) {
+        createdReports.push(insertedReport);
+        if (
+          comparison.isSuspectedParasite &&
+          (!topSuspect || comparison.jaccardScore > topSuspect.jaccardScore)
+        ) {
+          topSuspect = {
+            matchedProject: ref.project,
+            jaccardScore: comparison.jaccardScore,
+            simhashDistance: comparison.simhashDistance,
+            matchedFileCount: comparison.matchedFileCount,
+            sampleMatchedHashes: comparison.sampleMatchedHashes,
+            report: insertedReport,
+          };
+        }
+      }
+    }
+  }
+
+  if (topSuspect) {
+    await db
+      .update(projects)
+      .set({
+        discoveryStatus: "SUSPECTED_PARASITE",
+        updatedAt: new Date(),
+      })
+      .where(eq(projects.id, candidate.id));
+
+    await db.insert(disputes).values({
+      projectId: candidate.id,
+      reporterId: params.triggeredByUserId ?? topSuspect.matchedProject.creatorId,
+      provenanceReportId: topSuspect.report.id,
+      reason: `Automated Winnowing/SimHash provenance scan flagged ${candidate.slug} (${Math.round(topSuspect.jaccardScore * 100)}% Jaccard, SimHash distance ${topSuspect.simhashDistance}) matching ${topSuspect.matchedProject.slug} without an upstream split.`,
+      evidenceJson: {
+        matchedProjectSlug: topSuspect.matchedProject.slug,
+        jaccardScore: topSuspect.jaccardScore,
+        simhashDistance: topSuspect.simhashDistance,
+        matchedFileCount: topSuspect.matchedFileCount,
+        sampleMatchedHashes: topSuspect.sampleMatchedHashes,
+      },
+      status: "OPEN",
+    });
+
+    await lockProjectStakesAndBond(candidate.id);
+
+    await dispatchNotification({
+      userId: topSuspect.matchedProject.creatorId,
+      projectId: topSuspect.matchedProject.id,
+      type: "PARASITE_ALERT",
+      title: `Parasitic Fork Alert: ${candidate.title}`,
+      body: `Codebase scan detected ${Math.round(topSuspect.jaccardScore * 100)}% Winnowing k-gram overlap with ${topSuspect.matchedProject.title} without an upstream revenue split.`,
+      payloadJson: {
+        candidateProjectSlug: candidate.slug,
+        matchedProjectSlug: topSuspect.matchedProject.slug,
+        jaccardScore: topSuspect.jaccardScore,
+        simhashDistance: topSuspect.simhashDistance,
+        reportId: topSuspect.report.id,
+      },
+    });
+  }
+
+  return {
+    candidateProjectId: candidate.id,
+    candidateSlug: candidate.slug,
+    hasUpstreamSplit,
+    isSuspectedParasite: Boolean(topSuspect),
+    highestMatch: topSuspect
+      ? {
+          matchedProjectId: topSuspect.matchedProject.id,
+          matchedProjectSlug: topSuspect.matchedProject.slug,
+          jaccardScore: topSuspect.jaccardScore,
+          simhashDistance: topSuspect.simhashDistance,
+          matchedFileCount: topSuspect.matchedFileCount,
+          sampleMatchedHashes: topSuspect.sampleMatchedHashes,
+          reportId: topSuspect.report.id,
+        }
+      : null,
+    reports: createdReports,
+  };
+}

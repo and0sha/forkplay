@@ -1,0 +1,818 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@theme inline {
+  --font-sans: var(--font-space-grotesk), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  color-scheme: light;
+
+  /* Color interpolation space tokens */
+  --in-oklab: ;
+  --in-oklch: ;
+
+  /* Teenage Engineering × Cartridge Deck Industrial Palette (WCAG AA compliant) */
+  --hw-chassis: #ddddd7;
+  --hw-chassis-deep: #d0d0c8;
+  --hw-plate-top: #f2f2ee;
+  --hw-plate-bottom: #e5e5df;
+  --hw-panel-inset: #dcdcd5;
+  --hw-border: #bdbdb4;
+  --hw-border-strong: #9c9c92;
+  --hw-ink: #181a1d;
+  --hw-ink-muted: #45494f;
+  --hw-ink-soft: #4e5258;
+
+  /* Molded ABS dark plastic & LCD screen */
+  --hw-abs-dark: #25282c;
+  --hw-abs-deep: #181a1d;
+  --hw-abs-edge: #3c4046;
+  --hw-lcd-top: #d4e8da;
+  --hw-lcd-bottom: #c2dbc9;
+  --hw-lcd-ink: #112418;
+  --hw-lcd-border: #96ab9c;
+
+  /* Signal accents (AA contrast >= 4.5:1) */
+  --hw-orange: #c93b00;
+  --hw-orange-text: #b83600;
+  --hw-orange-deep: #a33000;
+  --hw-orange-shadow: #7a2200;
+  --hw-yellow: #ffd400;
+  --hw-yellow-deep: #eab800;
+  --hw-emerald: #0b6b49;
+  --hw-cyan: #0b5e7a;
+  --hw-rose: #b81d35;
+
+  --color-scrollbar-track: #ddddd7;
+  --color-scrollbar-thumb: #9c9c92;
+  accent-color: var(--hw-orange);
+  scrollbar-color: var(--color-scrollbar-thumb) var(--color-scrollbar-track);
+}
+
+@supports (background: linear-gradient(in oklab, white, black)) {
+  :root {
+    --in-oklab: in oklab;
+    --in-oklch: in oklch;
+  }
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--hw-chassis);
+    background-image:
+      linear-gradient(
+        to bottom var(--in-oklab),
+        rgba(255, 255, 255, 0.35) 0%,
+        rgba(255, 255, 255, 0) 240px
+      ),
+      radial-gradient(rgba(24, 26, 29, 0.045) 1px, transparent 0);
+    background-size:
+      100% 100%,
+      20px 20px;
+    color: var(--hw-ink);
+    font-family: var(--font-sans);
+    min-height: 100%;
+    text-rendering: optimizeLegibility;
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  :where(a:any-link, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--hw-orange);
+    outline-offset: 2px;
+  }
+}
+
+/* Visually hidden utility */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+.skip-link:focus {
+  position: fixed;
+  inset-block-start: 0.75rem;
+  inset-inline-start: 0.75rem;
+  z-index: 100;
+  padding: 0.625rem 1rem;
+  border-radius: 0.5rem;
+  background: var(--hw-orange);
+  color: #ffffff;
+  font-weight: 700;
+}
+
+/* ============================================================================
+   MECHANICAL KEYFRAMES (guarded by prefers-reduced-motion)
+   ============================================================================ */
+
+@keyframes hw-cart-seat {
+  0% {
+    transform: translateY(-7px) scale(1.015);
+  }
+  42% {
+    transform: translateY(2.5px) scale(0.992);
+  }
+  72% {
+    transform: translateY(-1px) scale(1.002);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes hw-lcd-scan {
+  0% {
+    opacity: 0.72;
+    transform: translateY(-100%);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(220%);
+  }
+}
+
+@keyframes hw-lcd-digit-pop {
+  0% {
+    opacity: 0.45;
+    transform: translateY(2px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes hw-led-ignite {
+  0% {
+    opacity: 0.25;
+    transform: scale(0.75);
+  }
+  45% {
+    opacity: 1;
+    transform: scale(1.22);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes hw-led-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow:
+      0 0 6px #ff5500,
+      0 0 12px rgba(255, 85, 0, 0.72);
+  }
+  50% {
+    opacity: 0.72;
+    box-shadow:
+      0 0 3px #ff5500,
+      0 0 6px rgba(255, 85, 0, 0.35);
+  }
+}
+
+@keyframes hw-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes hw-plate-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ============================================================================
+   TACTILE INDUSTRIAL HARDWARE SURFACES (@layer components so utilities win)
+   ============================================================================ */
+
+@layer components {
+  .hw-plate {
+    position: relative;
+    background: linear-gradient(
+      to bottom var(--in-oklab),
+      var(--hw-plate-top),
+      var(--hw-plate-bottom)
+    );
+    border: 1px solid var(--hw-border);
+    border-radius: 14px;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.88),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.05),
+      0 1px 2px rgba(24, 26, 29, 0.08),
+      0 8px 22px rgba(24, 26, 29, 0.06);
+  }
+
+  .hw-well {
+    background: linear-gradient(to bottom var(--in-oklab), #dadad2, #e3e3dc);
+    border: 1px solid #b5b5ac;
+    border-radius: 10px;
+    box-shadow:
+      inset 0 2px 5px rgba(24, 26, 29, 0.11),
+      0 1px 0 rgba(255, 255, 255, 0.8);
+  }
+
+  .hw-cartridge-bay {
+    background: linear-gradient(to bottom var(--in-oklab), #202328, #2d3138 60%, #1d2024);
+    border: 2px solid #3c4046;
+    border-radius: 14px;
+    box-shadow:
+      inset 0 6px 18px rgba(0, 0, 0, 0.72),
+      inset 0 -2px 6px rgba(255, 255, 255, 0.06),
+      0 1px 0 rgba(255, 255, 255, 0.9);
+  }
+
+  .hw-cartridge {
+    transition:
+      transform 180ms ease-out,
+      box-shadow 180ms ease-out,
+      border-color 140ms ease;
+    transition-timing-function: linear(0, 0.42 18%, 1.06 46%, 0.99 72%, 1);
+    will-change: transform;
+  }
+
+  .hw-cartridge:hover {
+    transform: translateY(-4px);
+  }
+
+  .hw-cartridge:active {
+    transform: translateY(2px) scale(0.99);
+  }
+
+  .hw-lcd {
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(to bottom var(--in-oklab), var(--hw-lcd-top), var(--hw-lcd-bottom));
+    border: 1px solid var(--hw-lcd-border);
+    border-radius: 10px;
+    color: var(--hw-lcd-ink);
+    box-shadow:
+      inset 0 2px 6px rgba(16, 40, 24, 0.24),
+      inset 0 0 0 1px rgba(255, 255, 255, 0.35),
+      0 1px 0 rgba(255, 255, 255, 0.85);
+  }
+
+  /* Machined speaker-grille dot pattern */
+  .hw-dots {
+    background-image: radial-gradient(circle, #a8a89f 1.25px, transparent 1.45px);
+    background-size: 6px 6px;
+  }
+
+  /* Calibrated etched ruler ticks behind fader tracks */
+  .hw-fader-ticks {
+    background-image: repeating-linear-gradient(
+      to right,
+      rgba(24, 26, 29, 0.26) 0 1px,
+      transparent 1px 10%
+    );
+  }
+
+  /* Physical corner rivet */
+  .hw-rivet {
+    position: absolute;
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: radial-gradient(circle at 35% 35%, #f8f8f5 0%, #c8c8bf 55%, #9a9a90 100%);
+    box-shadow:
+      inset 0 1px 1px rgba(0, 0, 0, 0.28),
+      0 1px 0 rgba(255, 255, 255, 0.85);
+    flex-shrink: 0;
+  }
+
+  .hw-rivet::after {
+    content: "";
+    position: absolute;
+    inset: 50% 1.5px auto 1.5px;
+    height: 1px;
+    background: rgba(24, 26, 29, 0.35);
+    transform: translateY(-50%) rotate(-32deg);
+  }
+
+  /* Physical hardware toggle switch (SFX / power switch in top bezel) */
+  .hw-switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    width: 46px;
+    height: 24px;
+    padding: 2px;
+    border-radius: 999px;
+    background: linear-gradient(to bottom var(--in-oklab), #c9c9c0, #d8d8cf);
+    border: 1px solid #9f9f95;
+    box-shadow:
+      inset 0 2px 4px rgba(24, 26, 29, 0.22),
+      0 1px 0 rgba(255, 255, 255, 0.85);
+    cursor: pointer;
+    transition: background-color 140ms ease;
+  }
+
+  .hw-switch-knob {
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: linear-gradient(to bottom var(--in-oklab), #ffffff, #dcdcd5);
+    border: 1px solid #9e9e94;
+    box-shadow: 0 1px 3px rgba(24, 26, 29, 0.32);
+    transition: transform 180ms ease-out;
+    transition-timing-function: linear(0, 0.45 20%, 1.08 48%, 0.98 74%, 1);
+  }
+
+  .hw-switch[aria-checked="true"] .hw-switch-knob {
+    transform: translateX(22px);
+  }
+
+  /* ============================================================================
+     TACTILE MECHANICAL KEYCAPS & BUTTONS
+     ============================================================================ */
+
+  .hw-btn-pill {
+    background: linear-gradient(to bottom var(--in-oklab), #f7f7f4, #e2e2db);
+    border: 1px solid #b0b0a6;
+    color: var(--hw-ink);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.95),
+      0 2px 0 #b8b8ae,
+      0 3px 6px rgba(24, 26, 29, 0.1);
+    transition:
+      transform 90ms ease-out,
+      box-shadow 90ms ease-out,
+      border-color 120ms ease;
+  }
+
+  .hw-btn-pill:hover:not(:disabled) {
+    background: linear-gradient(to bottom var(--in-oklab), #ffffff, #eaeae3);
+    transform: translateY(-1px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 1),
+      0 3px 0 #b8b8ae,
+      0 5px 10px rgba(24, 26, 29, 0.12);
+  }
+
+  .hw-btn-pill:active:not(:disabled),
+  .hw-btn-pill[data-active="true"] {
+    background: linear-gradient(to bottom var(--in-oklab), #fff3ec, #ffe8db);
+    border-color: var(--hw-orange-text);
+    color: var(--hw-orange-text);
+    box-shadow:
+      inset 0 2px 4px rgba(184, 54, 0, 0.14),
+      0 1px 0 rgba(255, 255, 255, 0.85);
+    transform: translateY(1.5px);
+  }
+
+  .hw-btn-pill:disabled {
+    background: #d4d4cc;
+    border-color: #a8a89f;
+    color: #4e5258;
+    box-shadow: none;
+    cursor: not-allowed;
+  }
+
+  .hw-btn-orange {
+    background: linear-gradient(to bottom var(--in-oklab), #d94100, #c93b00 55%, #b83400);
+    border: 1px solid #8f2600;
+    color: #ffffff;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.28),
+      0 3px 0 #7a2200,
+      0 5px 12px rgba(163, 48, 0, 0.28);
+    transition:
+      transform 80ms ease-out,
+      box-shadow 80ms ease-out,
+      filter 120ms ease;
+  }
+
+  .hw-btn-orange:hover:not(:disabled) {
+    filter: brightness(1.06);
+    transform: translateY(-1px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.34),
+      0 4px 0 #7a2200,
+      0 7px 16px rgba(163, 48, 0, 0.32);
+  }
+
+  .hw-btn-orange:active:not(:disabled) {
+    transform: translateY(2.5px);
+    box-shadow:
+      inset 0 2px 4px rgba(0, 0, 0, 0.26),
+      0 0.5px 0 #7a2200;
+  }
+
+  .hw-btn-orange:disabled {
+    background: #c9c9c0;
+    border-color: #9f9f95;
+    color: #4e5258;
+    text-shadow: none;
+    box-shadow: none;
+    cursor: not-allowed;
+  }
+
+  .hw-btn-dark {
+    background: linear-gradient(to bottom var(--in-oklab), #353940, #23262b 60%, #1a1c20);
+    border: 1px solid #121417;
+    color: #f6f6f2;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      0 3px 0 #0e1013,
+      0 5px 12px rgba(18, 20, 23, 0.22);
+    transition:
+      transform 80ms ease-out,
+      box-shadow 80ms ease-out,
+      filter 120ms ease;
+  }
+
+  .hw-btn-dark:hover:not(:disabled) {
+    filter: brightness(1.1);
+    transform: translateY(-1px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.2),
+      0 4px 0 #0e1013,
+      0 7px 15px rgba(18, 20, 23, 0.26);
+  }
+
+  .hw-btn-dark:active:not(:disabled) {
+    transform: translateY(2.5px);
+    box-shadow:
+      inset 0 2px 4px rgba(0, 0, 0, 0.45),
+      0 0.5px 0 #0e1013;
+  }
+
+  .hw-btn-dark:disabled {
+    background: #c9c9c0;
+    border-color: #9f9f95;
+    color: #4e5258;
+    box-shadow: none;
+    cursor: not-allowed;
+  }
+
+  .hw-btn-yellow {
+    background: linear-gradient(to bottom var(--in-oklab), #ffe033, #ffd400 60%, #f0bf00);
+    border: 1px solid #b89100;
+    color: #181a1d;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.6),
+      0 2px 0 #9e7b00,
+      0 4px 10px rgba(184, 145, 0, 0.22);
+    transition:
+      transform 80ms ease-out,
+      box-shadow 80ms ease-out;
+  }
+
+  .hw-btn-yellow:hover:not(:disabled) {
+    filter: brightness(1.03);
+    transform: translateY(-1px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.7),
+      0 3px 0 #9e7b00,
+      0 6px 12px rgba(184, 145, 0, 0.26);
+  }
+
+  .hw-btn-yellow:active:not(:disabled) {
+    transform: translateY(2px);
+    box-shadow:
+      inset 0 2px 3px rgba(0, 0, 0, 0.18),
+      0 0.5px 0 #9e7b00;
+  }
+
+  .hw-btn-yellow:disabled {
+    background: #c9c9c0;
+    border-color: #9f9f95;
+    color: #4e5258;
+    box-shadow: none;
+    cursor: not-allowed;
+  }
+
+  .hw-btn-danger {
+    background: linear-gradient(to bottom var(--in-oklab), #c92640, #b81d35);
+    border: 1px solid #8f1428;
+    color: #ffffff;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.25),
+      0 2px 0 #750f20;
+    transition:
+      transform 80ms ease-out,
+      box-shadow 80ms ease-out;
+  }
+
+  .hw-btn-danger:active:not(:disabled) {
+    transform: translateY(2px);
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.25);
+  }
+
+  .hw-btn-danger:disabled {
+    background: #c9c9c0;
+    border-color: #9f9f95;
+    color: #4e5258;
+    box-shadow: none;
+    cursor: not-allowed;
+  }
+
+  .hw-input {
+    background: #f8f8f5;
+    border: 1px solid #9c9c92;
+    border-radius: 8px;
+    color: var(--hw-ink);
+    box-shadow: inset 0 1px 3px rgba(24, 26, 29, 0.09);
+    transition:
+      border-color 120ms ease,
+      box-shadow 120ms ease;
+  }
+
+  .hw-input::placeholder {
+    color: #5b5f66;
+  }
+
+  .hw-input:focus {
+    border-color: var(--hw-orange);
+    box-shadow:
+      inset 0 1px 3px rgba(24, 26, 29, 0.08),
+      0 0 0 3px rgba(201, 59, 0, 0.16);
+    outline: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hw-cartridge-seated {
+    animation: hw-cart-seat 280ms ease-out both;
+    animation-timing-function: linear(0, 0.36 14%, 1.07 42%, 0.98 66%, 1.01 84%, 1);
+  }
+
+  .hw-led-active {
+    animation:
+      hw-led-ignite 240ms ease-out 1,
+      hw-led-breathe 2.6s ease-in-out 240ms infinite;
+  }
+
+  .hw-lcd-sweep {
+    animation: hw-lcd-scan 240ms ease-out both;
+  }
+
+  .hw-lcd-digits {
+    animation: hw-lcd-digit-pop 160ms ease-out both;
+  }
+
+  .hw-plate-enter {
+    animation: hw-plate-in 260ms ease-out both;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hw-cartridge,
+  .hw-btn-pill,
+  .hw-btn-orange,
+  .hw-btn-dark,
+  .hw-btn-yellow,
+  .hw-btn-danger,
+  .hw-switch,
+  .hw-switch-knob,
+  .hw-input {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* ============================================================================
+   NATIVE RANGE SLIDER — TEENAGE ENGINEERING MIXER FADER
+   ============================================================================ */
+
+input[type="range"].hw-fader {
+  --slider-track-size: 0.625rem;
+  --slider-thumb-w: 1.55rem;
+  --slider-thumb-h: 2.15rem;
+  --slider-track-color: #2f3339;
+  --slider-fill-color: #c93b00;
+  --slider-thumb-color: #c93b00;
+  --slider-thumb-edge: #7a2200;
+  --attr-min: 0;
+  --attr-max: 100;
+  --control-value: 50;
+  --slider-progress: calc(
+    (var(--control-value) - var(--attr-min)) / max(1, (var(--attr-max) - var(--attr-min))) * 100%
+  );
+
+  appearance: none;
+  inline-size: 100%;
+  block-size: 2.5rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: grab;
+}
+
+input[type="range"].hw-fader:active {
+  cursor: grabbing;
+}
+
+input[type="range"].hw-fader::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 1px solid #181a1d;
+  border-radius: 999px;
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.6);
+  background: linear-gradient(
+    to right,
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+}
+
+input[type="range"].hw-fader::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-w);
+  block-size: var(--slider-thumb-h);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-h)) / 2 - 1px);
+  border: 1px solid var(--slider-thumb-edge);
+  border-radius: 5px;
+  background: linear-gradient(
+    to right,
+    var(--slider-thumb-color) 0%,
+    var(--slider-thumb-color) 44%,
+    rgba(255, 255, 255, 0.94) 45%,
+    rgba(255, 255, 255, 0.94) 55%,
+    var(--slider-thumb-color) 56%,
+    var(--slider-thumb-color) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.48),
+    0 2px 6px rgba(0, 0, 0, 0.36);
+  transition:
+    transform 90ms ease-out,
+    box-shadow 90ms ease-out;
+}
+
+input[type="range"].hw-fader:hover::-webkit-slider-thumb {
+  transform: scale(1.06);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.6),
+    0 4px 10px rgba(0, 0, 0, 0.42);
+}
+
+input[type="range"].hw-fader:active::-webkit-slider-thumb {
+  transform: scale(0.97);
+}
+
+input[type="range"].hw-fader::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 1px solid #181a1d;
+  border-radius: 999px;
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.6);
+  background: var(--slider-track-color);
+}
+
+input[type="range"].hw-fader::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: 999px;
+  background: var(--slider-fill-color);
+}
+
+input[type="range"].hw-fader::-moz-range-thumb {
+  inline-size: var(--slider-thumb-w);
+  block-size: var(--slider-thumb-h);
+  border: 1px solid var(--slider-thumb-edge);
+  border-radius: 5px;
+  background: linear-gradient(
+    to right,
+    var(--slider-thumb-color) 0%,
+    var(--slider-thumb-color) 44%,
+    rgba(255, 255, 255, 0.94) 45%,
+    rgba(255, 255, 255, 0.94) 55%,
+    var(--slider-thumb-color) 56%,
+    var(--slider-thumb-color) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.48),
+    0 2px 6px rgba(0, 0, 0, 0.36);
+  transition: transform 90ms ease-out;
+}
+
+input[type="range"].hw-fader:focus-visible {
+  outline: 2px solid var(--hw-orange);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+
+/* ============================================================================
+   NATIVE <dialog> TOP-LAYER HARDWARE MODAL
+   ============================================================================ */
+
+dialog.fp-dialog {
+  margin: auto;
+  max-inline-size: min(94dvw, 42rem);
+  inline-size: 100%;
+  max-block-size: min(90dvh, 48rem);
+  border: 1px solid #a6a69c;
+  border-radius: 16px;
+  background: linear-gradient(to bottom var(--in-oklab), #f4f4f0, #e6e6e0);
+  color: var(--hw-ink);
+  padding: 0;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 28px 64px rgba(18, 20, 23, 0.35);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.fp-dialog[open] {
+    animation: hw-dialog-in 220ms ease-out both;
+    animation-timing-function: linear(0, 0.45 18%, 1.05 48%, 0.99 74%, 1);
+  }
+}
+
+dialog.fp-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.fp-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(24, 26, 29, 0.56);
+  backdrop-filter: blur(5px);
+}
+
+/* Popover fallback */
+@supports not selector(:popover-open) {
+  [popover]:not(.\:popover-open) {
+    display: none;
+  }
+}
+
+[popover]:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+
+/* Responsive hardware data table container */
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+  border: 1px solid var(--hw-border);
+  border-radius: 10px;
+  background: #f5f5f1;
+  box-shadow: inset 0 1px 3px rgba(24, 26, 29, 0.07);
+}
+
+.table-wrapper table {
+  inline-size: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.table-wrapper thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: #e3e3dc;
+}
+
+/* React Flow — Industrial Technical Schematic overrides */
+.react-flow__controls {
+  box-shadow: 0 2px 8px rgba(24, 26, 29, 0.14) !important;
+  border: 1px solid #b5b5ac !important;
+  border-radius: 8px !important;
+  overflow: hidden;
+}
+.react-flow__controls button {
+  background-color: #f4f4f0 !important;
+  border-color: #d0d0c7 !important;
+  color: #181a1d !important;
+}
+.react-flow__controls button:hover {
+  background-color: #e4e4dc !important;
+}
+.react-flow__minimap {
+  background-color: #ecece6 !important;
+  border: 1px solid #b5b5ac !important;
+  border-radius: 8px !important;
+}
+.react-flow__attribution {
+  background: rgba(235, 235, 229, 0.85) !important;
+  color: #4e5258 !important;
+}

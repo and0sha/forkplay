@@ -1,0 +1,187 @@
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { config as loadDotenv } from "dotenv";
+import { z } from "zod";
+import {
+  ETHEREUM_ADDRESS_REGEX,
+  getBrandingConfig,
+  getChainConfig,
+  ZERO_ADDRESS,
+} from "@forkplay/shared";
+
+// Load .env from repo root or apps/api without overriding already-set process.env values
+const candidateEnvPaths = [resolve(process.cwd(), ".env"), resolve(process.cwd(), "../../.env")];
+for (const envPath of candidateEnvPaths) {
+  if (existsSync(envPath)) {
+    loadDotenv({ path: envPath, override: false });
+  }
+}
+
+export const ANVIL_DEFAULT_KEY_0 =
+  "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+export const DEFAULT_DEV_SESSION_SECRET =
+  "forkplay-local-dev-session-secret-change-in-production-32bytes";
+export const DEFAULT_DEV_WEBHOOK_SECRET = "forkplay-local-webhook-secret";
+
+const BooleanFlagSchema = z.union([z.boolean(), z.string()]).transform((val) => {
+  if (typeof val === "boolean") return val;
+  const normalized = val.trim().toLowerCase();
+  return normalized === "true" || normalized === "1" || normalized === "yes";
+});
+
+const OptionalAddressSchema = z
+  .string()
+  .trim()
+  .default("")
+  .refine((val) => val === "" || ETHEREUM_ADDRESS_REGEX.test(val), {
+    message: "Expected empty string or valid 0x Ethereum address",
+  });
+
+const EnvSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  APP_NAME: z.string().min(1).default("ForkPlay"),
+  APP_TAGLINE: z.string().default("Patronage, Forkable Revenue Graphs & Crowdfunded Game Bounties"),
+  APP_DOMAIN: z.string().default("localhost:3000"),
+
+  API_PORT: z.coerce.number().int().min(1).max(65535).default(3001),
+  API_HOST: z.string().default("0.0.0.0"),
+  API_PUBLIC_URL: z.string().default("http://localhost:3001"),
+  WEB_PUBLIC_URL: z.string().default("http://localhost:3000"),
+  CORS_ORIGIN: z.string().default("http://localhost:3000"),
+
+  DATABASE_URL: z.string().min(1).default("postgresql://postgres:postgres@127.0.0.1:5432/forkplay"),
+  REDIS_URL: z.string().optional().default("redis://127.0.0.1:6379"),
+
+  CHAIN_ID: z.coerce.number().int().positive().default(31337),
+  RPC_URL: z.string().url().default("http://127.0.0.1:8545"),
+  CONTRACTS_BROADCAST_PATH: z.string().optional().default(""),
+  INDEXER_START_BLOCK: z.coerce.number().int().nonnegative().optional(),
+  INDEXER_CONFIRMATIONS: z.coerce.number().int().nonnegative().optional(),
+
+  PROTOCOL_TREASURY_ADDRESS: OptionalAddressSchema,
+  PROTOCOL_FEE_BPS: z.coerce.number().int().min(0).max(500).default(0),
+
+  DEPLOYER_PRIVATE_KEY: z
+    .string()
+    .regex(/^0x[a-fA-F0-9]{64}$/)
+    .optional()
+    .default(ANVIL_DEFAULT_KEY_0),
+  ORACLE_PRIVATE_KEY: z
+    .string()
+    .regex(/^0x[a-fA-F0-9]{64}$/)
+    .optional()
+    .default(ANVIL_DEFAULT_KEY_0),
+
+  SESSION_SECRET: z.string().min(16).default(DEFAULT_DEV_SESSION_SECRET),
+
+  GITHUB_CLIENT_ID: z.string().optional().default(""),
+  GITHUB_CLIENT_SECRET: z.string().optional().default(""),
+  GITHUB_TOKEN: z.string().optional().default(""),
+  GITHUB_WEBHOOK_SECRET: z.string().default(DEFAULT_DEV_WEBHOOK_SECRET),
+
+  STRIPE_SECRET_KEY: z.string().optional().default(""),
+  STRIPE_WEBHOOK_SECRET: z.string().optional().default(""),
+
+  ENABLE_DEV_AUTH: BooleanFlagSchema.default(true),
+  ENABLE_WEBHOOK_SIMULATOR: BooleanFlagSchema.default(true),
+  AUTO_SEED: BooleanFlagSchema.default(false),
+  DISABLE_WORKERS: BooleanFlagSchema.default(false),
+  RATE_LIMIT_MAX: z.coerce.number().int().positive().default(120),
+
+  TELEGRAM_BOT_TOKEN: z.string().optional().default(""),
+  TELEGRAM_WALLET_PAY_API_KEY: z.string().optional().default(""),
+  TRIBUTE_API_KEY: z.string().optional().default(""),
+  TRIBUTE_APP_URL: z.string().default("https://t.me/tribute/app"),
+  TON_API_URL: z.string().optional().default(""),
+  TON_API_KEY: z.string().optional().default(""),
+  TON_NETWORK: z.enum(["mainnet", "testnet"]).default("testnet"),
+
+  EMBEDDING_PROVIDER: z.enum(["hybrid-local", "onnx", "openai", "gemini"]).default("hybrid-local"),
+  EMBEDDING_API_KEY: z.string().optional().default(""),
+  EMBEDDING_BASE_URL: z.string().optional().default(""),
+  EMBEDDING_MODEL: z.string().optional().default(""),
+
+  SMTP_HOST: z.string().optional().default(""),
+  SMTP_PORT: z.coerce.number().int().positive().default(587),
+  SMTP_USER: z.string().optional().default(""),
+  SMTP_PASS: z.string().optional().default(""),
+  SMTP_FROM: z.string().default("noreply@forkplay.local"),
+});
+
+export type AppEnv = Omit<
+  z.infer<typeof EnvSchema>,
+  "INDEXER_START_BLOCK" | "INDEXER_CONFIRMATIONS"
+> & {
+  INDEXER_START_BLOCK: number;
+  INDEXER_CONFIRMATIONS: number;
+  branding: ReturnType<typeof getBrandingConfig>;
+  chain: ReturnType<typeof getChainConfig>;
+};
+
+export function validateProductionEnv(parsed: z.infer<typeof EnvSchema>): void {
+  if (parsed.NODE_ENV !== "production") return;
+
+  const errors: string[] = [];
+
+  if (parsed.DEPLOYER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
+    errors.push("DEPLOYER_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (parsed.ORACLE_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
+    errors.push("ORACLE_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (parsed.SESSION_SECRET === DEFAULT_DEV_SESSION_SECRET || parsed.SESSION_SECRET.length < 32) {
+    errors.push(
+      "SESSION_SECRET must be a strong non-default secret of at least 32 characters in production",
+    );
+  }
+  if (
+    !parsed.GITHUB_WEBHOOK_SECRET ||
+    parsed.GITHUB_WEBHOOK_SECRET === DEFAULT_DEV_WEBHOOK_SECRET
+  ) {
+    errors.push("GITHUB_WEBHOOK_SECRET must be set to a non-default secret in production");
+  }
+  if (parsed.ENABLE_DEV_AUTH) {
+    errors.push("ENABLE_DEV_AUTH must be false in production");
+  }
+  if (parsed.ENABLE_WEBHOOK_SIMULATOR) {
+    errors.push("ENABLE_WEBHOOK_SIMULATOR must be false in production");
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Unsafe production environment configuration:\n- ${errors.join("\n- ")}`);
+  }
+}
+
+export function loadEnv(source: Record<string, string | undefined> = process.env): AppEnv {
+  const parsed = EnvSchema.parse(source);
+  validateProductionEnv(parsed);
+
+  if (
+    parsed.PROTOCOL_FEE_BPS > 0 &&
+    (!parsed.PROTOCOL_TREASURY_ADDRESS ||
+      parsed.PROTOCOL_TREASURY_ADDRESS.toLowerCase() === ZERO_ADDRESS)
+  ) {
+    throw new Error(
+      "PROTOCOL_TREASURY_ADDRESS must be a non-zero Ethereum address when PROTOCOL_FEE_BPS > 0",
+    );
+  }
+
+  const isLocalChain = parsed.CHAIN_ID === 31337;
+  const indexerStartBlock = parsed.INDEXER_START_BLOCK ?? 0;
+  const rawConfirmations = parsed.INDEXER_CONFIRMATIONS ?? (isLocalChain ? 0 : 3);
+  const indexerConfirmations = isLocalChain ? rawConfirmations : Math.max(3, rawConfirmations);
+
+  return {
+    ...parsed,
+    INDEXER_START_BLOCK: indexerStartBlock,
+    INDEXER_CONFIRMATIONS: indexerConfirmations,
+    branding: getBrandingConfig(source),
+    chain: getChainConfig({
+      ...source,
+      CHAIN_ID: String(parsed.CHAIN_ID),
+      RPC_URL: parsed.RPC_URL,
+    }),
+  };
+}
+
+export const env: AppEnv = loadEnv(process.env);

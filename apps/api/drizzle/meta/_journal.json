@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1798178667960,
+      "tag": "0000_normal_steve_rogers",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798216241398,
+      "tag": "0001_wallet_recs_semantic",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798265200000,
+      "tag": "0002_telegram_tribute",
+      "breakpoints": true
+    }
+  ]
+}

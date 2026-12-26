@@ -1,0 +1,40 @@
+{
+  "name": "forkplay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ForkPlay — Open-source creator patronage, interactive GitHub fork & agent modding graph, on-chain revenue split DAGs, time-delayed open source, and crowdfunded issue-to-PR bounties.",
+  "license": "MIT",
+  "packageManager": "pnpm@10.34.10",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "dev": "turbo run dev --parallel",
+    "build": "turbo run build",
+    "lint": "eslint .",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test --filter=!@forkplay/contracts --filter=!@forkplay/e2e",
+    "test:e2e": "pnpm --filter @forkplay/e2e test",
+    "clean": "turbo run clean",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "db:push": "pnpm --filter @forkplay/api db:push",
+    "db:migrate": "pnpm --filter @forkplay/api db:migrate",
+    "db:seed": "pnpm --filter @forkplay/api db:seed",
+    "contracts:install": "pnpm --filter @forkplay/contracts install:deps",
+    "contracts:test": "pnpm --filter @forkplay/contracts test",
+    "contracts:deploy:local": "pnpm --filter @forkplay/contracts deploy:local",
+    "contracts:export": "pnpm --filter @forkplay/contracts export"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.21.0",
+    "@types/node": "^22.13.5",
+    "eslint": "^9.21.0",
+    "globals": "^16.0.0",
+    "prettier": "^3.5.2",
+    "turbo": "^2.4.4",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.25.0"
+  }
+}

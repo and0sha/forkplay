@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1
+
+# ==============================================================================
+# Stage 1: Base Node.js + pnpm workspace tooling
+# ==============================================================================
+FROM node:22-alpine AS base
+
+ENV PNPM_HOME="/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+
+RUN corepack enable && corepack prepare pnpm@10.34.10 --activate
+WORKDIR /app
+
+# ==============================================================================
+# Stage 2: Install workspace dependencies & build API + workspace packages
+# ==============================================================================
+FROM base AS builder
+
+RUN apk add --no-cache python3 make g++
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json tsconfig.base.json ./
+COPY apps/web/package.json ./apps/web/package.json
+COPY e2e/package.json ./e2e/package.json
+COPY packages ./packages
+COPY apps/api ./apps/api
+
+# Remove any host-copied build outputs or node_modules before clean Linux install
+RUN find packages apps -maxdepth 4 \( -name "node_modules" -o -name "dist" -o -name ".turbo" \) -exec rm -rf {} +
+
+RUN pnpm install --frozen-lockfile --filter @forkplay/api...
+RUN pnpm --filter @forkplay/api... build
+
+# ==============================================================================
+# Stage 3: Production / Runtime image for @forkplay/api (port 3001)
+# ==============================================================================
+FROM base AS runner
+
+ENV NODE_ENV=production
+ENV API_PORT=3001
+
+WORKDIR /app
+
+COPY --from=builder /app/package.json /app/pnpm-workspace.yaml /app/tsconfig.base.json ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages/shared ./packages/shared
+COPY --from=builder /app/packages/provenance ./packages/provenance
+COPY --from=builder /app/apps/api ./apps/api
+
+EXPOSE 3001
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=5 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.API_PORT || 3001) + '/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["sh", "-c", "pnpm --filter @forkplay/api exec drizzle-kit migrate && exec node apps/api/dist/index.js"]
