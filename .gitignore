@@ -36,3 +36,17 @@ npm-debug.log*
 pnpm-debug.log*
 .DS_Store
 Thumbs.db
+
+# Runtime local uploads
+.forkplay-uploads/
+**/.forkplay-uploads/
+
+# Rust Tauri Desktop build & generated artifacts
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/%SystemDrive%/
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+

@@ -12,14 +12,18 @@ import {
   mockUsdcAbi,
   parseUsdcToBaseUnits,
   revenueSplitDagAbi,
+  type UploadedAssetSummary,
 } from "@forkplay/shared";
 import { api } from "@/lib/api";
 import { LICENSE_OPTIONS, inferAgentContextDefaults } from "@/lib/utils";
+import { AssetUploader } from "@/components/AssetUploader";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
 export default function PublishProjectPage() {
   const router = useRouter();
   const { user, contracts, openAuthModal, refreshChainBalances } = useAuth();
+  const { dict } = useT();
   const { address: walletAddress, chainId } = useAccount();
   const publicClient = usePublicClient();
   const { writeContractAsync } = useWriteContract();
@@ -50,6 +54,8 @@ export default function PublishProjectPage() {
   const [moddingHooks, setModdingHooks] = useState("");
 
   const [bondAmount, setBondAmount] = useState("10");
+  const [uploadedCover, setUploadedCover] = useState<UploadedAssetSummary | null>(null);
+  const [uploadedBuild, setUploadedBuild] = useState<UploadedAssetSummary | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -152,6 +158,32 @@ export default function PublishProjectPage() {
         forkplayJson: manifest,
         ...(txHash ? { txHash } : {}),
       });
+
+      if (uploadedCover) {
+        await api
+          .addMedia(cleanSlug, {
+            kind: "COVER",
+            url: uploadedCover.publicUrl,
+            storageKey: uploadedCover.storageKey,
+            mimeType: uploadedCover.mimeType,
+            caption: `${title.trim()} Cover`,
+            sortOrder: 0,
+          })
+          .catch(() => undefined);
+      }
+
+      if (uploadedBuild) {
+        await api
+          .createRelease(cleanSlug, {
+            versionTag: "v0.1.0",
+            title: `${title.trim()} Initial Build`,
+            kind: "BUILD_BINARY",
+            uploadedAssetId: uploadedBuild.id,
+            isGated: false,
+            unlockConditionType: "NONE",
+          })
+          .catch(() => undefined);
+      }
 
       setCreatedSlug(res.project.slug);
       setStep(2);
@@ -559,6 +591,37 @@ export default function PublishProjectPage() {
             </div>
           </fieldset>
 
+          {/* Optional Cover & Build Upload (Platform Storage + AV Scan + Auto SHA-256) */}
+          <fieldset className="hw-well space-y-3 p-4 sm:col-span-2">
+            <legend className="px-1 font-mono text-[11px] font-bold uppercase tracking-wider text-[#181a1d]">
+              Optional Cover &amp; Build Upload
+            </legend>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <div className="font-mono text-[10px] font-bold uppercase text-[#45494f]">
+                  Cover Image
+                </div>
+                <AssetUploader
+                  purpose="COVER_IMAGE"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  buttonLabel="Cover"
+                  onUploaded={(asset) => setUploadedCover(asset)}
+                />
+              </div>
+              <div className="space-y-1">
+                <div className="font-mono text-[10px] font-bold uppercase text-[#45494f]">
+                  Build Archive
+                </div>
+                <AssetUploader
+                  purpose="BUILD_BINARY"
+                  accept=".zip,.tar.gz,.tgz,.wasm,.html"
+                  buttonLabel="Build"
+                  onUploaded={(asset) => setUploadedBuild(asset)}
+                />
+              </div>
+            </div>
+          </fieldset>
+
           <div className="flex flex-wrap gap-5 sm:col-span-2">
             <label className="flex items-center gap-2 text-xs font-medium text-[#181a1d]">
               <input
@@ -583,7 +646,7 @@ export default function PublishProjectPage() {
               disabled={busy || !user}
               className="hw-btn-orange min-h-11 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
             >
-              {busy ? "Creating Project…" : "Create Project & Continue →"}
+              {busy ? "Creating Project…" : `${dict.common.createProjectContinue} →`}
             </button>
           </div>
         </form>

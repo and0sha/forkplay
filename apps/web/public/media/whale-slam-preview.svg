@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540">
+  <defs>
+    <linearGradient id="sunsetSky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2b193d"/>
+      <stop offset="48%" stop-color="#c93b00"/>
+      <stop offset="78%" stop-color="#ff9f1c"/>
+      <stop offset="100%" stop-color="#ffd166"/>
+    </linearGradient>
+    <linearGradient id="oceanSea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f4c5c"/>
+      <stop offset="100%" stop-color="#071e26"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="340" fill="url(#sunsetSky)"/>
+  <circle cx="720" cy="215" r="76" fill="#ffd400" opacity="0.92"/>
+  <rect y="330" width="960" height="210" fill="url(#oceanSea)"/>
+  <path d="M0 335 Q120 315 240 335 T480 335 T720 335 T960 335 L960 360 L0 360 Z" fill="#1b7a8c"/>
+  <g transform="translate(430,220) rotate(-18)">
+    <path d="M-95 25 Q-45 -58 55 -30 Q105 -12 115 20 Q65 44 -45 38 Z" fill="#233d4d" stroke="#f4f4f0" stroke-width="4"/>
+    <path d="M-30 28 Q20 40 75 26 Q35 46 -25 38 Z" fill="#d4e8da"/>
+    <path d="M-92 22 L-132 -4 L-115 26 L-135 50 Z" fill="#233d4d"/>
+    <circle cx="62" cy="-2" r="5" fill="#ffd400"/>
+  </g>
+  <g fill="#e0fbfc" opacity="0.88">
+    <circle cx="350" cy="332" r="14"/>
+    <circle cx="395" cy="318" r="10"/>
+    <circle cx="515" cy="322" r="12"/>
+    <circle cx="555" cy="334" r="16"/>
+  </g>
+  <rect x="24" y="22" width="215" height="32" rx="6" fill="#181a1d" fill-opacity="0.82" stroke="#ffd400"/>
+  <text x="38" y="43" fill="#ffd400" font-family="monospace" font-size="14" font-weight="bold">WHALE SLAM // 480m</text>
+</svg>

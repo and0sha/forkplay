@@ -1,16 +1,32 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, like, or } from "drizzle-orm";
 import { privateKeyToAccount } from "viem/accounts";
 import { buildBountyPrSigningMessage } from "@forkplay/shared";
 import { buildApp } from "../src/app.js";
 import {
+  bounties,
+  bountyContributions,
+  bountySubmissions,
   closeDb,
+  cryptoTransfers,
+  curationEntries,
+  curationLists,
   db,
+  disputes,
+  donations,
   featureProposals,
+  forkEdges,
   malwareReports,
+  notifications,
+  playtimeSessions,
   projects,
   projectTiers,
+  projectVouches,
+  provenanceReports,
+  splitConfigs,
+  splitLedgerEntries,
+  splitRecipients,
   subscriptions,
 } from "../src/db/index.js";
 import { runSeed, SEED_ACCOUNTS } from "../src/db/seed.js";
@@ -25,6 +41,83 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
   });
 
   afterAll(async () => {
+    const testBountyRows = await db
+      .select({ id: bounties.id })
+      .from(bounties)
+      .where(inArray(bounties.title, ["Bounty One", "Bounty Two"]));
+    const testProjectRows = await db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(
+        or(
+          like(projects.slug, "sec-leak-%"),
+          like(projects.slug, "sec-branch-%"),
+          like(projects.slug, "sec-priv-%"),
+          like(projects.slug, "sec-unbonded-%"),
+          like(projects.slug, "sec-race-%"),
+          like(projects.slug, "sec-sybil-%"),
+          like(projects.slug, "sec-freeze-%"),
+        ),
+      );
+    const projIds = testProjectRows.map((p) => p.id);
+    const projBountyRows =
+      projIds.length > 0
+        ? await db
+            .select({ id: bounties.id })
+            .from(bounties)
+            .where(inArray(bounties.projectId, projIds))
+        : [];
+    const bountyIds = Array.from(
+      new Set([...testBountyRows.map((b) => b.id), ...projBountyRows.map((b) => b.id)]),
+    );
+    if (bountyIds.length > 0) {
+      await db.delete(bountySubmissions).where(inArray(bountySubmissions.bountyId, bountyIds));
+      await db.delete(bountyContributions).where(inArray(bountyContributions.bountyId, bountyIds));
+      await db.delete(bounties).where(inArray(bounties.id, bountyIds));
+    }
+
+    const testListRows = await db
+      .select({ id: curationLists.id })
+      .from(curationLists)
+      .where(like(curationLists.slug, "eve-priv-%"));
+    const listIds = testListRows.map((l) => l.id);
+    if (listIds.length > 0) {
+      await db.delete(curationEntries).where(inArray(curationEntries.listId, listIds));
+      await db.delete(curationLists).where(inArray(curationLists.id, listIds));
+    }
+
+    if (projIds.length > 0) {
+      await db.delete(notifications).where(inArray(notifications.projectId, projIds));
+      await db.delete(disputes).where(inArray(disputes.projectId, projIds));
+      await db
+        .delete(provenanceReports)
+        .where(
+          or(
+            inArray(provenanceReports.candidateProjectId, projIds),
+            inArray(provenanceReports.matchedProjectId, projIds),
+          ),
+        );
+      await db.delete(malwareReports).where(inArray(malwareReports.projectId, projIds));
+      await db.delete(projectVouches).where(inArray(projectVouches.projectId, projIds));
+      await db.delete(curationEntries).where(inArray(curationEntries.projectId, projIds));
+      await db.delete(playtimeSessions).where(inArray(playtimeSessions.projectId, projIds));
+      await db.delete(cryptoTransfers).where(inArray(cryptoTransfers.projectId, projIds));
+      await db.delete(subscriptions).where(inArray(subscriptions.projectId, projIds));
+      await db.delete(donations).where(inArray(donations.projectId, projIds));
+      await db.delete(splitLedgerEntries).where(inArray(splitLedgerEntries.projectId, projIds));
+      await db
+        .delete(forkEdges)
+        .where(
+          or(
+            inArray(forkEdges.parentProjectId, projIds),
+            inArray(forkEdges.childProjectId, projIds),
+          ),
+        );
+      await db.delete(splitRecipients).where(inArray(splitRecipients.recipientProjectId, projIds));
+      await db.delete(splitConfigs).where(inArray(splitConfigs.projectId, projIds));
+      await db.delete(projects).where(inArray(projects.id, projIds));
+    }
+
     await app.close();
     await closeDb();
   });

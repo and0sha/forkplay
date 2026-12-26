@@ -7,6 +7,7 @@ import {
   Bot,
   Compass,
   GitFork,
+  Image as ImageIcon,
   Play,
   PlusCircle,
   RefreshCw,
@@ -16,7 +17,11 @@ import {
   ThumbsUp,
   Wand2,
 } from "lucide-react";
-import type { RecommendationResponse, SemanticSearchResponse } from "@forkplay/shared";
+import type {
+  RecommendationResponse,
+  SandboxBuildInfo,
+  SemanticSearchResponse,
+} from "@forkplay/shared";
 import {
   api,
   type BountyListItem,
@@ -34,8 +39,11 @@ import {
   RoyaltyMixer,
   type MixerChannel,
 } from "@/components/HardwarePrimitives";
+import { useT } from "@/components/I18nProvider";
+import { PlaySandboxModal } from "@/components/PlaySandboxModal";
 import { ProjectCard } from "@/components/ProjectCard";
 import { useAuth } from "@/components/Providers";
+import { VisualSearchDropzone } from "@/components/VisualSearchDropzone";
 
 const ABSTRACT_PROMPT_PRESETS = [
   "underwater coral reef with sea turtle",
@@ -98,6 +106,7 @@ function buildMixerChannelsFromDetail(
 
 export default function DiscoveryCatalogPage() {
   const { user } = useAuth();
+  const { locale, dict } = useT();
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [deckProjects, setDeckProjects] = useState<ProjectListItem[]>([]);
   const [curations, setCurations] = useState<CurationListItem[]>([]);
@@ -108,6 +117,8 @@ export default function DiscoveryCatalogPage() {
   const [selectedSlug, setSelectedSlug] = useState<string>("juniwick-planets");
   const [activeDetail, setActiveDetail] = useState<ProjectDetailResponse | null>(null);
   const [activeForkGraph, setActiveForkGraph] = useState<ForkGraphResponse | null>(null);
+  const [activeSandbox, setActiveSandbox] = useState<SandboxBuildInfo | null>(null);
+  const [playModalOpen, setPlayModalOpen] = useState(false);
   const [customMixer, setCustomMixer] = useState<MixerChannel[] | null>(null);
 
   // Recommendations state
@@ -116,8 +127,8 @@ export default function DiscoveryCatalogPage() {
   const [recsMood, setRecsMood] = useState("");
   const [recsFeedbackBusy, setRecsFeedbackBusy] = useState<string | null>(null);
 
-  // Search mode: keyword (default) vs abstract semantic similarity
-  const [searchMode, setSearchMode] = useState<"keyword" | "semantic">("keyword");
+  // Search mode: keyword (default), semantic similarity, or visual screenshot search
+  const [searchMode, setSearchMode] = useState<"keyword" | "semantic" | "visual">("keyword");
   const [semanticResult, setSemanticResult] = useState<SemanticSearchResponse | null>(null);
   const [semanticLoading, setSemanticLoading] = useState(false);
 
@@ -200,6 +211,12 @@ export default function DiscoveryCatalogPage() {
 
   const loadData = useCallback(
     async (signal?: { cancelled: boolean }) => {
+      if (searchMode === "visual") {
+        setLoading(false);
+        setSemanticLoading(false);
+        return;
+      }
+
       if (searchMode === "semantic" && query.trim().length > 0) {
         setSemanticLoading(true);
         setError(null);
@@ -281,24 +298,27 @@ export default function DiscoveryCatalogPage() {
     return pool.find((p) => p.slug === selectedSlug) ?? bayCartridges[0] ?? pool[0] ?? null;
   }, [deckProjects, projects, selectedSlug, bayCartridges]);
 
-  // Fetch real split & fork-graph data whenever active cartridge changes
+  // Fetch real split, fork-graph, and sandbox metadata whenever active cartridge changes
   useEffect(() => {
     const slugToLoad = activeCartridge?.slug;
     if (!slugToLoad) {
       setActiveDetail(null);
       setActiveForkGraph(null);
+      setActiveSandbox(null);
       return;
     }
 
     let cancelled = false;
     async function loadActiveMeta() {
-      const [detailRes, graphRes] = await Promise.all([
+      const [detailRes, graphRes, sandboxRes] = await Promise.all([
         api.getProject(slugToLoad!).catch(() => null),
         api.getForkGraph(slugToLoad!).catch(() => null),
+        api.getSandbox(slugToLoad!).catch(() => null),
       ]);
       if (cancelled) return;
       setActiveDetail(detailRes);
       setActiveForkGraph(graphRes);
+      setActiveSandbox(sandboxRes?.sandbox ?? null);
     }
     void loadActiveMeta();
     return () => {
@@ -424,7 +444,7 @@ export default function DiscoveryCatalogPage() {
               className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
             >
               <Compass className="h-4 w-4" aria-hidden="true" />
-              Explore
+              {dict.deck.explore}
             </a>
             <Link
               href="/publish"
@@ -432,7 +452,7 @@ export default function DiscoveryCatalogPage() {
               className="hw-btn-dark inline-flex min-h-11 items-center gap-2 rounded-lg px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
             >
               <PlusCircle className="h-4 w-4 text-[#ffd400]" aria-hidden="true" />
-              Publish
+              {dict.deck.publish}
             </Link>
           </div>
         </div>
@@ -448,7 +468,7 @@ export default function DiscoveryCatalogPage() {
         <div className="min-w-0 lg:col-span-8">
           <HardwarePanel
             rivets
-            header="CARTRIDGE DECK"
+            header={dict.deck.cartridgeDeck}
             rightSlot={
               activeCartridge ? (
                 <span className="truncate font-mono text-[10px] font-bold uppercase text-[#b83600]">
@@ -528,21 +548,37 @@ export default function DiscoveryCatalogPage() {
               <div className="flex flex-wrap items-center gap-2.5">
                 {activeCartridge ? (
                   <>
+                    {activeSandbox ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playKeyClick();
+                          setPlayModalOpen(true);
+                        }}
+                        className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+                      >
+                        <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+                        {dict.deck.playNow}
+                      </button>
+                    ) : null}
                     <Link
                       href={`/projects/${encodeURIComponent(activeCartridge.slug)}/forks`}
                       onClick={playKeyClick}
-                      className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+                      className={cn(
+                        "inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider",
+                        activeSandbox ? "hw-btn-yellow" : "hw-btn-orange",
+                      )}
                     >
                       <Bot className="h-4 w-4" aria-hidden="true" />
-                      FORK
+                      {dict.deck.fork}
                     </Link>
                     <Link
                       href={`/projects/${encodeURIComponent(activeCartridge.slug)}`}
                       onClick={playKeyClick}
                       className="hw-btn-dark inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
                     >
-                      <Play className="h-4 w-4" aria-hidden="true" />
-                      OPEN
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                      {dict.deck.open}
                     </Link>
                   </>
                 ) : (
@@ -583,7 +619,7 @@ export default function DiscoveryCatalogPage() {
 
         <div className="min-w-0 lg:col-span-4">
           <RoyaltyMixer
-            title="FORK SPLIT SIMULATOR"
+            title={dict.deck.forkSplitSimulator}
             subtitle={
               activeCartridge && mixerChannels.length > 1
                 ? `Live revenue split for ${activeCartridge.title}. Drag faders to preview changes.`
@@ -625,7 +661,7 @@ export default function DiscoveryCatalogPage() {
         <div className="min-w-0 lg:col-span-5">
           <HardwarePanel
             rivets
-            header="BOUNTY BOARD"
+            header={dict.deck.bountyBoard}
             rightSlot={
               <Link
                 href="/bounties"
@@ -686,7 +722,7 @@ export default function DiscoveryCatalogPage() {
         <div className="grid min-w-0 gap-5 sm:grid-cols-2 lg:col-span-7">
           <HardwarePanel
             rivets
-            header="FORK TREE"
+            header={dict.deck.forkTree}
             rightSlot={
               activeCartridge ? (
                 <Link
@@ -760,7 +796,7 @@ export default function DiscoveryCatalogPage() {
 
           <HardwarePanel
             rivets
-            header="CURATED PICKS"
+            header={dict.deck.curatedPicks}
             rightSlot={
               <Link
                 href="/curations"
@@ -827,7 +863,7 @@ export default function DiscoveryCatalogPage() {
       <section aria-labelledby="recommended-heading">
         <HardwarePanel
           rivets
-          header="FOR YOU"
+          header={dict.deck.forYou}
           rightSlot={
             <div className="flex items-center gap-2">
               {recommendations?.profileSummary ? (
@@ -1015,9 +1051,9 @@ export default function DiscoveryCatalogPage() {
               className="flex items-center gap-2.5 text-2xl font-bold tracking-tight text-[#181a1d]"
             >
               <GitFork className="h-5 w-5 text-[#b83600]" aria-hidden="true" />
-              <span>Catalog</span>
+              <span>{dict.deck.catalog}</span>
             </h2>
-            <p className="mt-0.5 text-xs text-[#45494f]">Keyword or semantic search (EN / RU).</p>
+            <p className="mt-0.5 text-xs text-[#45494f]">Keyword, semantic, or visual search.</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex items-center gap-1 rounded-full border border-[#bdbdb4] bg-[#e5e5de] p-1">
@@ -1030,7 +1066,7 @@ export default function DiscoveryCatalogPage() {
                 }}
                 className="hw-btn-pill rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
               >
-                KEYWORD
+                {dict.search.keyword}
               </button>
               <button
                 type="button"
@@ -1042,323 +1078,361 @@ export default function DiscoveryCatalogPage() {
                 className="hw-btn-pill inline-flex items-center gap-1 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
               >
                 <Wand2 className="h-3 w-3" aria-hidden="true" />
-                SEMANTIC
+                {dict.search.semantic}
+              </button>
+              <button
+                type="button"
+                data-active={searchMode === "visual" ? "true" : undefined}
+                onClick={() => {
+                  playKeyClick();
+                  setSearchMode("visual");
+                }}
+                className="hw-btn-pill inline-flex items-center gap-1 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
+              >
+                <ImageIcon className="h-3 w-3" aria-hidden="true" />
+                {dict.search.visual}
               </button>
             </div>
             <span className="font-mono text-xs font-bold uppercase text-[#4e5258]">
-              {searchMode === "semantic" && semanticResult
-                ? `${semanticResult.results.length} MATCHES`
-                : `${projects.length} ${projects.length === 1 ? "GAME" : "GAMES"}`}
+              {searchMode === "visual"
+                ? dict.search.visual
+                : searchMode === "semantic" && semanticResult
+                  ? `${semanticResult.results.length} MATCHES`
+                  : `${projects.length} ${projects.length === 1 ? "GAME" : "GAMES"}`}
             </span>
           </div>
         </div>
 
-        <search>
-          <form onSubmit={handleSearchSubmit} className="hw-plate space-y-3 p-4">
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
-              <div className="sm:col-span-2">
-                <label
-                  htmlFor="catalog-q"
-                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
-                >
-                  {searchMode === "semantic" ? "Describe a game" : "Search"}
-                </label>
-                <div className="relative">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#4e5258]"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="catalog-q"
-                    name="q"
-                    type="search"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder={
-                      searchMode === "semantic"
-                        ? "Describe a vibe, mechanic, or mood…"
-                        : "Search games and forks…"
-                    }
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="hw-input min-h-10 w-full pl-9 pr-3 text-sm"
-                  />
+        {searchMode === "visual" ? (
+          <VisualSearchDropzone limit={6} />
+        ) : (
+          <>
+            <search>
+              <form onSubmit={handleSearchSubmit} className="hw-plate space-y-3 p-4">
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+                  <div className="sm:col-span-2">
+                    <label
+                      htmlFor="catalog-q"
+                      className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                    >
+                      {searchMode === "semantic" ? "Describe a game" : "Search"}
+                    </label>
+                    <div className="relative">
+                      <Search
+                        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#4e5258]"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="catalog-q"
+                        name="q"
+                        type="search"
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        placeholder={
+                          searchMode === "semantic"
+                            ? "Describe a vibe, mechanic, or mood…"
+                            : "Search games and forks…"
+                        }
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="hw-input min-h-10 w-full pl-9 pr-3 text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="catalog-engine"
+                      className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                    >
+                      Engine
+                    </label>
+                    <input
+                      id="catalog-engine"
+                      name="engine"
+                      type="text"
+                      value={engine}
+                      onChange={(e) => setEngine(e.target.value)}
+                      placeholder="Any"
+                      className="hw-input min-h-10 w-full px-3 text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="catalog-language"
+                      className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                    >
+                      Language
+                    </label>
+                    <input
+                      id="catalog-language"
+                      name="language"
+                      type="text"
+                      value={language}
+                      onChange={(e) => setLanguage(e.target.value)}
+                      placeholder="Any"
+                      className="hw-input min-h-10 w-full px-3 text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="catalog-genre"
+                      className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                    >
+                      Genre
+                    </label>
+                    <input
+                      id="catalog-genre"
+                      name="genre"
+                      type="text"
+                      value={genre}
+                      onChange={(e) => setGenre(e.target.value)}
+                      placeholder="Any"
+                      className="hw-input min-h-10 w-full px-3 text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="catalog-sort"
+                      className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
+                    >
+                      Sort
+                    </label>
+                    <select
+                      id="catalog-sort"
+                      name="sort"
+                      value={sort}
+                      disabled={searchMode === "semantic"}
+                      onChange={(e) =>
+                        setSort(e.target.value as "discovery" | "playtime" | "patrons" | "newest")
+                      }
+                      className="hw-input min-h-10 w-full px-3 text-sm disabled:opacity-60"
+                    >
+                      <option value="discovery">Top Ranked</option>
+                      <option value="playtime">Most Played</option>
+                      <option value="patrons">Most Backed</option>
+                      <option value="newest">Newest</option>
+                    </select>
+                  </div>
                 </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-[#d8d8cf] pt-2.5">
+                  <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
+                    Try:
+                  </span>
+                  {ABSTRACT_PROMPT_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => {
+                        playKeyClick();
+                        setSearchMode("semantic");
+                        setQuery(preset);
+                      }}
+                      className="hw-btn-pill rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold"
+                    >
+                      “{preset}”
+                    </button>
+                  ))}
+                </div>
+              </form>
+            </search>
+
+            {error ? (
+              <div
+                role="alert"
+                className="rounded-xl border border-[#d67a8a] bg-[#fde2e6] p-4 text-sm font-medium text-[#841426]"
+              >
+                {error}
               </div>
+            ) : null}
 
-              <div>
-                <label
-                  htmlFor="catalog-engine"
-                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
-                >
-                  Engine
-                </label>
-                <input
-                  id="catalog-engine"
-                  name="engine"
-                  type="text"
-                  value={engine}
-                  onChange={(e) => setEngine(e.target.value)}
-                  placeholder="Any"
-                  className="hw-input min-h-10 w-full px-3 text-sm"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="catalog-language"
-                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
-                >
-                  Language
-                </label>
-                <input
-                  id="catalog-language"
-                  name="language"
-                  type="text"
-                  value={language}
-                  onChange={(e) => setLanguage(e.target.value)}
-                  placeholder="Any"
-                  className="hw-input min-h-10 w-full px-3 text-sm"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="catalog-genre"
-                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
-                >
-                  Genre
-                </label>
-                <input
-                  id="catalog-genre"
-                  name="genre"
-                  type="text"
-                  value={genre}
-                  onChange={(e) => setGenre(e.target.value)}
-                  placeholder="Any"
-                  className="hw-input min-h-10 w-full px-3 text-sm"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="catalog-sort"
-                  className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
-                >
-                  Sort
-                </label>
-                <select
-                  id="catalog-sort"
-                  name="sort"
-                  value={sort}
-                  disabled={searchMode === "semantic"}
-                  onChange={(e) =>
-                    setSort(e.target.value as "discovery" | "playtime" | "patrons" | "newest")
-                  }
-                  className="hw-input min-h-10 w-full px-3 text-sm disabled:opacity-60"
-                >
-                  <option value="discovery">Top Ranked</option>
-                  <option value="playtime">Most Played</option>
-                  <option value="patrons">Most Backed</option>
-                  <option value="newest">Newest</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 border-t border-[#d8d8cf] pt-2.5">
-              <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">Try:</span>
-              {ABSTRACT_PROMPT_PRESETS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  onClick={() => {
-                    playKeyClick();
-                    setSearchMode("semantic");
-                    setQuery(preset);
-                  }}
-                  className="hw-btn-pill rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold"
-                >
-                  “{preset}”
-                </button>
-              ))}
-            </div>
-          </form>
-        </search>
-
-        {error ? (
-          <div
-            role="alert"
-            className="rounded-xl border border-[#d67a8a] bg-[#fde2e6] p-4 text-sm font-medium text-[#841426]"
-          >
-            {error}
-          </div>
-        ) : null}
-
-        {searchMode === "semantic" && query.trim().length > 0 ? (
-          semanticLoading ? (
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {[1, 2, 3].map((i) => (
-                <div key={i} className="hw-plate h-64 animate-pulse" />
-              ))}
-            </div>
-          ) : !semanticResult || semanticResult.results.length === 0 ? (
-            <div className="hw-plate space-y-3 p-8 text-center">
-              <p className="text-sm font-medium text-[#45494f]">
-                No semantically similar games matched that description.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {semanticResult.expandedConcepts.length > 0 ? (
-                <div className="hw-lcd flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 font-mono text-xs">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-bold uppercase text-[#114429]">
-                      HYDE EXPANDED CONCEPTS:
-                    </span>
-                    {semanticResult.expandedConcepts.slice(0, 6).map((c) => (
-                      <span
-                        key={c}
-                        className="rounded border border-[#78a68a] bg-[#e7f3eb] px-2 py-0.5 text-[10px] font-bold uppercase text-[#112418]"
-                      >
-                        {c}
+            {searchMode === "semantic" && query.trim().length > 0 ? (
+              semanticLoading ? (
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {[1, 2, 3].map((i) => (
+                    <div key={i} className="hw-plate h-64 animate-pulse" />
+                  ))}
+                </div>
+              ) : !semanticResult || semanticResult.results.length === 0 ? (
+                <div className="hw-plate space-y-3 p-8 text-center">
+                  <p className="text-sm font-medium text-[#45494f]">
+                    No semantically similar games matched that description.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {semanticResult.expandedConcepts.length > 0 ? (
+                    <div className="hw-lcd flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 font-mono text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold uppercase text-[#114429]">
+                          HYDE EXPANDED CONCEPTS:
+                        </span>
+                        {semanticResult.expandedConcepts.slice(0, 6).map((c) => (
+                          <span
+                            key={c}
+                            className="rounded border border-[#78a68a] bg-[#e7f3eb] px-2 py-0.5 text-[10px] font-bold uppercase text-[#112418]"
+                          >
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                      <span className="text-[10px] font-bold uppercase text-[#1f422c]">
+                        PROVIDER: {semanticResult.provider}
                       </span>
+                    </div>
+                  ) : null}
+
+                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {semanticResult.results.map((hit) => (
+                      <article
+                        key={hit.project.id}
+                        className="hw-plate flex min-w-0 flex-col justify-between p-4"
+                      >
+                        <div className="min-w-0 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="rounded bg-[#25282c] px-2 py-0.5 font-mono text-[11px] font-bold text-[#ffd400]">
+                              {Math.round(hit.similarityScore * 100)}% MATCH
+                            </span>
+                            <span className="truncate font-mono text-[10px] font-bold uppercase text-[#4e5258]">
+                              {hit.project.engine} · {hit.project.language}
+                            </span>
+                          </div>
+
+                          <h3 className="truncate text-lg font-bold text-[#181a1d]">
+                            <Link
+                              href={`/projects/${encodeURIComponent(hit.project.slug)}`}
+                              onClick={() => {
+                                playKeyClick();
+                                void api
+                                  .recordInteraction({
+                                    projectSlug: hit.project.slug,
+                                    eventType: "SEARCH_CLICK",
+                                    context: { query: query.trim() },
+                                  })
+                                  .catch(() => undefined);
+                              }}
+                              className="hover:text-[#b83600]"
+                            >
+                              {hit.project.title}
+                            </Link>
+                          </h3>
+
+                          <p className="line-clamp-2 text-xs text-[#45494f]">
+                            {hit.project.description}
+                          </p>
+
+                          <div className="hw-well p-2.5 text-xs text-[#2d3138]">
+                            {hit.explanation}
+                          </div>
+
+                          {hit.matchedConcepts.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {hit.matchedConcepts.slice(0, 4).map((concept) => (
+                                <span
+                                  key={concept}
+                                  className="rounded border border-[#df9470] bg-[#fff3ec] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#8c2b00]"
+                                >
+                                  {concept}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+
+                        <div className="mt-4 flex items-center justify-between gap-2 border-t border-[#c9c9c0] pt-3">
+                          <span className="font-mono text-[10px] text-[#4e5258]">
+                            Dense {(hit.signals.dense * 100).toFixed(0)}% · Lex{" "}
+                            {(hit.signals.lexical * 100).toFixed(0)}%
+                          </span>
+                          <Link
+                            href={`/projects/${encodeURIComponent(hit.project.slug)}`}
+                            onClick={() => {
+                              playKeyClick();
+                              void api
+                                .recordInteraction({
+                                  projectSlug: hit.project.slug,
+                                  eventType: "SEARCH_CLICK",
+                                  context: { query: query.trim() },
+                                })
+                                .catch(() => undefined);
+                            }}
+                            className="hw-btn-orange inline-flex min-h-8 items-center rounded-md px-3 py-1 font-mono text-[11px] font-bold uppercase"
+                          >
+                            Open
+                          </Link>
+                        </div>
+                      </article>
                     ))}
                   </div>
-                  <span className="text-[10px] font-bold uppercase text-[#1f422c]">
-                    PROVIDER: {semanticResult.provider}
-                  </span>
                 </div>
-              ) : null}
-
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                {semanticResult.results.map((hit) => (
-                  <article
-                    key={hit.project.id}
-                    className="hw-plate flex min-w-0 flex-col justify-between p-4"
-                  >
-                    <div className="min-w-0 space-y-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="rounded bg-[#25282c] px-2 py-0.5 font-mono text-[11px] font-bold text-[#ffd400]">
-                          {Math.round(hit.similarityScore * 100)}% MATCH
-                        </span>
-                        <span className="truncate font-mono text-[10px] font-bold uppercase text-[#4e5258]">
-                          {hit.project.engine} · {hit.project.language}
-                        </span>
-                      </div>
-
-                      <h3 className="truncate text-lg font-bold text-[#181a1d]">
-                        <Link
-                          href={`/projects/${encodeURIComponent(hit.project.slug)}`}
-                          onClick={() => {
-                            playKeyClick();
-                            void api
-                              .recordInteraction({
-                                projectSlug: hit.project.slug,
-                                eventType: "SEARCH_CLICK",
-                                context: { query: query.trim() },
-                              })
-                              .catch(() => undefined);
-                          }}
-                          className="hover:text-[#b83600]"
-                        >
-                          {hit.project.title}
-                        </Link>
-                      </h3>
-
-                      <p className="line-clamp-2 text-xs text-[#45494f]">
-                        {hit.project.description}
-                      </p>
-
-                      <div className="hw-well p-2.5 text-xs text-[#2d3138]">{hit.explanation}</div>
-
-                      {hit.matchedConcepts.length > 0 ? (
-                        <div className="flex flex-wrap gap-1">
-                          {hit.matchedConcepts.slice(0, 4).map((concept) => (
-                            <span
-                              key={concept}
-                              className="rounded border border-[#df9470] bg-[#fff3ec] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#8c2b00]"
-                            >
-                              {concept}
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-
-                    <div className="mt-4 flex items-center justify-between gap-2 border-t border-[#c9c9c0] pt-3">
-                      <span className="font-mono text-[10px] text-[#4e5258]">
-                        Dense {(hit.signals.dense * 100).toFixed(0)}% · Lex{" "}
-                        {(hit.signals.lexical * 100).toFixed(0)}%
-                      </span>
-                      <Link
-                        href={`/projects/${encodeURIComponent(hit.project.slug)}`}
-                        onClick={() => {
-                          playKeyClick();
-                          void api
-                            .recordInteraction({
-                              projectSlug: hit.project.slug,
-                              eventType: "SEARCH_CLICK",
-                              context: { query: query.trim() },
-                            })
-                            .catch(() => undefined);
-                        }}
-                        className="hw-btn-orange inline-flex min-h-8 items-center rounded-md px-3 py-1 font-mono text-[11px] font-bold uppercase"
-                      >
-                        Open
-                      </Link>
-                    </div>
-                  </article>
+              )
+            ) : loading ? (
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {[1, 2, 3, 4].map((i) => (
+                  <div key={i} className="hw-plate h-80 animate-pulse" />
                 ))}
               </div>
-            </div>
-          )
-        ) : loading ? (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {[1, 2, 3, 4].map((i) => (
-              <div key={i} className="hw-plate h-80 animate-pulse" />
-            ))}
-          </div>
-        ) : projects.length === 0 ? (
-          <div className="hw-plate space-y-3 p-8 text-center">
-            <p className="text-sm font-medium text-[#45494f]">
-              {query || engine || language || genre
-                ? "No games match your filters."
-                : "No public games published yet."}
-            </p>
-            <div className="flex flex-wrap justify-center gap-2">
-              {query || engine || language || genre ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    playKeyClick();
-                    setQuery("");
-                    setEngine("");
-                    setLanguage("");
-                    setGenre("");
-                    setSort("discovery");
-                  }}
-                  className="hw-btn-pill rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
-                >
-                  Reset Filters
-                </button>
-              ) : (
-                <Link
-                  href="/publish"
-                  className="hw-btn-orange rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
-                >
-                  Publish a Game
-                </Link>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {projects.map((project) => (
-              <ProjectCard key={project.id} project={project} />
-            ))}
-          </div>
+            ) : projects.length === 0 ? (
+              <div className="hw-plate space-y-3 p-8 text-center">
+                <p className="text-sm font-medium text-[#45494f]">
+                  {query || engine || language || genre
+                    ? "No games match your filters."
+                    : "No public games published yet."}
+                </p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {query || engine || language || genre ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playKeyClick();
+                        setQuery("");
+                        setEngine("");
+                        setLanguage("");
+                        setGenre("");
+                        setSort("discovery");
+                      }}
+                      className="hw-btn-pill rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
+                    >
+                      Reset Filters
+                    </button>
+                  ) : (
+                    <Link
+                      href="/publish"
+                      className="hw-btn-orange rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
+                    >
+                      Publish a Game
+                    </Link>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {projects.map((project) => (
+                  <ProjectCard key={project.id} project={project} />
+                ))}
+              </div>
+            )}
+          </>
         )}
       </section>
+
+      {activeCartridge && activeSandbox ? (
+        <PlaySandboxModal
+          open={playModalOpen}
+          onClose={() => setPlayModalOpen(false)}
+          projectSlug={activeCartridge.slug}
+          projectTitle={activeCartridge.title}
+          launchUrl={activeSandbox.launchUrl}
+          runtimeType={activeSandbox.runtimeType}
+          allowPointerLock={activeSandbox.allowPointerLock}
+          user={user}
+          locale={locale}
+        />
+      ) : null}
     </div>
   );
 }

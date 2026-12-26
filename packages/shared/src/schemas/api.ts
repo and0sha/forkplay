@@ -32,6 +32,32 @@ export const GitHubIdentifierSchema = z
   .string()
   .regex(GITHUB_IDENTIFIER_REGEX, "Invalid GitHub owner, repository, or username format");
 
+const LOCAL_UPLOAD_OR_MEDIA_PATH_REGEX =
+  /^\/(?:api\/uploads\/files|covers|media)\/[a-zA-Z0-9._/-]+$/;
+
+export function isSafeHttpOrLocalUploadUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (LOCAL_UPLOAD_OR_MEDIA_PATH_REGEX.test(trimmed)) {
+    return !trimmed.includes("..") && !trimmed.includes("\\") && !trimmed.includes("\0");
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export const SafeHttpOrLocalUploadUrlSchema = z
+  .string()
+  .trim()
+  .min(1, "URL is required")
+  .max(2048)
+  .refine(isSafeHttpOrLocalUploadUrl, {
+    message:
+      "URL must use http://, https://, or a valid /api/uploads/files/, /covers/, or /media/ path",
+  });
+
 export const SafeHttpUrlSchema = z
   .string()
   .trim()
@@ -315,6 +341,11 @@ export const HealthFeaturesSchema = z.object({
   telegramWalletPayConfigured: z.boolean().optional(),
   tributeConfigured: z.boolean().optional(),
   embeddingProvider: z.string().optional(),
+  storageBackend: z.enum(["local", "s3"]).optional(),
+  pgvectorEnabled: z.boolean().optional(),
+  clamavConfigured: z.boolean().optional(),
+  virusTotalConfigured: z.boolean().optional(),
+  reviewMinPlaytimeSeconds: z.number().int().nonnegative().optional(),
 });
 export type HealthFeatures = z.infer<typeof HealthFeaturesSchema>;
 
@@ -534,7 +565,8 @@ export const CreateReleaseRequestSchema = z
     versionTag: z.string().min(1).max(64),
     title: z.string().min(1).max(160),
     kind: AssetKindSchema,
-    url: SafeHttpUrlSchema,
+    url: SafeHttpOrLocalUploadUrlSchema.optional(),
+    uploadedAssetId: z.string().uuid().optional(),
     sha256: Sha256HexSchema.optional(),
     sizeBytes: z.number().int().nonnegative().optional(),
     signature: z.string().max(1000).optional(),
@@ -545,6 +577,13 @@ export const CreateReleaseRequestSchema = z
     githubBranch: z.string().max(100).optional(),
   })
   .superRefine((val, ctx) => {
+    if (!val.url && !val.uploadedAssetId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["url"],
+        message: "Either url or uploadedAssetId is required",
+      });
+    }
     if (val.unlockConditionType === "TIME" && !val.unlockAt) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

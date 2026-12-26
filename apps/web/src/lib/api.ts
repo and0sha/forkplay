@@ -1,36 +1,65 @@
 import type {
+  AchievementItem,
+  AnalyticsWindow,
   AssetKind,
   BountyStatus,
   CheckoutSessionRequest,
   CiStatus,
+  CloudSaveRecord,
+  CloudSavesListResponse,
   ConfirmCryptoTransferRequest,
+  CreateAchievementRequest,
   CreateBountyRequest,
   CreateCryptoTransferRequest,
   CreateCryptoTransferResponse,
   CreateCurationEntryRequest,
   CreateCurationListRequest,
+  CreateDevlogRequest,
   CreateDisputeRequest,
+  CreateGhostReplayRequest,
+  CreateLeaderboardRequest,
+  CreateOrJoinRoomResponse,
+  CreateProjectMediaRequest,
   CreateProjectRequest,
   CreateProposalRequest,
   CreateReleaseRequest,
+  CreateReviewRequest,
+  CreateRoomRequest,
   CreateTierRequest,
+  CreatorAnalyticsResponse,
   CreatorProfileUpdateRequest,
   CryptoTransferItem,
   CurationStatus,
   DeliveryStatus,
+  DevlogItem,
+  DirectUploadJsonRequest,
   DiscoveryStatus,
   DisputeStatus,
   DonateRequest,
+  ForkDiffResponse,
   ForkPlayManifest,
   ForkType,
+  GhostReplay,
+  JoinRoomRequest,
+  LeaderboardEntry,
+  LeaderboardWithEntries,
+  LeaveRoomRequest,
   LineageBadge,
   ListingBondStatus,
   MalwareReportRequest,
+  MigrateCloudSaveRequest,
+  MultiplayerRoomSummary,
+  NativeLaunchConfig,
   NotificationChannel,
   NotificationType,
   PatronAccessStatus,
   PaymentRail,
+  PresignUploadRequest,
+  PresignUploadResponse,
+  ProjectAnalyticsResponse,
+  ProjectMediaItem,
   ProjectRegistrationSigRequest,
+  ProjectReviewsResponse,
   ProposalStatus,
   ProvenanceVerdict,
   RecipientSearchItem,
@@ -39,10 +68,13 @@ import type {
   RecordInteractionResponse,
   RegisterForkRequest,
   ResolveDisputeRequest,
+  ReviewItem,
+  SandboxBuildInfo,
   SemanticSearchResponse,
   SimilarProjectsResponse,
   SplitRole,
   SubmissionStatus,
+  SubmitLeaderboardScoreRequest,
   SubscriptionStatus,
   TasteProfileResponse,
   TelegramWalletChallengeResponse,
@@ -52,10 +84,16 @@ import type {
   UnfreezeProjectRequest,
   UnlockConditionType,
   UnlockStatus,
+  UpdateDevlogRequest,
   UpdateMeRequest,
   UpdateNotificationChannelRequest,
   UpdateProjectRequest,
+  UploadedAssetSummary,
+  UpsertCloudSaveRequest,
+  UpsertSandboxBuildRequest,
   UserSummary,
+  VisualSearchRequest,
+  VisualSearchResponse,
   VotingMode,
 } from "@forkplay/shared";
 
@@ -134,6 +172,11 @@ export interface RuntimeFeatures {
   telegramWalletPayConfigured: boolean;
   tributeConfigured?: boolean;
   embeddingProvider: string;
+  storageBackend?: "local" | "s3";
+  pgvectorEnabled?: boolean;
+  clamavConfigured?: boolean;
+  virusTotalConfigured?: boolean;
+  reviewMinPlaytimeSeconds?: number;
 }
 
 export interface ProjectRegistrationSigResponse {
@@ -1368,4 +1411,296 @@ export const api = {
     requestJson<SimilarProjectsResponse>(
       `/api/projects/${encodeURIComponent(slug)}/similar?limit=${encodeURIComponent(String(limit))}`,
     ),
+
+  // In-Browser Sandbox & Multimedia Gallery
+  getSandbox: (slug: string) =>
+    requestJson<{ sandbox: SandboxBuildInfo | null }>(
+      `/api/projects/${encodeURIComponent(slug)}/sandbox`,
+    ),
+
+  upsertSandbox: (slug: string, payload: UpsertSandboxBuildRequest) =>
+    requestJson<{ sandbox: SandboxBuildInfo }>(
+      `/api/projects/${encodeURIComponent(slug)}/sandbox`,
+      { method: "PUT", body: JSON.stringify(payload) },
+    ),
+
+  listMedia: async (slug: string): Promise<ProjectMediaItem[]> => {
+    const data = await requestJson<{ media: ProjectMediaItem[] }>(
+      `/api/projects/${encodeURIComponent(slug)}/media`,
+    );
+    return data.media ?? [];
+  },
+
+  addMedia: (slug: string, payload: CreateProjectMediaRequest) =>
+    requestJson<{ media: ProjectMediaItem }>(`/api/projects/${encodeURIComponent(slug)}/media`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMedia: (slug: string, mediaId: string) =>
+    requestJson<{ deleted: boolean; id: string }>(
+      `/api/projects/${encodeURIComponent(slug)}/media/${encodeURIComponent(mediaId)}`,
+      { method: "DELETE" },
+    ),
+
+  // Social Layer: Devlogs, Reviews, Leaderboards, Achievements
+  listDevlogs: async (slug: string): Promise<DevlogItem[]> => {
+    const data = await requestJson<{ devlogs: DevlogItem[] }>(
+      `/api/projects/${encodeURIComponent(slug)}/devlogs`,
+    );
+    return data.devlogs ?? [];
+  },
+
+  createDevlog: (slug: string, payload: CreateDevlogRequest) =>
+    requestJson<{ devlog: DevlogItem }>(`/api/projects/${encodeURIComponent(slug)}/devlogs`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateDevlog: (slug: string, devlogId: string, payload: UpdateDevlogRequest) =>
+    requestJson<{ devlog: DevlogItem }>(
+      `/api/projects/${encodeURIComponent(slug)}/devlogs/${encodeURIComponent(devlogId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    ),
+
+  deleteDevlog: (slug: string, devlogId: string) =>
+    requestJson<{ deleted: boolean; id: string }>(
+      `/api/projects/${encodeURIComponent(slug)}/devlogs/${encodeURIComponent(devlogId)}`,
+      { method: "DELETE" },
+    ),
+
+  listReviews: (slug: string) =>
+    requestJson<ProjectReviewsResponse>(`/api/projects/${encodeURIComponent(slug)}/reviews`),
+
+  submitReview: (slug: string, payload: CreateReviewRequest) =>
+    requestJson<{ review: ReviewItem; updated: boolean }>(
+      `/api/projects/${encodeURIComponent(slug)}/reviews`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  listLeaderboards: async (
+    slug: string,
+    params?: { scope?: "local" | "lineage"; limit?: number },
+  ): Promise<LeaderboardWithEntries[]> => {
+    const sp = new URLSearchParams();
+    if (params?.scope) sp.set("scope", params.scope);
+    if (params?.limit !== undefined) sp.set("limit", String(params.limit));
+    const qs = sp.toString();
+    const data = await requestJson<{ leaderboards: LeaderboardWithEntries[] }>(
+      `/api/projects/${encodeURIComponent(slug)}/leaderboards${qs ? `?${qs}` : ""}`,
+    );
+    return data.leaderboards ?? [];
+  },
+
+  createLeaderboard: (slug: string, payload: CreateLeaderboardRequest) =>
+    requestJson<{ leaderboard: LeaderboardWithEntries }>(
+      `/api/projects/${encodeURIComponent(slug)}/leaderboards`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  getLeaderboardScores: (
+    slug: string,
+    boardKey: string,
+    params?: { scope?: "local" | "lineage"; limit?: number; offset?: number },
+  ) => {
+    const sp = new URLSearchParams();
+    if (params?.scope) sp.set("scope", params.scope);
+    if (params?.limit !== undefined) sp.set("limit", String(params.limit));
+    if (params?.offset !== undefined) sp.set("offset", String(params.offset));
+    const qs = sp.toString();
+    return requestJson<{
+      leaderboard: Omit<LeaderboardWithEntries, "entries">;
+      scope: "local" | "lineage";
+      total: number;
+      entries: LeaderboardEntry[];
+    }>(
+      `/api/projects/${encodeURIComponent(slug)}/leaderboards/${encodeURIComponent(boardKey)}/scores${qs ? `?${qs}` : ""}`,
+    );
+  },
+
+  submitLeaderboardScore: (
+    slug: string,
+    boardKey: string,
+    payload: SubmitLeaderboardScoreRequest,
+  ) =>
+    requestJson<{ entry: Omit<LeaderboardEntry, "rank">; improved: boolean }>(
+      `/api/projects/${encodeURIComponent(slug)}/leaderboards/${encodeURIComponent(boardKey)}/scores`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  listAchievements: async (slug: string): Promise<AchievementItem[]> => {
+    const data = await requestJson<{ achievements: AchievementItem[] }>(
+      `/api/projects/${encodeURIComponent(slug)}/achievements`,
+    );
+    return data.achievements ?? [];
+  },
+
+  createAchievement: (slug: string, payload: CreateAchievementRequest) =>
+    requestJson<{ achievement: AchievementItem }>(
+      `/api/projects/${encodeURIComponent(slug)}/achievements`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  unlockAchievement: (slug: string, code: string) =>
+    requestJson<{ achievement: AchievementItem; unlocked: boolean; alreadyUnlocked: boolean }>(
+      `/api/projects/${encodeURIComponent(slug)}/achievements/${encodeURIComponent(code)}/unlock`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  // AI Fork-Diff
+  getForkDiff: (slug: string) =>
+    requestJson<ForkDiffResponse>(`/api/projects/${encodeURIComponent(slug)}/fork-diff`),
+
+  refreshForkDiff: (slug: string) =>
+    requestJson<ForkDiffResponse>(`/api/projects/${encodeURIComponent(slug)}/fork-diff/refresh`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  // Platform Uploads & Antivirus Scanning
+  presignUpload: (payload: PresignUploadRequest) =>
+    requestJson<PresignUploadResponse>("/api/uploads/presign", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  uploadDirectJson: (payload: DirectUploadJsonRequest) =>
+    requestJson<{ asset: UploadedAssetSummary }>("/api/uploads/direct", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // Visual Screenshot Search
+  visualSearch: (payload: VisualSearchRequest) =>
+    requestJson<VisualSearchResponse>("/api/search/visual", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  reindexVisual: (
+    slug: string,
+    payload: { mediaId?: string; imageUrl?: string; imageDataUrl?: string } = {},
+  ) =>
+    requestJson<{ visualEmbedding: unknown }>(
+      `/api/projects/${encodeURIComponent(slug)}/visual-index`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  // Game SDK v2.0 — Cloud Saves, Ghost Replays & Multiplayer Lobby
+  listCloudSaves: (slug: string) =>
+    requestJson<CloudSavesListResponse>(`/api/projects/${encodeURIComponent(slug)}/saves`),
+
+  getCloudSave: (slug: string, slotKey: string) =>
+    requestJson<{ save: CloudSaveRecord | null }>(
+      `/api/projects/${encodeURIComponent(slug)}/saves/${encodeURIComponent(slotKey)}`,
+    ),
+
+  upsertCloudSave: (slug: string, slotKey: string, payload: UpsertCloudSaveRequest) =>
+    requestJson<{ save: CloudSaveRecord; created: boolean }>(
+      `/api/projects/${encodeURIComponent(slug)}/saves/${encodeURIComponent(slotKey)}`,
+      { method: "PUT", body: JSON.stringify(payload) },
+    ),
+
+  deleteCloudSave: (slug: string, slotKey: string) =>
+    requestJson<{ deleted: boolean; slotKey: string }>(
+      `/api/projects/${encodeURIComponent(slug)}/saves/${encodeURIComponent(slotKey)}`,
+      { method: "DELETE" },
+    ),
+
+  migrateCloudSave: (slug: string, payload: MigrateCloudSaveRequest) =>
+    requestJson<{ save: CloudSaveRecord; appliedMigration: boolean }>(
+      `/api/projects/${encodeURIComponent(slug)}/saves/migrate`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  listGhostReplays: async (
+    slug: string,
+    params?: { boardKey?: string; scope?: "lineage" | "local"; limit?: number },
+  ): Promise<GhostReplay[]> => {
+    const sp = new URLSearchParams();
+    if (params?.boardKey) sp.set("boardKey", params.boardKey);
+    if (params?.scope) sp.set("scope", params.scope);
+    if (params?.limit !== undefined) sp.set("limit", String(params.limit));
+    const qs = sp.toString();
+    const data = await requestJson<{ ghosts: GhostReplay[] }>(
+      `/api/projects/${encodeURIComponent(slug)}/ghosts${qs ? `?${qs}` : ""}`,
+    );
+    return data.ghosts ?? [];
+  },
+
+  createGhostReplay: (slug: string, payload: CreateGhostReplayRequest) =>
+    requestJson<{ ghost: GhostReplay }>(`/api/projects/${encodeURIComponent(slug)}/ghosts`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listMultiplayerRooms: async (
+    slug: string,
+    includeForks = true,
+  ): Promise<MultiplayerRoomSummary[]> => {
+    const qs = includeForks ? "?includeForks=true" : "?includeForks=false";
+    const data = await requestJson<{ rooms: MultiplayerRoomSummary[] }>(
+      `/api/projects/${encodeURIComponent(slug)}/rooms${qs}`,
+    );
+    return data.rooms ?? [];
+  },
+
+  createMultiplayerRoom: (slug: string, payload: CreateRoomRequest) =>
+    requestJson<CreateOrJoinRoomResponse>(`/api/projects/${encodeURIComponent(slug)}/rooms`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  joinMultiplayerRoom: (roomCode: string, payload: JoinRoomRequest = {}) =>
+    requestJson<CreateOrJoinRoomResponse>(`/api/rooms/${encodeURIComponent(roomCode)}/join`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  leaveMultiplayerRoom: (roomCode: string, payload: LeaveRoomRequest = {}) =>
+    requestJson<{ left: boolean; roomClosed: boolean; roomCode: string }>(
+      `/api/rooms/${encodeURIComponent(roomCode)}/leave`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  // Creator Analytics (Sankey Revenue + D1/D7/D30 Cohorts)
+  getProjectAnalytics: (slug: string, window: AnalyticsWindow = "30d") =>
+    requestJson<ProjectAnalyticsResponse>(
+      `/api/projects/${encodeURIComponent(slug)}/analytics?window=${encodeURIComponent(window)}`,
+    ),
+
+  getCreatorAnalytics: (handleOrId: string, window: AnalyticsWindow = "30d") =>
+    requestJson<CreatorAnalyticsResponse>(
+      `/api/analytics/creator/${encodeURIComponent(handleOrId)}?window=${encodeURIComponent(window)}`,
+    ),
+
+  // Native Desktop Auth & Manifest
+  getDesktopToken: () =>
+    requestJson<{ token: string; expiresAt: string; user: UserSummary }>(
+      "/api/auth/desktop-token",
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  getProjectNativeManifest: (slug: string) =>
+    requestJson<{
+      projectSlug: string;
+      projectTitle: string;
+      discoveryStatus: DiscoveryStatus;
+      nativeLaunch: NativeLaunchConfig | null;
+      releaseAsset: {
+        id: string;
+        versionTag: string;
+        title: string;
+        kind: AssetKind;
+        url: string;
+        sha256: string | null;
+        sizeBytes: number | null;
+        trustTier: TrustTier;
+        isGated: boolean;
+        unlockStatus: UnlockStatus;
+      } | null;
+    }>(`/api/projects/${encodeURIComponent(slug)}/native-manifest`),
 };

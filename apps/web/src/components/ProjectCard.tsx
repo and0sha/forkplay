@@ -1,12 +1,26 @@
 import Link from "next/link";
-import { Clock, GitFork, Sparkles, TrendingUp, Users } from "lucide-react";
+import { Clock, GitFork, Play, Sparkles, TrendingUp, Users } from "lucide-react";
 import type { ProjectListItem } from "@/lib/api";
 import { cn, formatBps, formatPlaytime, formatUsdc, getLineageBadgeMeta } from "@/lib/utils";
 import { GameCartridge } from "@/components/HardwarePrimitives";
 
-export function ProjectCard({ project }: { project: ProjectListItem }) {
+const BUILTIN_SANDBOX_SLUGS = new Set([
+  "coral-drift",
+  "whale-slam",
+  "juniwick-planets",
+  "eyes-of-a-squirrel",
+]);
+
+export function ProjectCard({
+  project,
+  hasSandbox,
+}: {
+  project: ProjectListItem;
+  hasSandbox?: boolean;
+}) {
   const edge = project.forkEdge ?? project.parentEdge ?? null;
   const lineageMeta = edge ? getLineageBadgeMeta(edge.badge) : null;
+  const sandboxReady = hasSandbox ?? BUILTIN_SANDBOX_SLUGS.has(project.slug);
 
   return (
     <article className="hw-plate group flex min-w-0 flex-col justify-between p-4 transition-transform duration-150 hover:-translate-y-0.5">
@@ -26,6 +40,15 @@ export function ProjectCard({ project }: { project: ProjectListItem }) {
 
         {/* Minimal, purposeful badges */}
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          {sandboxReady ? (
+            <Link
+              href={`/projects/${encodeURIComponent(project.slug)}?play=1`}
+              className="inline-flex items-center gap-1 rounded border border-[#df9470] bg-[#fff3ec] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#b83600] hover:bg-[#ffe5d6]"
+            >
+              <Play className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+              Play
+            </Link>
+          ) : null}
           {project.buildFromScratch ? (
             <span className="inline-flex items-center gap-1 rounded border border-[#7cb0c4] bg-[#d7edf5] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#094359]">
               <Sparkles className="h-3 w-3" aria-hidden="true" />

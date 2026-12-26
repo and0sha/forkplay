@@ -7,6 +7,7 @@ import { useAccount, usePublicClient, useWriteContract } from "wagmi";
 import { bountyEscrowAbi, revenueSplitDagAbi } from "@forkplay/shared";
 import { api, type PayoutHistoryEntry, type UserSubscriptionItem } from "@/lib/api";
 import { formatRelativeDate, formatUsdc, shortenAddress } from "@/lib/utils";
+import { CreatorAnalyticsSection } from "@/components/CreatorAnalyticsSection";
 import { useAuth } from "@/components/Providers";
 
 export default function PayoutsDashboardPage() {
@@ -271,6 +272,11 @@ export default function PayoutsDashboardPage() {
           ) : null}
         </div>
       </section>
+
+      {/* Creator Analytics (Sankey Revenue + D1/D7/D30 Cohorts) */}
+      {user || connectedWallet ? (
+        <CreatorAnalyticsSection creatorHandleOrId={user?.id || connectedWallet || undefined} />
+      ) : null}
 
       {/* Active Subscriptions */}
       <section className="space-y-3">

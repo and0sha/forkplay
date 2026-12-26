@@ -9,7 +9,7 @@ import {
   getLocalNotificationOutbox,
 } from "../src/services/notifications/dispatcher.js";
 import { ssrfSafeFetch } from "@forkplay/provenance";
-import { defaultPaymentAdapter } from "../src/services/payments/adapter.js";
+import { defaultPaymentAdapter, MockStripeAdapter } from "../src/services/payments/adapter.js";
 import { loadEnv } from "../src/config/env.js";
 import { runSeed } from "../src/db/seed.js";
 import { users } from "../src/db/schema.js";
@@ -79,17 +79,21 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
     });
     expect(wrongBinding.confirmed).toBe(false);
 
-    // Correct binding succeeds
-    const verified = await defaultPaymentAdapter.verifyPayment(session.externalPaymentId, {
+    // Correct binding succeeds on a fresh adapter instance (proves PostgreSQL persistence)
+    const freshAdapter = new MockStripeAdapter();
+    const verified = await freshAdapter.verifyPayment(session.externalPaymentId, {
       kind: "DONATION",
       projectId,
       amountUsdc: "25.000000",
     });
     expect(verified.confirmed).toBe(true);
 
-    // Consuming prevents replay; refunding also invalidates
-    defaultPaymentAdapter.consumePayment(session.externalPaymentId);
-    const afterConsume = await defaultPaymentAdapter.verifyPayment(session.externalPaymentId);
+    // Consuming atomically returns true once, false on replay across instances; refunding also invalidates
+    const firstConsume = await defaultPaymentAdapter.consumePayment(session.externalPaymentId);
+    expect(firstConsume).toBe(true);
+    const secondConsume = await freshAdapter.consumePayment(session.externalPaymentId);
+    expect(secondConsume).toBe(false);
+    const afterConsume = await freshAdapter.verifyPayment(session.externalPaymentId);
     expect(afterConsume.confirmed).toBe(false);
 
     const session2 = await defaultPaymentAdapter.createCheckoutSession({

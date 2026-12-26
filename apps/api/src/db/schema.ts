@@ -16,7 +16,13 @@ import {
   uuid,
   varchar,
 } from "drizzle-orm/pg-core";
-import type { CoAuthorSplit, ForkPlayManifest } from "@forkplay/shared";
+import type {
+  CoAuthorSplit,
+  ForkDiffCommit,
+  ForkDiffFileChange,
+  ForkPlayManifest,
+  GhostReplayFrame,
+} from "@forkplay/shared";
 
 // ==============================================================================
 // PostgreSQL Enums (SPEC.md §2.2 + v2 hardening)
@@ -201,6 +207,56 @@ export const patronAccessStatusEnum = pgEnum("patron_access_status", [
   "REVOKED",
 ]);
 
+export const checkoutSessionKindEnum = pgEnum("checkout_session_kind", [
+  "SUBSCRIPTION",
+  "DONATION",
+]);
+
+export const checkoutProviderEnum = pgEnum("checkout_provider", [
+  "FIAT_ADAPTER",
+  "TELEGRAM_TRIBUTE",
+]);
+
+export const checkoutSessionStatusEnum = pgEnum("checkout_session_status", [
+  "PENDING",
+  "CONFIRMED",
+  "FAILED",
+]);
+
+export const sandboxRuntimeTypeEnum = pgEnum("sandbox_runtime_type", [
+  "HTML5",
+  "WEBGL",
+  "CANVAS",
+  "PYTHON_PYODIDE",
+]);
+
+export const mediaKindEnum = pgEnum("media_kind", ["COVER", "SCREENSHOT", "GIF", "VIDEO"]);
+
+export const devlogVisibilityEnum = pgEnum("devlog_visibility", ["PUBLIC", "PATRON_ONLY"]);
+
+export const leaderboardSortDirectionEnum = pgEnum("leaderboard_sort_direction", ["DESC", "ASC"]);
+
+export const uploadScanStatusEnum = pgEnum("upload_scan_status", [
+  "PENDING",
+  "CLEAN",
+  "INFECTED",
+  "FAILED",
+]);
+
+export const storageBackendEnum = pgEnum("storage_backend", ["LOCAL", "S3_R2"]);
+
+export const multiplayerRoomModeEnum = pgEnum("multiplayer_room_mode", [
+  "WEBRTC_MESH",
+  "WS_RELAY",
+  "HYBRID",
+]);
+
+export const multiplayerRoomStatusEnum = pgEnum("multiplayer_room_status", [
+  "OPEN",
+  "IN_GAME",
+  "CLOSED",
+]);
+
 // ==============================================================================
 // Tables
 // ==============================================================================
@@ -271,6 +327,7 @@ export const projects = pgTable(
     verifiedPlaytimeSeconds: integer("verified_playtime_seconds").default(0).notNull(),
     retentionD1: doublePrecision("retention_d1").default(0).notNull(),
     retentionD7: doublePrecision("retention_d7").default(0).notNull(),
+    retentionD30: doublePrecision("retention_d30").default(0).notNull(),
     activePatronsCount: integer("active_patrons_count").default(0).notNull(),
     totalRaisedUsdc: numeric("total_raised_usdc", { precision: 20, scale: 6 })
       .default("0")
@@ -505,6 +562,8 @@ export const splitLedgerEntries = pgTable(
   (table) => [
     index("split_ledger_recipient_addr_idx").on(table.recipientAddress),
     index("split_ledger_recipient_user_idx").on(table.recipientUserId),
+    index("split_ledger_recipient_user_created_idx").on(table.recipientUserId, table.createdAt),
+    index("split_ledger_project_created_idx").on(table.projectId, table.createdAt),
   ],
 );
 
@@ -765,6 +824,11 @@ export const playtimeSessions = pgTable(
   (table) => [
     index("playtime_sessions_ip_heartbeat_idx").on(table.ipHash, table.lastHeartbeatAt),
     index("playtime_sessions_project_user_idx").on(table.projectId, table.userId),
+    index("playtime_sessions_project_verified_started_idx").on(
+      table.projectId,
+      table.verified,
+      table.startedAt,
+    ),
   ],
 );
 
@@ -1048,6 +1112,10 @@ export const projectEmbeddings = pgTable(
     embeddingModel: varchar("embedding_model", { length: 120 }).notNull(),
     embeddingDim: integer("embedding_dim").notNull(),
     embeddingVector: doublePrecision("embedding_vector").array().notNull(),
+    provider: varchar("provider", { length: 64 }).default("hybrid-local").notNull(),
+    clipModel: varchar("clip_model", { length: 120 }),
+    clipDim: integer("clip_dim"),
+    clipTextVector: doublePrecision("clip_text_vector").array(),
     facetsJson: jsonb("facets_json")
       .$type<Record<string, number>>()
       .default(sql`'{}'::jsonb`)
@@ -1068,6 +1136,419 @@ export const projectEmbeddings = pgTable(
     index("project_embeddings_search_trgm_gin_idx").using(
       "gin",
       sql`${table.searchText} gin_trgm_ops`,
+    ),
+  ],
+);
+
+// ==============================================================================
+// Platform v2 Tables (Checkout Persistence, Sandbox, Media, Social, Storage, Visual)
+// Note: `embedding_pgvec` is intentionally NOT mapped in Drizzle schema.ts so
+// Windows PostgreSQL 18.2 without pgvector continues working seamlessly.
+// ==============================================================================
+
+// 37. checkout_sessions
+export const checkoutSessions = pgTable(
+  "checkout_sessions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    externalPaymentId: varchar("external_payment_id", { length: 128 }).notNull().unique(),
+    kind: checkoutSessionKindEnum("kind").notNull(),
+    provider: checkoutProviderEnum("provider").default("FIAT_ADAPTER").notNull(),
+    projectId: uuid("project_id").notNull(),
+    tierId: uuid("tier_id"),
+    buyerId: varchar("buyer_id", { length: 128 }).notNull(),
+    curatorRefId: uuid("curator_ref_id"),
+    amountUsdc: numeric("amount_usdc", { precision: 20, scale: 6 }).notNull(),
+    fiatCurrency: varchar("fiat_currency", { length: 10 }).default("USD").notNull(),
+    fiatAmountMinor: integer("fiat_amount_minor").notNull(),
+    checkoutUrl: text("checkout_url").notNull(),
+    status: checkoutSessionStatusEnum("status").default("PENDING").notNull(),
+    refunded: boolean("refunded").default(false).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("checkout_sessions_project_status_idx").on(table.projectId, table.status),
+    index("checkout_sessions_created_idx").on(table.createdAt),
+  ],
+);
+
+// 38. project_sandbox_builds
+export const projectSandboxBuilds = pgTable("project_sandbox_builds", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  projectId: uuid("project_id")
+    .notNull()
+    .unique()
+    .references(() => projects.id, { onDelete: "cascade" }),
+  runtimeType: sandboxRuntimeTypeEnum("runtime_type").default("HTML5").notNull(),
+  entryFile: varchar("entry_file", { length: 200 }).default("index.html").notNull(),
+  bundleStorageKey: text("bundle_storage_key"),
+  inlineHtml: text("inline_html"),
+  filesJson: jsonb("files_json")
+    .$type<Record<string, string>>()
+    .default(sql`'{}'::jsonb`)
+    .notNull(),
+  allowPointerLock: boolean("allow_pointer_lock").default(true).notNull(),
+  allowAudio: boolean("allow_audio").default(true).notNull(),
+  sdkVersion: varchar("sdk_version", { length: 32 }).default("1.0").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 39. project_media
+export const projectMedia = pgTable(
+  "project_media",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    kind: mediaKindEnum("kind").notNull(),
+    url: text("url").notNull(),
+    thumbnailUrl: text("thumbnail_url"),
+    storageKey: text("storage_key"),
+    mimeType: varchar("mime_type", { length: 100 }).notNull(),
+    width: integer("width"),
+    height: integer("height"),
+    durationSeconds: integer("duration_seconds"),
+    caption: varchar("caption", { length: 240 }),
+    sortOrder: integer("sort_order").default(0).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("project_media_project_sort_idx").on(table.projectId, table.sortOrder)],
+);
+
+// 40. project_devlogs
+export const projectDevlogs = pgTable(
+  "project_devlogs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    authorId: uuid("author_id")
+      .notNull()
+      .references(() => users.id),
+    title: varchar("title", { length: 160 }).notNull(),
+    bodyMarkdown: text("body_markdown").notNull(),
+    visibility: devlogVisibilityEnum("visibility").default("PUBLIC").notNull(),
+    releaseTag: varchar("release_tag", { length: 64 }),
+    coverMediaUrl: text("cover_media_url"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("project_devlogs_project_created_idx").on(table.projectId, table.createdAt)],
+);
+
+// 41. project_reviews
+export const projectReviews = pgTable(
+  "project_reviews",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    authorId: uuid("author_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    rating: integer("rating").notNull(),
+    title: varchar("title", { length: 120 }).notNull(),
+    body: text("body").notNull(),
+    verifiedPlaytimeSecondsAtPost: integer("verified_playtime_seconds_at_post").notNull(),
+    helpfulCount: integer("helpful_count").default(0).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("project_reviews_project_author_unique_idx").on(table.projectId, table.authorId),
+    check("project_reviews_rating_range", sql`${table.rating} >= 1 AND ${table.rating} <= 5`),
+  ],
+);
+
+// 42. project_leaderboards
+export const projectLeaderboards = pgTable(
+  "project_leaderboards",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    boardKey: varchar("board_key", { length: 64 }).notNull(),
+    title: varchar("title", { length: 120 }).notNull(),
+    unit: varchar("unit", { length: 32 }).default("pts").notNull(),
+    sortDirection: leaderboardSortDirectionEnum("sort_direction").default("DESC").notNull(),
+    inheritedFromBoardId: uuid("inherited_from_board_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("project_leaderboards_project_key_unique_idx").on(table.projectId, table.boardKey),
+  ],
+);
+
+// 43. leaderboard_entries
+export const leaderboardEntries = pgTable(
+  "leaderboard_entries",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    leaderboardId: uuid("leaderboard_id")
+      .notNull()
+      .references(() => projectLeaderboards.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    score: doublePrecision("score").notNull(),
+    metadataJson: jsonb("metadata_json")
+      .$type<Record<string, unknown>>()
+      .default(sql`'{}'::jsonb`)
+      .notNull(),
+    achievedAt: timestamp("achieved_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("leaderboard_entries_board_user_project_unique_idx").on(
+      table.leaderboardId,
+      table.userId,
+      table.projectId,
+    ),
+    index("leaderboard_entries_board_score_idx").on(table.leaderboardId, table.score),
+  ],
+);
+
+// 44. project_achievements
+export const projectAchievements = pgTable(
+  "project_achievements",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    code: varchar("code", { length: 64 }).notNull(),
+    title: varchar("title", { length: 120 }).notNull(),
+    description: varchar("description", { length: 400 }).notNull(),
+    iconBadge: varchar("icon_badge", { length: 32 }).default("TROPHY").notNull(),
+    points: integer("points").default(10).notNull(),
+    inheritedFromAchievementId: uuid("inherited_from_achievement_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("project_achievements_project_code_unique_idx").on(table.projectId, table.code),
+  ],
+);
+
+// 45. user_achievements
+export const userAchievements = pgTable(
+  "user_achievements",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    achievementId: uuid("achievement_id")
+      .notNull()
+      .references(() => projectAchievements.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    unlockedInProjectId: uuid("unlocked_in_project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    unlockedAt: timestamp("unlocked_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("user_achievements_achievement_user_unique_idx").on(
+      table.achievementId,
+      table.userId,
+    ),
+  ],
+);
+
+// 46. fork_diffs
+export const forkDiffs = pgTable("fork_diffs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  childProjectId: uuid("child_project_id")
+    .notNull()
+    .unique()
+    .references(() => projects.id, { onDelete: "cascade" }),
+  parentProjectId: uuid("parent_project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "cascade" }),
+  summaryText: text("summary_text").notNull(),
+  provider: varchar("provider", { length: 64 }).default("deterministic-ast").notNull(),
+  changedFilesJson: jsonb("changed_files_json")
+    .$type<ForkDiffFileChange[]>()
+    .default(sql`'[]'::jsonb`)
+    .notNull(),
+  commitsJson: jsonb("commits_json")
+    .$type<ForkDiffCommit[]>()
+    .default(sql`'[]'::jsonb`)
+    .notNull(),
+  hookChangesJson: jsonb("hook_changes_json")
+    .$type<{ added: string[]; removed: string[]; preserved: string[] }>()
+    .notNull(),
+  beforeScreenshotUrl: text("before_screenshot_url"),
+  afterScreenshotUrl: text("after_screenshot_url"),
+  computedAt: timestamp("computed_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 47. uploaded_assets
+export const uploadedAssets = pgTable(
+  "uploaded_assets",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    uploaderId: uuid("uploader_id")
+      .notNull()
+      .references(() => users.id),
+    projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
+    storageBackend: storageBackendEnum("storage_backend").notNull(),
+    storageKey: varchar("storage_key", { length: 512 }).notNull().unique(),
+    publicUrl: text("public_url").notNull(),
+    originalFilename: varchar("original_filename", { length: 255 }).notNull(),
+    mimeType: varchar("mime_type", { length: 120 }).notNull(),
+    sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+    sha256: varchar("sha256", { length: 64 }).notNull(),
+    scanStatus: uploadScanStatusEnum("scan_status").default("PENDING").notNull(),
+    scanEngine: varchar("scan_engine", { length: 64 }).default("heuristic").notNull(),
+    scanDetailJson: jsonb("scan_detail_json")
+      .$type<Record<string, unknown>>()
+      .default(sql`'{}'::jsonb`)
+      .notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("uploaded_assets_uploader_created_idx").on(table.uploaderId, table.createdAt)],
+);
+
+// 48. project_visual_embeddings
+export const projectVisualEmbeddings = pgTable("project_visual_embeddings", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  projectId: uuid("project_id")
+    .notNull()
+    .unique()
+    .references(() => projects.id, { onDelete: "cascade" }),
+  mediaId: uuid("media_id").references(() => projectMedia.id, { onDelete: "set null" }),
+  embeddingModel: varchar("embedding_model", { length: 120 })
+    .default("forkplay-visual-grid-v1")
+    .notNull(),
+  embeddingDim: integer("embedding_dim").default(64).notNull(),
+  embeddingVector: doublePrecision("embedding_vector").array().notNull(),
+  provider: varchar("provider", { length: 64 }).default("local-grid").notNull(),
+  modality: varchar("modality", { length: 32 }).default("IMAGE").notNull(),
+  clipTextAlignmentScore: doublePrecision("clip_text_alignment_score").default(0),
+  paletteJson: jsonb("palette_json")
+    .$type<string[]>()
+    .default(sql`'[]'::jsonb`)
+    .notNull(),
+  styleTagsJson: jsonb("style_tags_json")
+    .$type<string[]>()
+    .default(sql`'[]'::jsonb`)
+    .notNull(),
+  contentHash: varchar("content_hash", { length: 64 }).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// ==============================================================================
+// Game SDK v2.0 Tables (Cloud Saves, Ghost Replays & Multiplayer Rooms)
+// ==============================================================================
+
+// 49. cloud_saves
+export const cloudSaves = pgTable(
+  "cloud_saves",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    slotKey: varchar("slot_key", { length: 64 }).notNull(),
+    revision: integer("revision").default(1).notNull(),
+    schemaVersion: integer("schema_version").default(1).notNull(),
+    lineageRootProjectId: uuid("lineage_root_project_id").references(() => projects.id, {
+      onDelete: "set null",
+    }),
+    migratedFromProjectId: uuid("migrated_from_project_id").references(() => projects.id, {
+      onDelete: "set null",
+    }),
+    migratedFromSaveId: uuid("migrated_from_save_id"),
+    stateJson: jsonb("state_json").$type<Record<string, unknown>>().notNull(),
+    stateSha256: varchar("state_sha256", { length: 64 }).notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    playtimeSeconds: integer("playtime_seconds").default(0).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("cloud_saves_user_project_slot_unique_idx").on(
+      table.userId,
+      table.projectId,
+      table.slotKey,
+    ),
+    index("cloud_saves_user_updated_idx").on(table.userId, table.updatedAt),
+  ],
+);
+
+// 50. ghost_replays
+export const ghostReplays = pgTable(
+  "ghost_replays",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    boardKey: varchar("board_key", { length: 64 }).default("default").notNull(),
+    title: varchar("title", { length: 120 }).notNull(),
+    durationMs: integer("duration_ms").notNull(),
+    score: doublePrecision("score").notNull(),
+    tickRateHz: integer("tick_rate_hz").default(30).notNull(),
+    framesJson: jsonb("frames_json").$type<GhostReplayFrame[]>().notNull(),
+    framesSha256: varchar("frames_sha256", { length: 64 }).notNull(),
+    metadataJson: jsonb("metadata_json")
+      .$type<Record<string, unknown>>()
+      .default(sql`'{}'::jsonb`)
+      .notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("ghost_replays_project_board_score_idx").on(table.projectId, table.boardKey, table.score),
+  ],
+);
+
+// 51. multiplayer_rooms
+export const multiplayerRooms = pgTable(
+  "multiplayer_rooms",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    roomCode: varchar("room_code", { length: 12 }).notNull().unique(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    hostUserId: uuid("host_user_id").references(() => users.id, { onDelete: "set null" }),
+    hostPeerId: varchar("host_peer_id", { length: 64 }).notNull(),
+    name: varchar("name", { length: 80 }).notNull(),
+    mode: multiplayerRoomModeEnum("mode").default("HYBRID").notNull(),
+    maxPlayers: integer("max_players").default(4).notNull(),
+    isPublic: boolean("is_public").default(true).notNull(),
+    allowForks: boolean("allow_forks").default(true).notNull(),
+    passwordHash: varchar("password_hash", { length: 128 }),
+    status: multiplayerRoomStatusEnum("status").default("OPEN").notNull(),
+    metadataJson: jsonb("metadata_json")
+      .$type<Record<string, unknown>>()
+      .default(sql`'{}'::jsonb`)
+      .notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    index("multiplayer_rooms_project_status_public_idx").on(
+      table.projectId,
+      table.status,
+      table.isPublic,
+    ),
+    check(
+      "multiplayer_rooms_max_players_range",
+      sql`${table.maxPlayers} >= 2 AND ${table.maxPlayers} <= 16`,
     ),
   ],
 );

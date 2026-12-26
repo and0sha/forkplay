@@ -22,6 +22,34 @@
       "when": 1798265200000,
       "tag": "0002_telegram_tribute",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798351600000,
+      "tag": "0003_platform_v2",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798438000000,
+      "tag": "0004_multimodal_embeddings",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798524400000,
+      "tag": "0005_sdk_saves_multiplayer",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798610800000,
+      "tag": "0006_creator_analytics",
+      "breakpoints": true
     }
   ]
 }

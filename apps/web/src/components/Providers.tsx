@@ -22,6 +22,7 @@ import {
   type UserSummary,
 } from "@forkplay/shared";
 import { api, type RuntimeFeatures } from "@/lib/api";
+import { I18nProvider } from "@/components/I18nProvider";
 import { TelegramWalletProvider } from "@/components/TelegramWalletProvider";
 import {
   SUPPORTED_CHAIN_IDS,
@@ -333,12 +334,14 @@ export function Providers({ children }: { children: ReactNode }) {
   );
 
   return (
-    <WagmiProvider config={wagmiConfig}>
-      <QueryClientProvider client={queryClient}>
-        <AuthAndChainProvider>
-          <TelegramWalletProvider>{children}</TelegramWalletProvider>
-        </AuthAndChainProvider>
-      </QueryClientProvider>
-    </WagmiProvider>
+    <I18nProvider>
+      <WagmiProvider config={wagmiConfig}>
+        <QueryClientProvider client={queryClient}>
+          <AuthAndChainProvider>
+            <TelegramWalletProvider>{children}</TelegramWalletProvider>
+          </AuthAndChainProvider>
+        </QueryClientProvider>
+      </WagmiProvider>
+    </I18nProvider>
   );
 }

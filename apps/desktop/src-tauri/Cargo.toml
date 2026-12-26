@@ -1,0 +1,43 @@
+[package]
+name = "forkplay-desktop"
+version = "0.1.0"
+description = "ForkPlay Native Desktop Platform & Cartridge Launcher (Tauri v2)"
+authors = ["ForkPlay Contributors"]
+edition = "2021"
+rust-version = "1.82"
+
+[lib]
+name = "forkplay_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+subtle = "2.6"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+flate2 = "1"
+url = "2"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
+dirs = "7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"

@@ -23,6 +23,7 @@ import { DEV_ACCOUNT_PRESETS } from "@/lib/wagmi";
 import { cn, formatUsdc, shortenAddress, shortenTonAddress } from "@/lib/utils";
 import { isSfxEnabled, playKeyClick, playSwitchFlip, setSfxEnabled } from "@/lib/sfx";
 import { DialogModal } from "@/components/DialogModal";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 import { useTelegramWallet } from "@/components/TelegramWalletProvider";
 
@@ -30,18 +31,18 @@ interface NavbarProps {
   appName: string;
 }
 
-const NAV_LINKS = [
-  { href: "/", label: "DISCOVER" },
-  { href: "/bounties", label: "BOUNTIES" },
-  { href: "/curations", label: "CURATIONS" },
-  { href: "/governance/provenance", label: "PROVENANCE" },
-  { href: "/publish", label: "PUBLISH" },
-  { href: "/dashboard/payouts", label: "PAYOUTS" },
-  { href: "/wallet", label: "WALLET" },
-];
-
 export function Navbar({ appName }: NavbarProps) {
   const pathname = usePathname();
+  const { locale, cycleLocale, dict } = useT();
+  const navLinks = [
+    { href: "/", label: dict.nav.discover },
+    { href: "/bounties", label: dict.nav.bounties },
+    { href: "/curations", label: dict.nav.curations },
+    { href: "/governance/provenance", label: dict.nav.provenance },
+    { href: "/publish", label: dict.nav.publish },
+    { href: "/dashboard/payouts", label: dict.nav.payouts },
+    { href: "/wallet", label: dict.nav.wallet },
+  ];
   const {
     user,
     unreadCount,
@@ -272,8 +273,8 @@ export function Navbar({ appName }: NavbarProps) {
 
           {/* Center: Physical Machined Aluminum Pill Buttons */}
           <nav aria-label="Primary" className="hidden min-w-0 lg:block">
-            <ul className="flex items-center gap-1 xl:gap-1.5">
-              {NAV_LINKS.map((item) => {
+            <ul className="flex items-center gap-0.5 xl:gap-1.5">
+              {navLinks.map((item) => {
                 const active = isActive(item.href);
                 return (
                   <li key={item.href}>
@@ -283,7 +284,7 @@ export function Navbar({ appName }: NavbarProps) {
                       aria-current={active ? "page" : undefined}
                       data-active={active ? "true" : undefined}
                       className={cn(
-                        "hw-btn-pill inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-1.5 font-mono text-[10px] font-bold tracking-[0.04em] xl:gap-1.5 xl:px-3 xl:text-[11px] xl:tracking-[0.06em]",
+                        "hw-btn-pill inline-flex items-center gap-1 whitespace-nowrap rounded-full px-1.5 py-1.5 font-mono text-[10px] font-bold tracking-[0.03em] xl:gap-1.5 xl:px-3 xl:text-[11px] xl:tracking-[0.06em]",
                         active && "border-[#b83600] text-[#b83600]",
                       )}
                     >
@@ -302,8 +303,8 @@ export function Navbar({ appName }: NavbarProps) {
             </ul>
           </nav>
 
-          {/* Right: Claimable + Bell + Account Pill + Physical SFX Toggle */}
-          <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+          {/* Right: Locale + Claimable + Bell + Account Pill + Physical SFX Toggle */}
+          <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
             {totalClaimableUsdc ? (
               <Link
                 href="/dashboard/payouts"
@@ -316,12 +317,26 @@ export function Navbar({ appName }: NavbarProps) {
               </Link>
             ) : null}
 
+            <button
+              type="button"
+              data-testid="locale-switcher"
+              onClick={() => {
+                playKeyClick();
+                cycleLocale();
+              }}
+              aria-label={`Language: ${locale.toUpperCase()} (switch)`}
+              title="Switch language (EN / RU / JA)"
+              className="hw-btn-pill inline-flex min-h-8 items-center justify-center rounded-full px-2 py-1 font-mono text-[10px] font-bold uppercase tracking-wider text-[#181a1d] sm:min-h-9 sm:px-2.5"
+            >
+              {locale.toUpperCase()}
+            </button>
+
             <Link
               href="/notifications"
               onClick={playKeyClick}
               aria-label={`Notifications (${unreadCount} unread)`}
               className={cn(
-                "hw-btn-pill relative inline-flex min-h-9 min-w-9 items-center justify-center rounded-full text-[#181a1d] sm:min-h-10 sm:min-w-10",
+                "hw-btn-pill relative inline-flex min-h-8 min-w-8 items-center justify-center rounded-full text-[#181a1d] sm:min-h-10 sm:min-w-10",
                 pathname.startsWith("/notifications") && "border-[#b83600]",
               )}
             >
@@ -342,7 +357,7 @@ export function Navbar({ appName }: NavbarProps) {
                 openAuthModal();
               }}
               className={cn(
-                "inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 font-mono text-[11px] font-bold tracking-wide sm:min-h-10 sm:gap-2 sm:px-4 sm:text-xs",
+                "inline-flex min-h-8 items-center gap-1 whitespace-nowrap rounded-full px-2 py-1 font-mono text-[10px] font-bold tracking-wide sm:min-h-10 sm:gap-2 sm:px-3 sm:py-1.5 sm:text-xs xl:px-4",
                 user ? "hw-btn-yellow" : "hw-btn-orange",
               )}
             >
@@ -356,7 +371,7 @@ export function Navbar({ appName }: NavbarProps) {
                   </span>
                 </span>
               ) : (
-                <span>SIGN IN</span>
+                <span>{dict.nav.signIn}</span>
               )}
             </button>
 
@@ -394,7 +409,7 @@ export function Navbar({ appName }: NavbarProps) {
               aria-expanded={mobileMenuOpen}
               aria-controls="mobile-nav-drawer"
               aria-label="Toggle navigation menu"
-              className="hw-btn-pill inline-flex min-h-9 min-w-9 items-center justify-center rounded-lg text-[#181a1d] sm:min-h-10 sm:min-w-10 lg:hidden"
+              className="hw-btn-pill inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-[#181a1d] sm:min-h-10 sm:min-w-10 lg:hidden"
             >
               <Menu className="h-5 w-5" aria-hidden="true" />
             </button>
@@ -408,7 +423,7 @@ export function Navbar({ appName }: NavbarProps) {
             className="border-t border-[#bdbdb4] bg-[#e6e6df] px-4 py-3 lg:hidden"
           >
             <ul className="grid grid-cols-2 gap-2">
-              {NAV_LINKS.map((item) => {
+              {navLinks.map((item) => {
                 const active = isActive(item.href);
                 return (
                   <li key={item.href}>

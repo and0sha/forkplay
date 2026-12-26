@@ -20,6 +20,7 @@ import {
   Heart,
   Lock,
   LockOpen,
+  Play,
   Plus,
   Send,
   ShieldAlert,
@@ -40,10 +41,15 @@ import {
   patronageVaultAbi,
   previewPaymentBreakdownUsdc,
   type AssetKind,
+  type CreateOrJoinRoomResponse,
   type MalwareReportCategory,
   type PaymentRail,
+  type ProjectMediaItem,
+  type SandboxBuildInfo,
   type SemanticSearchResult,
   type UnlockConditionType,
+  type UploadedAssetSummary,
+  type UploadPurpose,
   type VotingMode,
 } from "@forkplay/shared";
 import {
@@ -67,26 +73,43 @@ import {
   formatUsdc,
   formatVotingMode,
   getDiscoveryStatusMeta,
+  getProjectCoverUrl,
   getTrustTierMeta,
   shortenAddress,
 } from "@/lib/utils";
 import { playKeyClick } from "@/lib/sfx";
+import { AssetUploader } from "@/components/AssetUploader";
+import { CloudSavesPanel } from "@/components/CloudSavesPanel";
+import { CreatorAnalyticsSection } from "@/components/CreatorAnalyticsSection";
+import { DevlogsPanel } from "@/components/DevlogsPanel";
 import { DialogModal } from "@/components/DialogModal";
 import { GameCartridge, LcdReadout } from "@/components/HardwarePrimitives";
+import { useT } from "@/components/I18nProvider";
+import { LeaderboardPanel } from "@/components/LeaderboardPanel";
+import { MediaGallery } from "@/components/MediaGallery";
+import { MultiplayerLobbyPanel } from "@/components/MultiplayerLobbyPanel";
+import { NativeDeckPanel } from "@/components/NativeDeckPanel";
+import { PlaySandboxModal } from "@/components/PlaySandboxModal";
 import { useAuth } from "@/components/Providers";
+import { ReviewsPanel } from "@/components/ReviewsPanel";
 
 function ProjectHubInner() {
   const params = useParams<{ slug: string }>();
   const slug = decodeURIComponent(params.slug);
   const searchParams = useSearchParams();
   const refParam = searchParams.get("ref") || "";
+  const playParam = searchParams.get("play") === "1";
 
   const { user, contracts, features, openAuthModal, refreshChainBalances } = useAuth();
+  const { locale, dict } = useT();
   const { address: walletAddress } = useAccount();
   const publicClient = usePublicClient();
   const { writeContractAsync } = useWriteContract();
 
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
+  const [sandboxInfo, setSandboxInfo] = useState<SandboxBuildInfo | null>(null);
+  const [playModalOpen, setPlayModalOpen] = useState(false);
+  const [mediaItems, setMediaItems] = useState<ProjectMediaItem[]>([]);
   const [proposals, setProposals] = useState<FeatureProposalItem[]>([]);
   const [votedProposalIds, setVotedProposalIds] = useState<Set<string>>(new Set());
   const [openBounties, setOpenBounties] = useState<BountyListItem[]>([]);
@@ -134,12 +157,20 @@ function ProjectHubInner() {
   const [relTitle, setRelTitle] = useState("");
   const [relKind, setRelKind] = useState<AssetKind>("BUILD_BINARY");
   const [relUrl, setRelUrl] = useState("");
+  const [relUploadedAssetId, setRelUploadedAssetId] = useState<string | null>(null);
   const [relSha256, setRelSha256] = useState("");
+  const [relSizeBytes, setRelSizeBytes] = useState<number | null>(null);
   const [relGated, setRelGated] = useState(true);
   const [relUnlockType, setRelUnlockType] = useState<UnlockConditionType>("TIME");
   const [relUnlockAt, setRelUnlockAt] = useState("");
   const [relFundingGoal, setRelFundingGoal] = useState("100");
   const [relBranch, setRelBranch] = useState("");
+  const [socialKey, setSocialKey] = useState(0);
+  const [sdkSavesKey, setSdkSavesKey] = useState(0);
+  const [sdkLobbyKey, setSdkLobbyKey] = useState(0);
+  const [initialRoomSession, setInitialRoomSession] = useState<CreateOrJoinRoomResponse | null>(
+    null,
+  );
 
   // Patron Access Request
   const [patronGithub, setPatronGithub] = useState("");
@@ -184,17 +215,24 @@ function ProjectHubInner() {
     setLoading(true);
     setError(null);
     try {
-      const [data, propsRes, bountiesRes, similarRes] = await Promise.all([
+      const [data, propsRes, bountiesRes, similarRes, sandboxRes, mediaRes] = await Promise.all([
         api.getProject(slug),
         api.listProposals(slug).catch(() => ({ proposals: [], votedProposalIds: [] })),
         api.listBounties({ projectSlug: slug, status: "OPEN" }).catch(() => [] as BountyListItem[]),
         api.getSimilarProjects(slug, 4).catch(() => ({ anchorSlug: slug, results: [] })),
+        api.getSandbox(slug).catch(() => ({ sandbox: null })),
+        api.listMedia(slug).catch(() => [] as ProjectMediaItem[]),
       ]);
       setDetail(data);
       setProposals(propsRes.proposals);
       setVotedProposalIds(new Set(propsRes.votedProposalIds));
       setOpenBounties(bountiesRes);
       setSimilarProjects(similarRes.results ?? []);
+      setSandboxInfo(sandboxRes.sandbox);
+      setMediaItems(mediaRes);
+      if (playParam && sandboxRes.sandbox) {
+        setPlayModalOpen(true);
+      }
 
       if (data.project.discoveryStatus === "PUBLIC" && viewRecordedSlugRef.current !== slug) {
         viewRecordedSlugRef.current = slug;
@@ -678,8 +716,10 @@ function ProjectHubInner() {
         versionTag: relVersion,
         title: relTitle,
         kind: relKind,
-        url: relUrl,
+        ...(relUploadedAssetId ? { uploadedAssetId: relUploadedAssetId } : {}),
+        ...(relUrl.trim() ? { url: relUrl.trim() } : {}),
         ...(relSha256.trim() ? { sha256: relSha256.trim() } : {}),
+        ...(relSizeBytes !== null ? { sizeBytes: relSizeBytes } : {}),
         isGated: relGated,
         unlockConditionType: relUnlockType,
         ...(relUnlockType === "TIME" && relUnlockAt
@@ -694,12 +734,47 @@ function ProjectHubInner() {
       setRelVersion("");
       setRelTitle("");
       setRelUrl("");
+      setRelUploadedAssetId(null);
       setRelSha256("");
+      setRelSizeBytes(null);
       setRelBranch("");
       setFeedback("Release asset published with link-safety & checksum verification.");
       await loadProject();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create release");
+    }
+  }
+
+  async function handleDeleteMedia(mediaId: string) {
+    setError(null);
+    try {
+      await api.deleteMedia(slug, mediaId);
+      setMediaItems((prev) => prev.filter((m) => m.id !== mediaId));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete media");
+    }
+  }
+
+  async function handleUploadGalleryMedia(asset: UploadedAssetSummary) {
+    setError(null);
+    try {
+      const kind = asset.mimeType.startsWith("video/")
+        ? "VIDEO"
+        : asset.mimeType === "image/gif"
+          ? "GIF"
+          : "SCREENSHOT";
+      const res = await api.addMedia(slug, {
+        kind,
+        url: asset.publicUrl,
+        storageKey: asset.storageKey,
+        mimeType: asset.mimeType,
+        caption: asset.originalFilename,
+        sortOrder: mediaItems.length,
+      });
+      setMediaItems((prev) => [...prev, res.media]);
+      setFeedback("Media added to gallery.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to attach media");
     }
   }
 
@@ -984,13 +1059,29 @@ setInterval(() => {
               </div>
 
               <div className="flex shrink-0 flex-wrap gap-2">
+                {sandboxInfo && !isFrozenOrBanned ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playKeyClick();
+                      setPlayModalOpen(true);
+                    }}
+                    className="hw-btn-orange inline-flex min-h-10 items-center gap-1.5 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+                  >
+                    <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+                    {dict.project.playNow}
+                  </button>
+                ) : null}
                 <Link
                   href={`/projects/${encodeURIComponent(slug)}/forks`}
                   onClick={playKeyClick}
-                  className="hw-btn-orange inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+                  className={cn(
+                    "inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase tracking-wider",
+                    sandboxInfo && !isFrozenOrBanned ? "hw-btn-pill" : "hw-btn-orange",
+                  )}
                 >
                   <GitFork className="h-4 w-4" aria-hidden="true" />
-                  Forks
+                  {dict.deck.fork}
                 </Link>
                 <button
                   type="button"
@@ -1001,7 +1092,7 @@ setInterval(() => {
                   className="hw-btn-dark inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase tracking-wider"
                 >
                   <Heart className="h-4 w-4 text-[#ff681a]" aria-hidden="true" />
-                  Donate
+                  {dict.project.donate}
                 </button>
                 <Link
                   href={`/wallet?to=${encodeURIComponent(creator?.telegramUsername || creator?.githubLogin || creator?.id || "")}&project=${encodeURIComponent(slug)}`}
@@ -1112,12 +1203,31 @@ setInterval(() => {
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Left 2 columns */}
         <div className="min-w-0 space-y-6 lg:col-span-2">
+          {/* Multimedia Gallery */}
+          <MediaGallery
+            projectTitle={project.title}
+            items={mediaItems}
+            fallbackCoverUrl={getProjectCoverUrl(project.slug)}
+            canManage={isCreator || Boolean(user?.isModerator)}
+            onDeleteMedia={handleDeleteMedia}
+            locale={locale}
+          />
+          {isCreator || user?.isModerator ? (
+            <AssetUploader
+              purpose="MEDIA_SCREENSHOT"
+              projectSlug={slug}
+              accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm"
+              buttonLabel="Add Media"
+              onUploaded={(asset) => void handleUploadGalleryMedia(asset)}
+            />
+          ) : null}
+
           {/* Patronage Tiers */}
           <section className="hw-plate p-5">
             <div className="flex items-center justify-between gap-3">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
                 <Users className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                Tiers
+                {dict.project.tiers}
               </h2>
               <div className="flex items-center gap-2">
                 {detail.creatorProfile?.tributeUrl ? (
@@ -1602,10 +1712,58 @@ setInterval(() => {
               </form>
             ) : null}
           </section>
+
+          {/* Creator Devlogs (PUBLIC + PATRON_ONLY) */}
+          <DevlogsPanel
+            slug={slug}
+            isCreatorOrMod={isCreator || Boolean(user?.isModerator)}
+            isActivePatron={isPatron}
+            locale={locale}
+          />
+
+          {/* Playtime-Gated Player Reviews */}
+          <ReviewsPanel
+            key={`rev-${socialKey}`}
+            slug={slug}
+            isCreator={isCreator}
+            locale={locale}
+          />
+
+          {/* Inheritable & Extensible Leaderboards & Achievements */}
+          <LeaderboardPanel
+            key={`lb-${socialKey}`}
+            slug={slug}
+            isCreatorOrMod={isCreator || Boolean(user?.isModerator)}
+            locale={locale}
+          />
+
+          {/* Game SDK v2.0: Cloud Saves & Ghost Replays */}
+          {!isFrozenOrBanned ? <CloudSavesPanel key={`saves-${sdkSavesKey}`} slug={slug} /> : null}
+
+          {/* Creator Analytics (Sankey Revenue + D1/D7/D30 Cohorts) */}
+          {project.discoveryStatus === "PUBLIC" || isCreator || user?.isModerator ? (
+            <CreatorAnalyticsSection projectSlug={slug} />
+          ) : null}
         </div>
 
         {/* Right sidebar (min-w-0 prevents mobile horizontal overflow) */}
         <aside className="min-w-0 space-y-6">
+          {/* Native Desktop Cartridge Deck */}
+          {!isFrozenOrBanned ? <NativeDeckPanel slug={slug} /> : null}
+
+          {/* Multiplayer Lobby (WebRTC / WebSocket Relay) */}
+          {!isFrozenOrBanned ? (
+            <MultiplayerLobbyPanel
+              key={`mp-${sdkLobbyKey}`}
+              slug={slug}
+              canPlaySandbox={Boolean(sandboxInfo)}
+              onSessionReady={(session) => {
+                setInitialRoomSession(session);
+                setPlayModalOpen(true);
+              }}
+            />
+          ) : null}
+
           {/* Revenue Split Tree */}
           <section className="hw-plate p-5">
             <div className="flex items-center justify-between gap-2">
@@ -2348,6 +2506,23 @@ setInterval(() => {
             />
           </div>
           <div>
+            <div className="mb-1 font-mono text-[11px] font-bold uppercase text-[#45494f]">
+              {dict.upload.uploadFile}
+            </div>
+            <AssetUploader
+              purpose={
+                (relKind === "SOURCE_ARCHIVE" ? "SOURCE_ARCHIVE" : "BUILD_BINARY") as UploadPurpose
+              }
+              projectSlug={slug}
+              onUploaded={(asset) => {
+                setRelUploadedAssetId(asset.id);
+                setRelUrl(asset.publicUrl);
+                setRelSha256(asset.sha256);
+                setRelSizeBytes(asset.sizeBytes);
+              }}
+            />
+          </div>
+          <div>
             <label
               htmlFor="rel-url"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
@@ -2356,10 +2531,16 @@ setInterval(() => {
             </label>
             <input
               id="rel-url"
-              type="url"
-              required
+              type="text"
+              required={!relUploadedAssetId}
               value={relUrl}
-              onChange={(e) => setRelUrl(e.target.value)}
+              onChange={(e) => {
+                setRelUrl(e.target.value);
+                if (!e.target.value.startsWith("/api/uploads/files/")) {
+                  setRelUploadedAssetId(null);
+                  setRelSizeBytes(null);
+                }
+              }}
               placeholder="https://github.com/org/repo/releases/download/v0.2.0/build.zip"
               className="hw-input min-h-10 w-full px-3 font-mono text-xs"
             />
@@ -2465,6 +2646,29 @@ setInterval(() => {
           </button>
         </form>
       </DialogModal>
+
+      {sandboxInfo ? (
+        <PlaySandboxModal
+          open={playModalOpen}
+          onClose={() => {
+            setPlayModalOpen(false);
+            setInitialRoomSession(null);
+          }}
+          projectSlug={project.slug}
+          projectTitle={project.title}
+          launchUrl={sandboxInfo.launchUrl}
+          runtimeType={sandboxInfo.runtimeType}
+          allowPointerLock={sandboxInfo.allowPointerLock}
+          user={user}
+          locale={locale}
+          initialRoomSession={initialRoomSession}
+          onPlaytimeRecorded={() => setSocialKey((k) => k + 1)}
+          onScoreSubmitted={() => setSocialKey((k) => k + 1)}
+          onAchievementUnlocked={() => setSocialKey((k) => k + 1)}
+          onCloudSaveUpdated={() => setSdkSavesKey((k) => k + 1)}
+          onMultiplayerUpdated={() => setSdkLobbyKey((k) => k + 1)}
+        />
+      ) : null}
     </div>
   );
 }

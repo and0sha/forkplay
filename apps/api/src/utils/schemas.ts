@@ -246,6 +246,77 @@ export function buildOpenApiDocument() {
       "/api/payouts/history": {
         get: { summary: "Get off-chain ledger entries and indexed on-chain payout events" },
       },
+      "/api/projects/{slug}/sandbox": {
+        get: { summary: "Get playable sandbox build metadata" },
+        put: { summary: "Upsert playable sandbox build configuration" },
+      },
+      "/api/sandbox/{slug}/index.html": {
+        get: { summary: "Serve CSP-isolated sandboxed HTML entry with ForkPlay bridge" },
+      },
+      "/api/sandbox/{slug}/assets/{assetPath}": {
+        get: { summary: "Serve sandbox virtual or bundled ZIP asset" },
+      },
+      "/api/projects/{slug}/media": {
+        get: { summary: "List project gallery screenshots, GIFs, and videos" },
+        post: { summary: "Add media item to project gallery" },
+      },
+      "/api/projects/{slug}/media/{mediaId}": {
+        delete: { summary: "Delete project gallery media item" },
+      },
+      "/api/projects/{slug}/fork-diff": {
+        get: { summary: "Get AI/deterministic fork diff against parent project" },
+      },
+      "/api/projects/{slug}/fork-diff/refresh": {
+        post: { summary: "Force recomputation of fork diff" },
+      },
+      "/api/projects/{slug}/fingerprint": {
+        get: { summary: "Get Winnowing/SimHash provenance fingerprint for project" },
+      },
+      "/api/provenance/check-local": {
+        post: { summary: "Pre-registration local Winnowing/SimHash provenance check" },
+      },
+      "/api/projects/{slug}/devlogs": {
+        get: { summary: "List project devlogs (PATRON_ONLY gated)" },
+        post: { summary: "Publish creator devlog" },
+      },
+      "/api/projects/{slug}/devlogs/{devlogId}": {
+        patch: { summary: "Update creator devlog" },
+        delete: { summary: "Delete creator devlog" },
+      },
+      "/api/projects/{slug}/reviews": {
+        get: { summary: "List playtime-verified player reviews and eligibility" },
+        post: { summary: "Submit or update playtime-gated player review" },
+      },
+      "/api/projects/{slug}/leaderboards": {
+        get: { summary: "List local and inherited lineage leaderboards" },
+        post: { summary: "Create project leaderboard" },
+      },
+      "/api/projects/{slug}/leaderboards/{boardKey}/scores": {
+        get: { summary: "Get paginated leaderboard scores (local or lineage scope)" },
+        post: { summary: "Submit personal-best score to leaderboard" },
+      },
+      "/api/projects/{slug}/achievements": {
+        get: { summary: "List local and inherited achievements with unlock status" },
+        post: { summary: "Create project achievement" },
+      },
+      "/api/projects/{slug}/achievements/{code}/unlock": {
+        post: { summary: "Unlock achievement for authenticated player" },
+      },
+      "/api/uploads/direct": {
+        post: { summary: "Direct multipart or base64 file upload with SHA-256 and AV scan" },
+      },
+      "/api/uploads/presign": {
+        post: { summary: "Generate presigned upload URL for S3/R2 or local storage" },
+      },
+      "/api/uploads/files/{key}": {
+        get: { summary: "Serve clean uploaded asset safely" },
+      },
+      "/api/search/visual": {
+        post: { summary: "Screenshot-based visual similarity search (pgvector HNSW or fallback)" },
+      },
+      "/api/projects/{slug}/visual-index": {
+        post: { summary: "Compute and store visual embedding for project cover/screenshot" },
+      },
     },
   };
 }

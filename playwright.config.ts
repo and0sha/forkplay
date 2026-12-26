@@ -37,6 +37,12 @@ export default defineConfig({
             url: `${API_BASE_URL}/api/health`,
             reuseExistingServer: !process.env.CI,
             timeout: 120_000,
+            env: Object.fromEntries(
+              Object.entries({
+                ...process.env,
+                RATE_LIMIT_MAX: "10000",
+              }).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+            ),
           },
           {
             command: `${PNPM_CMD} --filter @forkplay/web start`,

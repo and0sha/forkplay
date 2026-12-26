@@ -138,18 +138,28 @@ test.describe("Scenario 7 — Telegram @wallet, Recommendations & Abstract Simil
     // Like first recommendation -> remains clean & adapts
     const likeBtn = firstRecCard.getByRole("button", { name: /^Like$/i });
     await expect(likeBtn).toBeVisible();
-    await likeBtn.click();
-    await page.waitForTimeout(400);
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes("/api/recommendations") && r.request().method() === "GET",
+      ),
+      likeBtn.click(),
+    ]);
 
     // Dismiss second recommendation -> dismissed game is suppressed from Recommended For You
     const secondRecCard = recSection.locator("article").nth(1);
     if ((await secondRecCard.count()) > 0) {
       const dismissedTitle = (await secondRecCard.locator("h3").innerText()).trim();
       const dismissBtn = secondRecCard.getByRole("button", { name: /^Dismiss$/i });
-      await dismissBtn.click();
-      await page.waitForTimeout(500);
-      const recTitlesAfter = await recSection.locator("article h3").allInnerTexts();
-      expect(recTitlesAfter.map((t) => t.trim())).not.toContain(dismissedTitle);
+      await Promise.all([
+        page.waitForResponse(
+          (r) => r.url().includes("/api/recommendations") && r.request().method() === "GET",
+        ),
+        dismissBtn.click(),
+      ]);
+      await expect(async () => {
+        const recTitlesAfter = await recSection.locator("article h3").allInnerTexts();
+        expect(recTitlesAfter.map((t) => t.trim())).not.toContain(dismissedTitle);
+      }).toPass({ timeout: 10_000 });
     }
 
     // 2. Switch Catalog to SEMANTIC mode — English query

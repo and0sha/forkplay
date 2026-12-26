@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { eq, ilike, or } from "drizzle-orm";
 import {
@@ -299,6 +299,22 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     }
 
     return { user: toUserSummary(updated) };
+  });
+
+  app.post("/api/auth/desktop-token", async (request) => {
+    const user = await requireAuth(request);
+    const ttlSeconds = 24 * 60 * 60;
+    const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+    const encoded = Buffer.from(
+      JSON.stringify({ sub: user.id, scope: "desktop", exp }),
+      "utf8",
+    ).toString("base64url");
+    const sig = createHmac("sha256", env.SESSION_SECRET).update(encoded).digest("base64url");
+    return {
+      token: `${encoded}.${sig}`,
+      expiresAt: new Date(exp * 1000).toISOString(),
+      user: toUserSummary(user),
+    };
   });
 
   app.post("/api/auth/logout", async (_request, reply) => {

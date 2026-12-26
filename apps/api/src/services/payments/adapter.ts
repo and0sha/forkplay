@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import {
   ApiErrorCode,
   formatBaseUnitsToUsdc,
@@ -9,7 +9,14 @@ import {
   type SplitRole,
 } from "@forkplay/shared";
 import { env } from "../../config/env.js";
-import { splitLedgerEntries, splitRecipients, users, type DbExecutor } from "../../db/index.js";
+import {
+  checkoutSessions,
+  db,
+  splitLedgerEntries,
+  splitRecipients,
+  users,
+  type DbExecutor,
+} from "../../db/index.js";
 import { AppError } from "../../utils/errors.js";
 
 export interface CheckoutSessionInput {
@@ -69,27 +76,9 @@ export interface PaymentProviderAdapter {
     externalPaymentId: string,
     expected?: ExpectedSessionBinding,
   ): Promise<VerifyPaymentResult>;
-  consumePayment(externalPaymentId: string): void;
+  consumePayment(externalPaymentId: string): Promise<boolean>;
   refund(externalPaymentId: string): Promise<RefundPaymentResult>;
 }
-
-interface StoredMockSession {
-  kind: "SUBSCRIPTION" | "DONATION";
-  provider: "FIAT_ADAPTER" | "TELEGRAM_TRIBUTE";
-  projectId: string;
-  tierId: string | null;
-  amountUsdc: string;
-  buyerId: string;
-  curatorRefId: string | null;
-  amountMinor: number;
-  currency: string;
-  status: "PENDING" | "CONFIRMED";
-  refunded: boolean;
-  consumed: boolean;
-  createdAtMs: number;
-}
-
-const MAX_STORED_SESSIONS = 2000;
 
 function assertProviderConfigured(provider: "FIAT_ADAPTER" | "TELEGRAM_TRIBUTE"): void {
   if (provider === "TELEGRAM_TRIBUTE") {
@@ -112,55 +101,43 @@ function assertProviderConfigured(provider: "FIAT_ADAPTER" | "TELEGRAM_TRIBUTE")
 }
 
 /**
- * Fiat-ready payment adapter managing server-created Checkout sessions bound to
+ * Fiat-ready payment adapter managing PostgreSQL-persisted Checkout sessions bound to
  * `{ projectId, kind, tierId, amountUsdc }`. In production without `STRIPE_SECRET_KEY`,
  * operations fail closed with `501 NOT_CONFIGURED`.
  */
 export class MockStripeAdapter implements PaymentProviderAdapter {
   public readonly providerName = "mock-stripe";
-  private readonly sessions = new Map<string, StoredMockSession>();
-
-  private pruneOldSessions(): void {
-    if (this.sessions.size < MAX_STORED_SESSIONS) return;
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-    for (const [key, val] of this.sessions.entries()) {
-      if (val.createdAtMs < cutoff || val.consumed) {
-        this.sessions.delete(key);
-      }
-      if (this.sessions.size < MAX_STORED_SESSIONS) break;
-    }
-  }
+  private readonly pendingConsumes = new Map<string, Promise<boolean>>();
 
   async createCheckoutSession(input: CheckoutSessionInput): Promise<CheckoutSessionResult> {
     const provider = input.provider ?? "FIAT_ADAPTER";
     assertProviderConfigured(provider);
-    this.pruneOldSessions();
 
     const amountMinor = Math.round(Number(input.amountUsdc) * 100);
     const idPrefix = provider === "TELEGRAM_TRIBUTE" ? "tribute" : "mock_stripe";
     const externalPaymentId = `${idPrefix}_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-
-    this.sessions.set(externalPaymentId, {
-      kind: input.kind,
-      provider,
-      projectId: input.projectId,
-      tierId: input.tierId ?? null,
-      amountUsdc: input.amountUsdc,
-      buyerId: input.buyerId,
-      curatorRefId: input.curatorRefId ?? null,
-      amountMinor,
-      currency: "USD",
-      status: "PENDING",
-      refunded: false,
-      consumed: false,
-      createdAtMs: Date.now(),
-    });
 
     const checkoutUrl =
       input.customCheckoutUrl ||
       (provider === "TELEGRAM_TRIBUTE"
         ? `${env.TRIBUTE_APP_URL}?startapp=${input.kind === "SUBSCRIPTION" ? "s" : "d"}_${externalPaymentId}`
         : `${env.WEB_PUBLIC_URL}/checkout/mock/${externalPaymentId}`);
+
+    await db.insert(checkoutSessions).values({
+      externalPaymentId,
+      kind: input.kind,
+      provider,
+      projectId: input.projectId,
+      tierId: input.tierId ?? null,
+      buyerId: input.buyerId,
+      curatorRefId: input.curatorRefId ?? null,
+      amountUsdc: input.amountUsdc,
+      fiatCurrency: "USD",
+      fiatAmountMinor: amountMinor,
+      checkoutUrl,
+      status: "PENDING",
+      refunded: false,
+    });
 
     return {
       externalPaymentId,
@@ -178,7 +155,12 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
     status: "CONFIRMED";
     confirmed: boolean;
   }> {
-    const existing = this.sessions.get(externalPaymentId);
+    const [existing] = await db
+      .select()
+      .from(checkoutSessions)
+      .where(eq(checkoutSessions.externalPaymentId, externalPaymentId))
+      .limit(1);
+
     if (!existing) {
       assertProviderConfigured(
         externalPaymentId.startsWith("tribute_") ? "TELEGRAM_TRIBUTE" : "FIAT_ADAPTER",
@@ -197,7 +179,15 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
         `Checkout session "${externalPaymentId}" has been refunded`,
       );
     }
-    existing.status = "CONFIRMED";
+
+    await db
+      .update(checkoutSessions)
+      .set({
+        status: "CONFIRMED",
+        updatedAt: new Date(),
+      })
+      .where(eq(checkoutSessions.id, existing.id));
+
     return {
       externalPaymentId,
       status: "CONFIRMED",
@@ -209,11 +199,22 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
     externalPaymentId: string,
     expected?: ExpectedSessionBinding,
   ): Promise<VerifyPaymentResult> {
+    const pending = this.pendingConsumes.get(externalPaymentId);
+    if (pending) {
+      await pending.catch(() => false);
+    }
+
     const expectedProvider =
       expected?.provider ??
       (externalPaymentId.startsWith("tribute_") ? "TELEGRAM_TRIBUTE" : "FIAT_ADAPTER");
     assertProviderConfigured(expectedProvider);
-    const existing = this.sessions.get(externalPaymentId);
+
+    const [existing] = await db
+      .select()
+      .from(checkoutSessions)
+      .where(eq(checkoutSessions.externalPaymentId, externalPaymentId))
+      .limit(1);
+
     if (!existing) {
       return {
         externalPaymentId,
@@ -232,19 +233,19 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
       return {
         externalPaymentId,
         confirmed: false,
-        fiatCurrency: existing.currency,
-        fiatAmountMinor: existing.amountMinor,
+        fiatCurrency: existing.fiatCurrency,
+        fiatAmountMinor: existing.fiatAmountMinor,
         provider: providerLabel,
         reason: "Checkout session was refunded",
       };
     }
 
-    if (existing.consumed) {
+    if (existing.consumedAt !== null) {
       return {
         externalPaymentId,
         confirmed: false,
-        fiatCurrency: existing.currency,
-        fiatAmountMinor: existing.amountMinor,
+        fiatCurrency: existing.fiatCurrency,
+        fiatAmountMinor: existing.fiatAmountMinor,
         provider: providerLabel,
         reason: "Checkout session has already been redeemed",
       };
@@ -254,8 +255,8 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
       return {
         externalPaymentId,
         confirmed: false,
-        fiatCurrency: existing.currency,
-        fiatAmountMinor: existing.amountMinor,
+        fiatCurrency: existing.fiatCurrency,
+        fiatAmountMinor: existing.fiatAmountMinor,
         provider: providerLabel,
         reason: "Checkout session is still PENDING confirmation",
       };
@@ -266,8 +267,8 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
         return {
           externalPaymentId,
           confirmed: false,
-          fiatCurrency: existing.currency,
-          fiatAmountMinor: existing.amountMinor,
+          fiatCurrency: existing.fiatCurrency,
+          fiatAmountMinor: existing.fiatAmountMinor,
           provider: providerLabel,
           reason: "Checkout session provider mismatch",
         };
@@ -276,8 +277,8 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
         return {
           externalPaymentId,
           confirmed: false,
-          fiatCurrency: existing.currency,
-          fiatAmountMinor: existing.amountMinor,
+          fiatCurrency: existing.fiatCurrency,
+          fiatAmountMinor: existing.fiatAmountMinor,
           provider: providerLabel,
           reason: "Checkout session does not match target project or payment kind",
         };
@@ -286,8 +287,8 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
         return {
           externalPaymentId,
           confirmed: false,
-          fiatCurrency: existing.currency,
-          fiatAmountMinor: existing.amountMinor,
+          fiatCurrency: existing.fiatCurrency,
+          fiatAmountMinor: existing.fiatAmountMinor,
           provider: providerLabel,
           reason: "Checkout session does not match subscription tier",
         };
@@ -299,8 +300,8 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
         return {
           externalPaymentId,
           confirmed: false,
-          fiatCurrency: existing.currency,
-          fiatAmountMinor: existing.amountMinor,
+          fiatCurrency: existing.fiatCurrency,
+          fiatAmountMinor: existing.fiatAmountMinor,
           provider: providerLabel,
           reason: "Checkout session amount does not match requested payment amount",
         };
@@ -310,25 +311,63 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
     return {
       externalPaymentId,
       confirmed: true,
-      fiatCurrency: existing.currency,
-      fiatAmountMinor: existing.amountMinor,
+      fiatCurrency: existing.fiatCurrency,
+      fiatAmountMinor: existing.fiatAmountMinor,
       provider: providerLabel,
       amountUsdc: existing.amountUsdc,
     };
   }
 
-  consumePayment(externalPaymentId: string): void {
-    const existing = this.sessions.get(externalPaymentId);
-    if (existing) {
-      existing.consumed = true;
+  async consumePayment(externalPaymentId: string): Promise<boolean> {
+    const consumePromise = (async () => {
+      const now = new Date();
+      const updated = await db
+        .update(checkoutSessions)
+        .set({
+          consumedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(checkoutSessions.externalPaymentId, externalPaymentId),
+            isNull(checkoutSessions.consumedAt),
+            eq(checkoutSessions.refunded, false),
+            eq(checkoutSessions.status, "CONFIRMED"),
+          ),
+        )
+        .returning({ id: checkoutSessions.id });
+      return updated.length === 1;
+    })();
+
+    this.pendingConsumes.set(externalPaymentId, consumePromise);
+    try {
+      return await consumePromise;
+    } finally {
+      if (this.pendingConsumes.get(externalPaymentId) === consumePromise) {
+        this.pendingConsumes.delete(externalPaymentId);
+      }
     }
   }
 
   async refund(externalPaymentId: string): Promise<RefundPaymentResult> {
-    const existing = this.sessions.get(externalPaymentId);
+    const [existing] = await db
+      .select({
+        id: checkoutSessions.id,
+        provider: checkoutSessions.provider,
+      })
+      .from(checkoutSessions)
+      .where(eq(checkoutSessions.externalPaymentId, externalPaymentId))
+      .limit(1);
+
     assertProviderConfigured(existing?.provider ?? "FIAT_ADAPTER");
     if (existing) {
-      existing.refunded = true;
+      await db
+        .update(checkoutSessions)
+        .set({
+          refunded: true,
+          updatedAt: new Date(),
+        })
+        .where(eq(checkoutSessions.id, existing.id));
     }
     return {
       externalPaymentId,

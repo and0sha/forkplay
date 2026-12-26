@@ -22,6 +22,8 @@ export default tseslint.config(
       "packages/contracts/out/**",
       "packages/contracts/cache/**",
       "packages/contracts/broadcast/**",
+      "apps/desktop/src-tauri/target/**",
+      "apps/desktop/src-tauri/gen/**",
     ],
   },
   js.configs.recommended,

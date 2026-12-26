@@ -1,5 +1,6 @@
 import type { Address } from "viem";
 import { z } from "zod";
+import { NativeLaunchConfigSchema } from "./native-launcher.js";
 
 export type Bytes32Hex = `0x${string}` & { readonly __brand?: "Bytes32Hex" };
 
@@ -86,6 +87,14 @@ export const AgentContextManifestSchema = z.object({
 });
 export type AgentContextManifest = z.infer<typeof AgentContextManifestSchema>;
 
+export const SaveMigrationConfigSchema = z.object({
+  versionFrom: z.number().int().positive().optional(),
+  versionTo: z.number().int().positive().optional(),
+  fieldRenames: z.record(z.string().min(1).max(120)).optional(),
+  fieldDefaults: z.record(z.unknown()).optional(),
+});
+export type SaveMigrationConfig = z.infer<typeof SaveMigrationConfigSchema>;
+
 export const ForkPlayManifestSchema = z.object({
   schemaVersion: z.literal("1.0"),
   slug: z
@@ -101,6 +110,8 @@ export const ForkPlayManifestSchema = z.object({
   minUpstreamBps: z.number().int().min(0).max(9000).default(1000),
   upstream: UpstreamManifestSchema.optional(),
   agentContext: AgentContextManifestSchema,
+  saveMigration: SaveMigrationConfigSchema.optional(),
+  nativeLaunch: NativeLaunchConfigSchema.optional(),
 });
 
 export type ForkPlayManifestInput = z.input<typeof ForkPlayManifestSchema>;

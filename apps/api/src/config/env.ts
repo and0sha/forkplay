@@ -96,10 +96,35 @@ const EnvSchema = z.object({
   TON_API_KEY: z.string().optional().default(""),
   TON_NETWORK: z.enum(["mainnet", "testnet"]).default("testnet"),
 
-  EMBEDDING_PROVIDER: z.enum(["hybrid-local", "onnx", "openai", "gemini"]).default("hybrid-local"),
+  EMBEDDING_PROVIDER: z
+    .enum(["hybrid-local", "neural-local", "onnx", "openai", "gemini"])
+    .optional(),
   EMBEDDING_API_KEY: z.string().optional().default(""),
+  GEMINI_API_KEY: z.string().optional().default(""),
   EMBEDDING_BASE_URL: z.string().optional().default(""),
   EMBEDDING_MODEL: z.string().optional().default(""),
+  NEURAL_TEXT_MODEL: z.string().optional().default("BAAI/bge-m3"),
+  NEURAL_VISION_MODEL: z.string().optional().default("google/siglip-base-patch16-384"),
+  NEURAL_PYTHON_BIN: z.string().optional().default("python"),
+  EMBEDDING_ALLOW_FALLBACK: BooleanFlagSchema.default(false),
+
+  STORAGE_BACKEND: z.enum(["local", "s3"]).default("local"),
+  LOCAL_UPLOAD_DIR: z.string().default(".forkplay-uploads"),
+  S3_ENDPOINT: z.string().optional().default(""),
+  S3_BUCKET: z.string().optional().default(""),
+  S3_REGION: z.string().default("auto"),
+  S3_ACCESS_KEY_ID: z.string().optional().default(""),
+  S3_SECRET_ACCESS_KEY: z.string().optional().default(""),
+  S3_PUBLIC_BASE_URL: z.string().optional().default(""),
+  MAX_UPLOAD_BYTES: z.coerce.number().int().positive().default(52_428_800),
+  CLAMAV_HOST: z.string().optional().default(""),
+  CLAMAV_PORT: z.coerce.number().int().positive().default(3310),
+  VIRUSTOTAL_API_KEY: z.string().optional().default(""),
+  REVIEW_MIN_PLAYTIME_SECONDS: z.coerce.number().int().nonnegative().default(60),
+  VISUAL_EMBEDDING_PROVIDER: z
+    .enum(["local-grid", "neural-local", "gemini", "gemini-vision", "openai-vision"])
+    .optional(),
+  PYODIDE_CDN_URL: z.string().optional().default(""),
 
   SMTP_HOST: z.string().optional().default(""),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
@@ -110,10 +135,16 @@ const EnvSchema = z.object({
 
 export type AppEnv = Omit<
   z.infer<typeof EnvSchema>,
-  "INDEXER_START_BLOCK" | "INDEXER_CONFIRMATIONS"
+  | "INDEXER_START_BLOCK"
+  | "INDEXER_CONFIRMATIONS"
+  | "EMBEDDING_PROVIDER"
+  | "VISUAL_EMBEDDING_PROVIDER"
 > & {
   INDEXER_START_BLOCK: number;
   INDEXER_CONFIRMATIONS: number;
+  EMBEDDING_PROVIDER: "hybrid-local" | "neural-local" | "onnx" | "openai" | "gemini";
+  VISUAL_EMBEDDING_PROVIDER:
+    "local-grid" | "neural-local" | "gemini" | "gemini-vision" | "openai-vision";
   branding: ReturnType<typeof getBrandingConfig>;
   chain: ReturnType<typeof getChainConfig>;
 };
@@ -171,8 +202,16 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
   const rawConfirmations = parsed.INDEXER_CONFIRMATIONS ?? (isLocalChain ? 0 : 3);
   const indexerConfirmations = isLocalChain ? rawConfirmations : Math.max(3, rawConfirmations);
 
+  const isTestEnv = parsed.NODE_ENV === "test";
+  const embeddingProvider =
+    parsed.EMBEDDING_PROVIDER ?? (isTestEnv ? "hybrid-local" : "neural-local");
+  const visualEmbeddingProvider =
+    parsed.VISUAL_EMBEDDING_PROVIDER ?? (isTestEnv ? "local-grid" : "neural-local");
+
   return {
     ...parsed,
+    EMBEDDING_PROVIDER: embeddingProvider,
+    VISUAL_EMBEDDING_PROVIDER: visualEmbeddingProvider,
     INDEXER_START_BLOCK: indexerStartBlock,
     INDEXER_CONFIRMATIONS: indexerConfirmations,
     branding: getBrandingConfig(source),

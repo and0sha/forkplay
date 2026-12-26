@@ -1,0 +1,642 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ForkPlay Desktop — Cartridge Deck</title>
+    <style>
+      :root {
+        --hw-chassis: #ddddd7;
+        --hw-chassis-deep: #d0d0c8;
+        --hw-plate-top: #f2f2ee;
+        --hw-plate-bottom: #e5e5df;
+        --hw-border: #bdbdb4;
+        --hw-border-strong: #9c9c92;
+        --hw-ink: #181a1d;
+        --hw-ink-muted: #45494f;
+        --hw-abs-dark: #25282c;
+        --hw-abs-edge: #3c4046;
+        --hw-lcd-top: #d4e8da;
+        --hw-lcd-bottom: #c2dbc9;
+        --hw-lcd-ink: #112418;
+        --hw-lcd-border: #96ab9c;
+        --hw-orange: #c93b00;
+        --hw-orange-deep: #a33000;
+        --hw-yellow: #ffd400;
+        --hw-emerald: #0b6b49;
+        --hw-rose: #b81d35;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background-color: var(--hw-chassis);
+        background-image: radial-gradient(rgba(24, 26, 29, 0.055) 1px, transparent 0);
+        background-size: 20px 20px;
+        color: var(--hw-ink);
+        font-family:
+          "Space Grotesk",
+          "Segoe UI",
+          system-ui,
+          -apple-system,
+          sans-serif;
+        padding: 20px;
+      }
+
+      .mono {
+        font-family: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--hw-orange);
+        outline-offset: 2px;
+      }
+
+      .shell {
+        max-width: 1120px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .hw-plate {
+        background: linear-gradient(to bottom, var(--hw-plate-top), var(--hw-plate-bottom));
+        border: 1.5px solid var(--hw-border-strong);
+        border-radius: 16px;
+        padding: 18px 20px;
+        box-shadow:
+          0 4px 0 rgba(24, 26, 29, 0.12),
+          inset 0 1px 0 rgba(255, 255, 255, 0.8);
+      }
+
+      .topbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .badge-cartridge {
+        width: 40px;
+        height: 40px;
+        border-radius: 10px;
+        background: var(--hw-abs-dark);
+        border: 2px solid var(--hw-abs-edge);
+        display: grid;
+        place-items: center;
+      }
+
+      .badge-dot {
+        width: 14px;
+        height: 14px;
+        border-radius: 3px;
+        background: var(--hw-orange);
+        box-shadow: 0 0 0 3px var(--hw-yellow);
+      }
+
+      .title {
+        font-size: 1.15rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        margin: 0;
+      }
+
+      .subtitle {
+        font-size: 0.75rem;
+        color: var(--hw-ink-muted);
+        margin: 2px 0 0;
+      }
+
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .lang-group {
+        display: inline-flex;
+        background: var(--hw-chassis-deep);
+        border: 1px solid var(--hw-border-strong);
+        border-radius: 10px;
+        padding: 3px;
+        gap: 2px;
+      }
+
+      .keycap {
+        appearance: none;
+        border: 1.5px solid var(--hw-border-strong);
+        background: linear-gradient(to bottom, #ffffff, #e8e8e2);
+        color: var(--hw-ink);
+        border-radius: 10px;
+        padding: 8px 14px;
+        font-weight: 700;
+        font-size: 0.8rem;
+        letter-spacing: 0.02em;
+        text-transform: uppercase;
+        cursor: pointer;
+        box-shadow: 0 2px 0 rgba(24, 26, 29, 0.16);
+        transition: transform 80ms ease;
+      }
+
+      .keycap:active {
+        transform: translateY(1px);
+      }
+
+      .keycap-sm {
+        padding: 5px 10px;
+        font-size: 0.72rem;
+        border-radius: 7px;
+      }
+
+      .keycap-sm[aria-pressed="true"] {
+        background: var(--hw-abs-dark);
+        color: #ffffff;
+        border-color: var(--hw-abs-dark);
+      }
+
+      .keycap-orange {
+        background: linear-gradient(to bottom, #de480a, var(--hw-orange));
+        border-color: var(--hw-orange-deep);
+        color: #ffffff;
+      }
+
+      .keycap-emerald {
+        background: linear-gradient(to bottom, #10845b, var(--hw-emerald));
+        border-color: #074d34;
+        color: #ffffff;
+      }
+
+      .keycap-rose {
+        background: linear-gradient(to bottom, #cf2842, var(--hw-rose));
+        border-color: #8c1326;
+        color: #ffffff;
+      }
+
+      .lcd-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+        gap: 12px;
+      }
+
+      .lcd-screen {
+        background: linear-gradient(to bottom, var(--hw-lcd-top), var(--hw-lcd-bottom));
+        border: 2px solid var(--hw-lcd-border);
+        border-radius: 10px;
+        padding: 12px 14px;
+        color: var(--hw-lcd-ink);
+        box-shadow: inset 0 2px 5px rgba(17, 36, 24, 0.12);
+      }
+
+      .lcd-label {
+        font-size: 0.68rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        opacity: 0.78;
+      }
+
+      .lcd-value {
+        margin-top: 4px;
+        font-size: 1.08rem;
+        font-weight: 700;
+      }
+
+      .deck-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+        gap: 14px;
+      }
+
+      .cartridge-card {
+        background: var(--hw-abs-dark);
+        color: #f2f2ee;
+        border: 2px solid var(--hw-abs-edge);
+        border-radius: 14px;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .card-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .pill {
+        display: inline-block;
+        padding: 3px 8px;
+        border-radius: 6px;
+        font-size: 0.68rem;
+        font-weight: 700;
+        text-transform: uppercase;
+      }
+
+      .pill-ok {
+        background: #0b6b49;
+        color: #ffffff;
+      }
+
+      .pill-warn {
+        background: #ffd400;
+        color: #181a1d;
+      }
+
+      .pill-run {
+        background: #c93b00;
+        color: #ffffff;
+      }
+
+      .hash-box {
+        background: #181a1d;
+        border: 1px solid #3c4046;
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 0.72rem;
+        color: #d4e8da;
+        word-break: break-all;
+      }
+
+      .card-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: auto;
+      }
+
+      .log-strip {
+        background: #181a1d;
+        color: #d4e8da;
+        border-radius: 10px;
+        padding: 10px 14px;
+        font-size: 0.76rem;
+        min-height: 40px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .empty-box {
+        border: 1.5px dashed var(--hw-border-strong);
+        border-radius: 12px;
+        padding: 24px;
+        text-align: center;
+        color: var(--hw-ink-muted);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .keycap {
+          transition: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <section class="hw-plate topbar">
+        <div class="brand">
+          <div class="badge-cartridge" aria-hidden="true">
+            <div class="badge-dot"></div>
+          </div>
+          <div>
+            <h1 class="title" data-i18n="nativeDeck">Native Deck</h1>
+            <p class="subtitle mono" id="endpoint-readout">
+              WEB http://localhost:3000 · API http://localhost:3001
+            </p>
+          </div>
+        </div>
+
+        <div class="controls">
+          <div class="lang-group" role="group" aria-label="Language">
+            <button type="button" class="keycap keycap-sm" data-lang="en" aria-pressed="true">
+              EN
+            </button>
+            <button type="button" class="keycap keycap-sm" data-lang="ru" aria-pressed="false">
+              RU
+            </button>
+            <button type="button" class="keycap keycap-sm" data-lang="ja" aria-pressed="false">
+              JA
+            </button>
+          </div>
+          <button type="button" class="keycap" id="btn-retry" data-i18n="retry">Retry</button>
+          <button type="button" class="keycap keycap-orange" id="btn-open-web" data-i18n="openWeb">
+            Open Web
+          </button>
+        </div>
+      </section>
+
+      <section class="hw-plate">
+        <div class="lcd-grid">
+          <div class="lcd-screen">
+            <div class="lcd-label" data-i18n="platform">Platform</div>
+            <div class="lcd-value mono" id="lcd-platform">PROBING...</div>
+          </div>
+          <div class="lcd-screen">
+            <div class="lcd-label" data-i18n="installed">Installed</div>
+            <div class="lcd-value mono" id="lcd-installed">0</div>
+          </div>
+          <div class="lcd-screen">
+            <div class="lcd-label" data-i18n="active">Active</div>
+            <div class="lcd-value mono" id="lcd-active">0</div>
+          </div>
+          <div class="lcd-screen">
+            <div class="lcd-label" data-i18n="playtime">Playtime</div>
+            <div class="lcd-value mono" id="lcd-playtime">0s</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="hw-plate">
+        <div id="games-container" class="deck-grid"></div>
+      </section>
+
+      <footer class="log-strip mono">
+        <span id="status-log">READY</span>
+        <span id="install-root-label"></span>
+      </footer>
+    </main>
+
+    <script>
+      const I18N = {
+        en: {
+          nativeDeck: "Native Deck",
+          retry: "Retry",
+          openWeb: "Open Web",
+          platform: "Platform",
+          installed: "Installed",
+          active: "Active",
+          playtime: "Playtime",
+          launch: "Launch",
+          stop: "Stop",
+          verifySha: "Verify SHA",
+          verified: "Verified",
+          tampered: "Tampered",
+          running: "Running",
+          online: "ONLINE",
+          offline: "OFFLINE",
+          empty: "No native cartridges installed yet.",
+        },
+        ru: {
+          nativeDeck: "Десктоп",
+          retry: "Повтор",
+          openWeb: "Открыть",
+          platform: "Платформа",
+          installed: "Установлено",
+          active: "Активно",
+          playtime: "Время",
+          launch: "Запуск",
+          stop: "Стоп",
+          verifySha: "Сверка SHA",
+          verified: "Проверено",
+          tampered: "Изменено",
+          running: "Запущено",
+          online: "ОНЛАЙН",
+          offline: "ОФЛАЙН",
+          empty: "Нативные картриджи ещё не установлены.",
+        },
+        ja: {
+          nativeDeck: "ネイティブ",
+          retry: "再試行",
+          openWeb: "ウェブ",
+          platform: "接続",
+          installed: "導入済",
+          active: "稼働中",
+          playtime: "時間",
+          launch: "起動",
+          stop: "停止",
+          verifySha: "SHA検証",
+          verified: "検証済",
+          tampered: "改変",
+          running: "実行中",
+          online: "接続中",
+          offline: "オフライン",
+          empty: "ネイティブゲーム未導入",
+        },
+      };
+
+      let currentLang = "en";
+      let cachedGames = [];
+      let cachedSessions = [];
+
+      function t(key) {
+        return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
+      }
+
+      async function tauriInvoke(cmd, args) {
+        if (
+          window.__TAURI__ &&
+          window.__TAURI__.core &&
+          typeof window.__TAURI__.core.invoke === "function"
+        ) {
+          return window.__TAURI__.core.invoke(cmd, args || {});
+        }
+        if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") {
+          return window.__TAURI_INTERNALS__.invoke(cmd, args || {});
+        }
+        throw new Error("Tauri IPC unavailable outside desktop shell");
+      }
+
+      function setLog(msg) {
+        document.getElementById("status-log").textContent = msg;
+      }
+
+      function applyLanguage() {
+        document.querySelectorAll("[data-i18n]").forEach((el) => {
+          const key = el.getAttribute("data-i18n");
+          if (key) el.textContent = t(key);
+        });
+        document.querySelectorAll("[data-lang]").forEach((btn) => {
+          btn.setAttribute(
+            "aria-pressed",
+            btn.getAttribute("data-lang") === currentLang ? "true" : "false",
+          );
+        });
+        renderGames();
+      }
+
+      function renderGames() {
+        const container = document.getElementById("games-container");
+        container.replaceChildren();
+        if (!cachedGames.length) {
+          container.className = "";
+          const emptyEl = document.createElement("div");
+          emptyEl.className = "empty-box";
+          emptyEl.textContent = t("empty");
+          container.appendChild(emptyEl);
+          return;
+        }
+        container.className = "deck-grid";
+        const sessionBySlug = new Map(cachedSessions.map((s) => [s.slug, s]));
+
+        for (const game of cachedGames) {
+          const sess = sessionBySlug.get(game.slug);
+          const isRunning = Boolean(sess) || game.running;
+          const card = document.createElement("article");
+          card.className = "cartridge-card";
+
+          const pillClass = isRunning ? "pill-run" : game.verified ? "pill-ok" : "pill-warn";
+          const pillLabel = isRunning
+            ? t("running")
+            : game.verified
+              ? t("verified")
+              : t("tampered");
+
+          const head = document.createElement("div");
+          head.className = "card-head";
+          const titleEl = document.createElement("strong");
+          titleEl.textContent = game.slug;
+          const pillEl = document.createElement("span");
+          pillEl.className = `pill ${pillClass}`;
+          pillEl.textContent = pillLabel;
+          head.appendChild(titleEl);
+          head.appendChild(pillEl);
+
+          const metaEl = document.createElement("div");
+          metaEl.className = "mono";
+          metaEl.style.fontSize = "0.75rem";
+          metaEl.style.color = "#bdbdb4";
+          metaEl.textContent = `${game.runtime} · ${game.version} · ${game.entrypoint}`;
+
+          const hashEl = document.createElement("div");
+          hashEl.className = "hash-box mono";
+          hashEl.textContent = `SHA256 ${String(game.entrypointSha256 || "").slice(0, 24)}…`;
+
+          const actionsEl = document.createElement("div");
+          actionsEl.className = "card-actions";
+
+          const primaryBtn = document.createElement("button");
+          primaryBtn.type = "button";
+          primaryBtn.className = isRunning ? "keycap keycap-rose" : "keycap keycap-emerald";
+          primaryBtn.setAttribute("data-action", isRunning ? "stop" : "launch");
+          primaryBtn.setAttribute("data-slug", game.slug);
+          primaryBtn.textContent = isRunning ? t("stop") : t("launch");
+
+          const verifyBtn = document.createElement("button");
+          verifyBtn.type = "button";
+          verifyBtn.className = "keycap";
+          verifyBtn.setAttribute("data-action", "verify");
+          verifyBtn.setAttribute("data-slug", game.slug);
+          verifyBtn.textContent = t("verifySha");
+
+          actionsEl.appendChild(primaryBtn);
+          actionsEl.appendChild(verifyBtn);
+
+          card.appendChild(head);
+          card.appendChild(metaEl);
+          card.appendChild(hashEl);
+          card.appendChild(actionsEl);
+          container.appendChild(card);
+        }
+      }
+
+      async function refreshDeck() {
+        try {
+          const [status, games, sessions] = await Promise.all([
+            tauriInvoke("get_desktop_status"),
+            tauriInvoke("list_installed_games"),
+            tauriInvoke("get_active_sessions"),
+          ]);
+          cachedGames = games || [];
+          cachedSessions = sessions || [];
+
+          document.getElementById("endpoint-readout").textContent =
+            `WEB ${status.webBaseUrl} · API ${status.apiBaseUrl}`;
+          document.getElementById("lcd-platform").textContent = status.platformOnline
+            ? t("online")
+            : t("offline");
+          document.getElementById("lcd-installed").textContent = String(status.installedCount);
+          document.getElementById("lcd-active").textContent = String(status.activeSessionCount);
+          document.getElementById("install-root-label").textContent = status.installRoot;
+
+          const totalSecs = cachedSessions.reduce((acc, s) => acc + (s.elapsedSeconds || 0), 0);
+          document.getElementById("lcd-playtime").textContent = `${totalSecs}s`;
+          renderGames();
+        } catch (err) {
+          setLog(`IPC: ${err && err.message ? err.message : String(err)}`);
+          renderGames();
+        }
+      }
+
+      document.getElementById("games-container").addEventListener("click", async (event) => {
+        const btn = event.target.closest("button[data-action]");
+        if (!btn) return;
+        const action = btn.getAttribute("data-action");
+        const slug = btn.getAttribute("data-slug");
+        if (!slug) return;
+
+        try {
+          if (action === "launch") {
+            setLog(`LAUNCH ${slug}...`);
+            await tauriInvoke("launch_native_game", { slug });
+            setLog(`RUNNING ${slug}`);
+          } else if (action === "stop") {
+            await tauriInvoke("stop_native_game", { slug });
+            setLog(`STOPPED ${slug}`);
+          } else if (action === "verify") {
+            const receipt = await tauriInvoke("verify_installed_game", { slug });
+            setLog(`SHA OK ${slug} (${receipt.entrypointSha256.slice(0, 12)}…)`);
+          }
+        } catch (err) {
+          setLog(`ERR: ${err && err.message ? err.message : JSON.stringify(err)}`);
+        }
+        await refreshDeck();
+      });
+
+      document.querySelectorAll("[data-lang]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          currentLang = btn.getAttribute("data-lang") || "en";
+          applyLanguage();
+        });
+      });
+
+      document.getElementById("btn-retry").addEventListener("click", async () => {
+        setLog("PROBING...");
+        await refreshDeck();
+      });
+
+      document.getElementById("btn-open-web").addEventListener("click", async () => {
+        try {
+          const opened = await tauriInvoke("open_platform_view", {});
+          setLog(opened ? "OPENING PLATFORM..." : t("offline"));
+        } catch (err) {
+          setLog(`ERR: ${err && err.message ? err.message : String(err)}`);
+        }
+      });
+
+      if (
+        window.__TAURI__ &&
+        window.__TAURI__.event &&
+        typeof window.__TAURI__.event.listen === "function"
+      ) {
+        window.__TAURI__.event.listen("forkplay://playtime-update", (ev) => {
+          const p = ev.payload || {};
+          document.getElementById("lcd-playtime").textContent = `${p.elapsedSeconds || 0}s`;
+          setLog(`HEARTBEAT ${p.slug} (${p.verifiedPlaytimeSeconds || 0}s verified)`);
+        });
+        window.__TAURI__.event.listen("forkplay://game-exited", (ev) => {
+          const p = ev.payload || {};
+          setLog(`EXITED ${p.slug} (${p.elapsedSeconds || 0}s)`);
+          refreshDeck();
+        });
+      }
+
+      refreshDeck();
+    </script>
+  </body>
+</html>

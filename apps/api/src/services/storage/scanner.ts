@@ -1,0 +1,686 @@
+import { createHash } from "node:crypto";
+import { Socket } from "node:net";
+import path from "node:path";
+import { inflateRawSync } from "node:zlib";
+import { DANGEROUS_EXECUTABLE_EXTENSIONS } from "@forkplay/provenance";
+import type { UploadPurpose } from "@forkplay/shared";
+import { env } from "../../config/env.js";
+
+// EICAR standard anti-virus test signature
+const EICAR_SIGNATURE = Buffer.from(
+  "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+  "ascii",
+);
+
+const EXTRA_BLOCKED_EXTENSIONS = [".com", ".pif", ".sys", ".drv", ".cpl", ".ocx"] as const;
+
+export interface MalwareScanInput {
+  bytes: Buffer;
+  filename: string;
+  mimeType: string;
+  purpose: UploadPurpose;
+  maxUploadBytes?: number;
+  clamavHost?: string;
+  clamavPort?: number;
+  virusTotalApiKey?: string;
+}
+
+export interface MalwareScanResult {
+  status: "CLEAN" | "INFECTED" | "FAILED";
+  sha256: string;
+  sizeBytes: number;
+  engine: string;
+  reasons: string[];
+  details: Record<string, unknown>;
+}
+
+export function isDangerousFilename(filename: string, purpose: UploadPurpose): string | null {
+  const clean = filename.trim().toLowerCase().replace(/\0.*$/, "");
+  const allDangerous = [...DANGEROUS_EXECUTABLE_EXTENSIONS, ...EXTRA_BLOCKED_EXTENSIONS];
+  for (const ext of allDangerous) {
+    if (ext === ".sh" && purpose === "SOURCE_ARCHIVE") {
+      continue;
+    }
+    if (clean.endsWith(ext)) {
+      return ext;
+    }
+  }
+  return null;
+}
+
+function detectBinaryMagic(bytes: Buffer): string | null {
+  if (bytes.length >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
+    // Check if PE header offset exists or reject raw MZ executable header
+    if (bytes.length >= 64) {
+      const peOffset = bytes.readUInt32LE(60);
+      if (
+        peOffset >= 64 &&
+        peOffset + 4 <= bytes.length &&
+        bytes[peOffset] === 0x50 &&
+        bytes[peOffset + 1] === 0x45 &&
+        bytes[peOffset + 2] === 0x00 &&
+        bytes[peOffset + 3] === 0x00
+      ) {
+        return "PE/COFF Windows executable (MZ/PE)";
+      }
+    }
+    return "DOS/PE executable header (MZ)";
+  }
+
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x7f &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x4c &&
+    bytes[3] === 0x46
+  ) {
+    return "ELF binary executable";
+  }
+
+  if (bytes.length >= 4) {
+    const magicBE = bytes.readUInt32BE(0);
+    if (
+      magicBE === 0xfeedface ||
+      magicBE === 0xfeedfacf ||
+      magicBE === 0xcefaedfe ||
+      magicBE === 0xcffaedfe
+    ) {
+      return "Mach-O native executable";
+    }
+    if (magicBE === 0xcafebabe && bytes.length >= 8) {
+      const nfat = bytes.readUInt32BE(4);
+      if (nfat >= 1 && nfat <= 20) {
+        return "Mach-O universal binary";
+      }
+    }
+  }
+
+  return null;
+}
+
+function decodeSvgEntities(input: string): string {
+  const namedMap: Record<string, string> = {
+    colon: ":",
+    tab: "\t",
+    newline: "\n",
+    apos: "'",
+    quot: '"',
+    lt: "<",
+    gt: ">",
+    amp: "&",
+  };
+
+  const decodePass = (str: string) =>
+    str
+      .replace(/&#x([0-9a-fA-F]{1,6});?/gi, (_m, hex: string) => {
+        const cp = Number.parseInt(hex, 16);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&#(\d{1,7});?/g, (_m, dec: string) => {
+        const cp = Number.parseInt(dec, 10);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&(colon|tab|newline|apos|quot|lt|gt|amp);/gi, (m, name: string) => {
+        return namedMap[name.toLowerCase()] ?? m;
+      });
+
+  // Two passes catch double-encoded entities (e.g. &amp;#x6a;)
+  return decodePass(decodePass(input));
+}
+
+function validateMediaMagic(bytes: Buffer, mimeType: string, filename: string): string | null {
+  const lowerMime = mimeType.toLowerCase();
+  const lowerName = filename.toLowerCase();
+
+  // SVG check (scan full buffer up to maxUploadBytes; block scripts, entities, foreign frames)
+  if (lowerMime.includes("svg") || lowerName.endsWith(".svg")) {
+    const text = bytes.toString("utf8");
+    if (!/<svg[\s>]/i.test(text)) {
+      return "Invalid SVG file (missing <svg> root)";
+    }
+
+    const decoded = decodeSvgEntities(text);
+    const unsafeTagOrAttrRegex =
+      /<script\b|<foreignObject\b|<iframe\b|<embed\b|<object\b|\bsrcdoc\s*=|\bon[a-z]+\s*=/i;
+
+    if (unsafeTagOrAttrRegex.test(text) || unsafeTagOrAttrRegex.test(decoded)) {
+      return "Unsafe active script or embedded frame content detected in SVG";
+    }
+
+    // Strip ASCII control characters and whitespace so obfuscated URIs (e.g. java\tscript:) are caught
+    // eslint-disable-next-line no-control-regex
+    const compactDecoded = decoded.replace(/[\u0000-\u0020]+/g, "");
+    if (/(?:javascript|vbscript):|data:text\/html/i.test(compactDecoded)) {
+      return "Unsafe script URI scheme detected in SVG";
+    }
+
+    return null;
+  }
+
+  // PNG
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return null;
+  }
+
+  // JPEG
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return null;
+  }
+
+  // GIF87a / GIF89a
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return null;
+  }
+
+  // WebP (RIFF....WEBP)
+  if (
+    bytes.length >= 12 &&
+    bytes.toString("ascii", 0, 4) === "RIFF" &&
+    bytes.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    return null;
+  }
+
+  // MP4 / MOV (....ftyp)
+  if (bytes.length >= 12 && bytes.toString("ascii", 4, 8) === "ftyp") {
+    return null;
+  }
+
+  // WebM / Matroska (EBML 0x1A45DFA3)
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    return null;
+  }
+
+  return `File bytes do not match an allowed image/video format (${mimeType})`;
+}
+
+interface ZipEntryInspection {
+  name: string;
+  compressedSize: number;
+  uncompressedSize: number;
+  compressionMethod: number;
+  localHeaderOffset: number;
+}
+
+function isZipBuffer(bytes: Buffer, filename: string, mimeType: string): boolean {
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    ((bytes[2] === 0x03 && bytes[3] === 0x04) || (bytes[2] === 0x05 && bytes[3] === 0x06))
+  ) {
+    return true;
+  }
+  const lower = filename.toLowerCase();
+  return lower.endsWith(".zip") || mimeType.toLowerCase().includes("zip");
+}
+
+function parseZipEntries(bytes: Buffer): {
+  entries: ZipEntryInspection[];
+  malformedReason?: string;
+} {
+  // Locate End of Central Directory (EOCD: 0x06054b50) scanning backwards within last 66KB
+  const minStart = Math.max(0, bytes.length - 65_557);
+  let eocdOffset = -1;
+  for (let i = bytes.length - 22; i >= minStart; i -= 1) {
+    if (
+      bytes[i] === 0x50 &&
+      bytes[i + 1] === 0x4b &&
+      bytes[i + 2] === 0x05 &&
+      bytes[i + 3] === 0x06
+    ) {
+      eocdOffset = i;
+      break;
+    }
+  }
+
+  const entries: ZipEntryInspection[] = [];
+
+  if (eocdOffset !== -1 && eocdOffset + 22 <= bytes.length) {
+    const totalEntries = bytes.readUInt16LE(eocdOffset + 10);
+    const cdSize = bytes.readUInt32LE(eocdOffset + 12);
+    const cdOffset = bytes.readUInt32LE(eocdOffset + 16);
+
+    if (cdOffset + cdSize > bytes.length) {
+      return { entries, malformedReason: "Corrupt ZIP central directory bounds" };
+    }
+
+    let cursor = cdOffset;
+    for (let idx = 0; idx < totalEntries && cursor + 46 <= cdOffset + cdSize; idx += 1) {
+      if (bytes.readUInt32LE(cursor) !== 0x02014b50) {
+        return { entries, malformedReason: "Invalid ZIP central directory header" };
+      }
+      const compressionMethod = bytes.readUInt16LE(cursor + 10);
+      const compressedSize = bytes.readUInt32LE(cursor + 20);
+      const uncompressedSize = bytes.readUInt32LE(cursor + 24);
+      const nameLen = bytes.readUInt16LE(cursor + 28);
+      const extraLen = bytes.readUInt16LE(cursor + 30);
+      const commentLen = bytes.readUInt16LE(cursor + 32);
+      const localHeaderOffset = bytes.readUInt32LE(cursor + 42);
+
+      const nameStart = cursor + 46;
+      const nameEnd = nameStart + nameLen;
+      if (nameEnd > bytes.length) {
+        return { entries, malformedReason: "Truncated ZIP filename entry" };
+      }
+
+      const name = bytes.toString("utf8", nameStart, nameEnd);
+      entries.push({
+        name,
+        compressedSize,
+        uncompressedSize,
+        compressionMethod,
+        localHeaderOffset,
+      });
+
+      cursor = nameEnd + extraLen + commentLen;
+    }
+
+    return { entries };
+  }
+
+  // Fallback: scan local file headers (0x04034b50)
+  let offset = 0;
+  while (offset + 30 <= bytes.length) {
+    if (bytes.readUInt32LE(offset) !== 0x04034b50) break;
+    const compressionMethod = bytes.readUInt16LE(offset + 8);
+    const compressedSize = bytes.readUInt32LE(offset + 18);
+    const uncompressedSize = bytes.readUInt32LE(offset + 22);
+    const nameLen = bytes.readUInt16LE(offset + 26);
+    const extraLen = bytes.readUInt16LE(offset + 28);
+    const nameStart = offset + 30;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > bytes.length) {
+      return { entries, malformedReason: "Truncated ZIP local file header" };
+    }
+    const name = bytes.toString("utf8", nameStart, nameEnd);
+    entries.push({
+      name,
+      compressedSize,
+      uncompressedSize,
+      compressionMethod,
+      localHeaderOffset: offset,
+    });
+    offset = nameEnd + extraLen + compressedSize;
+  }
+
+  if (entries.length === 0) {
+    return { entries, malformedReason: "Empty or malformed ZIP archive" };
+  }
+  return { entries };
+}
+
+function hasZipSlipPath(entryName: string): boolean {
+  if (!entryName || entryName.includes("\0") || entryName.includes("\\")) {
+    return true;
+  }
+  if (entryName.startsWith("/") || /^[a-zA-Z]:/.test(entryName)) {
+    return true;
+  }
+  const normalized = path.posix.normalize(entryName);
+  if (normalized === ".." || normalized.startsWith("../") || entryName.split("/").includes("..")) {
+    return true;
+  }
+  return false;
+}
+
+function inspectZipArchive(
+  bytes: Buffer,
+  purpose: UploadPurpose,
+  maxBytes: number,
+): { issues: string[]; entryCount: number; totalUncompressed: number } {
+  const issues: string[] = [];
+  const { entries, malformedReason } = parseZipEntries(bytes);
+  if (malformedReason) {
+    issues.push(malformedReason);
+    return { issues, entryCount: entries.length, totalUncompressed: 0 };
+  }
+
+  const maxEntries = purpose === "SANDBOX_BUNDLE" ? 200 : 500;
+  if (entries.length > maxEntries) {
+    issues.push(`ZIP archive exceeds maximum entry limit (${entries.length} > ${maxEntries})`);
+    return { issues, entryCount: entries.length, totalUncompressed: 0 };
+  }
+
+  let totalUncompressed = 0;
+  const maxTotalUncompressed = maxBytes * 4;
+
+  for (const entry of entries) {
+    if (hasZipSlipPath(entry.name)) {
+      issues.push(`Zip-slip path traversal entry detected: ${entry.name}`);
+      continue;
+    }
+
+    const dangerousExt = isDangerousFilename(entry.name, purpose);
+    if (dangerousExt) {
+      issues.push(`ZIP archive contains blocked executable entry (${dangerousExt}): ${entry.name}`);
+      continue;
+    }
+
+    const remainingBudget = maxTotalUncompressed - totalUncompressed;
+    if (remainingBudget <= 0) {
+      issues.push("ZIP archive uncompressed size exceeds zip-bomb safety ceiling");
+      break;
+    }
+
+    if (
+      entry.localHeaderOffset + 30 > bytes.length ||
+      bytes.readUInt32LE(entry.localHeaderOffset) !== 0x04034b50
+    ) {
+      issues.push(`ZIP entry has invalid local file header: ${entry.name}`);
+      break;
+    }
+
+    const localCompressedSize = bytes.readUInt32LE(entry.localHeaderOffset + 18);
+    const effectiveCompressedSize = entry.compressedSize || localCompressedSize;
+    const localNameLen = bytes.readUInt16LE(entry.localHeaderOffset + 26);
+    const localExtraLen = bytes.readUInt16LE(entry.localHeaderOffset + 28);
+    const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + effectiveCompressedSize;
+
+    if (dataEnd > bytes.length) {
+      issues.push(`ZIP entry exceeds archive bounds: ${entry.name}`);
+      break;
+    }
+
+    const compressedSlice = bytes.subarray(dataStart, dataEnd);
+    const entryScanLimit = Math.min(remainingBudget, maxBytes);
+    let entryBytes: Buffer | null = null;
+
+    if (entry.compressionMethod === 0) {
+      if (compressedSlice.length > entryScanLimit) {
+        issues.push(`ZIP entry exceeds zip-bomb safety ceiling: ${entry.name}`);
+        break;
+      }
+      entryBytes = compressedSlice;
+    } else if (entry.compressionMethod === 8) {
+      try {
+        // Pass remainingBudget + 1 (capped at entryScanLimit + 1) so spoofed headers cannot hide zip-bombs
+        const inflateLimit = Math.min(remainingBudget + 1, entryScanLimit + 1);
+        const inflated = inflateRawSync(compressedSlice, { maxOutputLength: inflateLimit });
+        if (inflated.length > entryScanLimit) {
+          issues.push(
+            `ZIP archive uncompressed size exceeds zip-bomb safety ceiling: ${entry.name}`,
+          );
+          break;
+        }
+        entryBytes = inflated;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ERR_BUFFER_TOO_LARGE") {
+          issues.push(
+            `ZIP archive uncompressed size exceeds zip-bomb safety ceiling: ${entry.name}`,
+          );
+        } else {
+          issues.push(`ZIP archive contains unreadable compressed entry: ${entry.name}`);
+        }
+        break;
+      }
+    } else if (effectiveCompressedSize > 0) {
+      totalUncompressed += Math.max(entry.uncompressedSize, effectiveCompressedSize);
+      if (totalUncompressed > maxTotalUncompressed) {
+        issues.push("ZIP archive uncompressed size exceeds zip-bomb safety ceiling");
+        break;
+      }
+      continue;
+    }
+
+    if (entryBytes) {
+      totalUncompressed += entryBytes.length;
+      if (totalUncompressed > maxTotalUncompressed) {
+        issues.push("ZIP archive uncompressed size exceeds zip-bomb safety ceiling");
+        break;
+      }
+
+      if (
+        effectiveCompressedSize > 0 &&
+        entryBytes.length > 10 * 1024 * 1024 &&
+        entryBytes.length / effectiveCompressedSize > 100
+      ) {
+        issues.push(`Suspicious compression ratio in ZIP entry: ${entry.name}`);
+        break;
+      }
+
+      if (entryBytes.includes(EICAR_SIGNATURE)) {
+        issues.push(`EICAR malware signature found inside ZIP entry: ${entry.name}`);
+      }
+      const magicHit = detectBinaryMagic(entryBytes);
+      if (magicHit) {
+        issues.push(`${magicHit} found inside ZIP entry: ${entry.name}`);
+      }
+    }
+  }
+
+  return { issues, entryCount: entries.length, totalUncompressed };
+}
+
+async function scanWithClamAv(
+  bytes: Buffer,
+  host: string,
+  port: number,
+): Promise<{ ok: boolean; infected: boolean; detail: string }> {
+  return new Promise((resolve) => {
+    const socket = new Socket();
+    let settled = false;
+    const chunks: Buffer[] = [];
+
+    const finish = (res: { ok: boolean; infected: boolean; detail: string }) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(res);
+    };
+
+    socket.setTimeout(10_000);
+    socket.on("timeout", () => finish({ ok: false, infected: false, detail: "ClamAV timeout" }));
+    socket.on("error", (err) =>
+      finish({ ok: false, infected: false, detail: `ClamAV error: ${err.message}` }),
+    );
+    socket.on("data", (data) => chunks.push(data));
+    socket.on("end", () => {
+      const response = Buffer.concat(chunks).toString("utf8").replace(/\0/g, "").trim();
+      if (/FOUND$/i.test(response)) {
+        finish({ ok: true, infected: true, detail: response });
+      } else if (/OK$/i.test(response)) {
+        finish({ ok: true, infected: false, detail: response });
+      } else {
+        finish({ ok: false, infected: false, detail: response || "Unexpected ClamAV response" });
+      }
+    });
+
+    socket.connect(port, host, () => {
+      socket.write(Buffer.from("zINSTREAM\0", "ascii"));
+      const chunkSize = 64 * 1024;
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        const slice = bytes.subarray(offset, Math.min(bytes.length, offset + chunkSize));
+        const lenPrefix = Buffer.allocUnsafe(4);
+        lenPrefix.writeUInt32BE(slice.length, 0);
+        socket.write(lenPrefix);
+        socket.write(slice);
+      }
+      socket.write(Buffer.alloc(4, 0));
+    });
+  });
+}
+
+async function scanWithVirusTotal(
+  sha256: string,
+  apiKey: string,
+): Promise<{ checked: boolean; infected: boolean; detail: string }> {
+  try {
+    const res = await fetch(`https://www.virustotal.com/api/v3/files/${sha256}`, {
+      method: "GET",
+      headers: {
+        "x-apikey": apiKey,
+        accept: "application/json",
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+
+    if (res.status === 404) {
+      return { checked: true, infected: false, detail: "Unknown hash on VirusTotal" };
+    }
+    if (!res.ok) {
+      return { checked: false, infected: false, detail: `VirusTotal HTTP ${res.status}` };
+    }
+
+    const json = (await res.json()) as {
+      data?: {
+        attributes?: {
+          last_analysis_stats?: {
+            malicious?: number;
+            suspicious?: number;
+          };
+        };
+      };
+    };
+    const stats = json.data?.attributes?.last_analysis_stats;
+    const malicious = Number(stats?.malicious ?? 0);
+    const suspicious = Number(stats?.suspicious ?? 0);
+    if (malicious > 0 || suspicious > 2) {
+      return {
+        checked: true,
+        infected: true,
+        detail: `VirusTotal flagged malicious=${malicious}, suspicious=${suspicious}`,
+      };
+    }
+
+    return { checked: true, infected: false, detail: "VirusTotal clean" };
+  } catch (err) {
+    return {
+      checked: false,
+      infected: false,
+      detail: err instanceof Error ? err.message : "VirusTotal unreachable",
+    };
+  }
+}
+
+export class MalwareScanner {
+  async scan(input: MalwareScanInput): Promise<MalwareScanResult> {
+    const maxBytes = input.maxUploadBytes ?? env.MAX_UPLOAD_BYTES;
+    const sha256 = createHash("sha256").update(input.bytes).digest("hex");
+    const sizeBytes = input.bytes.length;
+    const reasons: string[] = [];
+    const engines: string[] = ["heuristic"];
+    const details: Record<string, unknown> = {};
+
+    if (sizeBytes === 0) {
+      reasons.push("Uploaded file is empty");
+    } else if (sizeBytes > maxBytes) {
+      reasons.push(`File size (${sizeBytes} bytes) exceeds maximum limit (${maxBytes} bytes)`);
+    }
+
+    const dangerousExt = isDangerousFilename(input.filename, input.purpose);
+    if (dangerousExt) {
+      reasons.push(`Executable or unsafe file extension blocked: ${dangerousExt}`);
+    }
+
+    if (input.bytes.includes(EICAR_SIGNATURE)) {
+      reasons.push("EICAR antivirus test signature detected");
+    }
+
+    const binaryMagic = detectBinaryMagic(input.bytes);
+    if (binaryMagic) {
+      reasons.push(`Blocked executable binary signature: ${binaryMagic}`);
+    }
+
+    if (
+      input.purpose === "COVER_IMAGE" ||
+      input.purpose === "MEDIA_SCREENSHOT" ||
+      input.purpose === "MEDIA_VIDEO"
+    ) {
+      const mediaIssue = validateMediaMagic(input.bytes, input.mimeType, input.filename);
+      if (mediaIssue) {
+        reasons.push(mediaIssue);
+      }
+    }
+
+    if (isZipBuffer(input.bytes, input.filename, input.mimeType)) {
+      const zipResult = inspectZipArchive(input.bytes, input.purpose, maxBytes);
+      details.zip = {
+        entryCount: zipResult.entryCount,
+        totalUncompressed: zipResult.totalUncompressed,
+      };
+      reasons.push(...zipResult.issues);
+    }
+
+    if (reasons.length > 0) {
+      return {
+        status: "INFECTED",
+        sha256,
+        sizeBytes,
+        engine: engines.join("+"),
+        reasons,
+        details,
+      };
+    }
+
+    const clamHost = (input.clamavHost ?? env.CLAMAV_HOST).trim();
+    const clamPort = input.clamavPort ?? env.CLAMAV_PORT;
+    if (clamHost) {
+      engines.push("clamav");
+      const clamRes = await scanWithClamAv(input.bytes, clamHost, clamPort);
+      details.clamav = clamRes;
+      if (clamRes.infected) {
+        reasons.push(`ClamAV detected malware: ${clamRes.detail}`);
+        return {
+          status: "INFECTED",
+          sha256,
+          sizeBytes,
+          engine: engines.join("+"),
+          reasons,
+          details,
+        };
+      }
+    }
+
+    const vtKey = (input.virusTotalApiKey ?? env.VIRUSTOTAL_API_KEY).trim();
+    if (vtKey) {
+      engines.push("virustotal");
+      const vtRes = await scanWithVirusTotal(sha256, vtKey);
+      details.virusTotal = vtRes;
+      if (vtRes.infected) {
+        reasons.push(vtRes.detail);
+        return {
+          status: "INFECTED",
+          sha256,
+          sizeBytes,
+          engine: engines.join("+"),
+          reasons,
+          details,
+        };
+      }
+    }
+
+    return {
+      status: "CLEAN",
+      sha256,
+      sizeBytes,
+      engine: engines.join("+"),
+      reasons: [],
+      details,
+    };
+  }
+}
+
+export const defaultMalwareScanner = new MalwareScanner();

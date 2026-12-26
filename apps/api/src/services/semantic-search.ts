@@ -4,8 +4,10 @@ import {
   ApiErrorCode,
   type DiscoveryProjectCard,
   type LineageRelation,
+  type MultimodalModelsInfo,
   type SemanticSearchResponse,
   type SemanticSearchResult,
+  type SemanticSearchSignals,
   type SimilarProjectsResponse,
 } from "@forkplay/shared";
 import {
@@ -25,11 +27,20 @@ import {
   forkEdges,
   projectEmbeddings,
   projects,
+  projectVisualEmbeddings,
   sql as pgSql,
   users,
   type DbExecutor,
 } from "../db/index.js";
 import { AppError } from "../utils/errors.js";
+import {
+  cosineSimilarityVectors,
+  embedCrossModalTextGemini,
+  embedCrossModalTextNeural,
+  embedTextGemini,
+  embedTextNeural,
+} from "./neural-embeddings.js";
+import { hasPgvectorSupport } from "./visual-search.js";
 
 export interface EmbeddingResult {
   vector: number[];
@@ -37,6 +48,13 @@ export interface EmbeddingResult {
   dim: number;
   provider: string;
   fallbackUsed: boolean;
+}
+
+export interface CrossModalTextResult {
+  vector: number[];
+  model: string;
+  dim: number;
+  provider: string;
 }
 
 type TransformersPipelineFn = (
@@ -85,6 +103,28 @@ export async function generateProviderEmbedding(text: string): Promise<Embedding
     };
   }
 
+  if (provider === "neural-local") {
+    const res = await embedTextNeural(text);
+    return {
+      vector: res.vector,
+      model: res.model,
+      dim: res.dim,
+      provider: "neural-local",
+      fallbackUsed: false,
+    };
+  }
+
+  if (provider === "gemini") {
+    const res = await embedTextGemini(text);
+    return {
+      vector: res.vector,
+      model: res.model,
+      dim: res.dim,
+      provider: "gemini",
+      fallbackUsed: false,
+    };
+  }
+
   if (provider === "onnx") {
     try {
       const pipe = await getOnnxPipeline();
@@ -107,7 +147,16 @@ export async function generateProviderEmbedding(text: string): Promise<Embedding
         }
       }
     } catch {
-      // Fallback gracefully to hybrid-local
+      if (!env.EMBEDDING_ALLOW_FALLBACK) {
+        throw new AppError(503, ApiErrorCode.INTERNAL_ERROR, "ONNX text embedding failed");
+      }
+    }
+    if (!env.EMBEDDING_ALLOW_FALLBACK) {
+      throw new AppError(
+        501,
+        ApiErrorCode.NOT_CONFIGURED,
+        "ONNX embedding pipeline unavailable and EMBEDDING_ALLOW_FALLBACK=false",
+      );
     }
     return {
       vector: local.vector,
@@ -126,76 +175,58 @@ export async function generateProviderEmbedding(text: string): Promise<Embedding
     const apiKey = env.EMBEDDING_API_KEY.trim();
     const model = env.EMBEDDING_MODEL.trim() || "text-embedding-3-small";
 
-    if (apiKey || env.EMBEDDING_BASE_URL.trim()) {
-      try {
-        const headers: Record<string, string> = { "content-type": "application/json" };
-        if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-        const res = await fetch(`${baseUrl}/embeddings`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ model, input: text }),
-          signal: AbortSignal.timeout(8000),
-        });
-        if (res.ok) {
-          const json = (await res.json()) as {
-            data?: Array<{ embedding?: number[] }>;
+    if (!apiKey && !env.EMBEDDING_BASE_URL.trim()) {
+      if (!env.EMBEDDING_ALLOW_FALLBACK) {
+        throw new AppError(
+          501,
+          ApiErrorCode.NOT_CONFIGURED,
+          "OpenAI embedding provider requires EMBEDDING_API_KEY",
+        );
+      }
+      return {
+        vector: local.vector,
+        model: local.model,
+        dim: local.dim,
+        provider: "hybrid-local",
+        fallbackUsed: true,
+      };
+    }
+
+    try {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+      const res = await fetch(`${baseUrl}/embeddings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model, input: text }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          data?: Array<{ embedding?: number[] }>;
+        };
+        const vec = json.data?.[0]?.embedding;
+        if (Array.isArray(vec) && vec.length > 0) {
+          return {
+            vector: l2Normalize(vec),
+            model,
+            dim: vec.length,
+            provider: "openai",
+            fallbackUsed: false,
           };
-          const vec = json.data?.[0]?.embedding;
-          if (Array.isArray(vec) && vec.length > 0) {
-            return {
-              vector: l2Normalize(vec),
-              model,
-              dim: vec.length,
-              provider: "openai",
-              fallbackUsed: false,
-            };
-          }
         }
-      } catch {
-        // Fallback gracefully to hybrid-local
+      }
+    } catch {
+      if (!env.EMBEDDING_ALLOW_FALLBACK) {
+        throw new AppError(502, ApiErrorCode.INTERNAL_ERROR, "OpenAI embedding API request failed");
       }
     }
-    return {
-      vector: local.vector,
-      model: local.model,
-      dim: local.dim,
-      provider: "hybrid-local",
-      fallbackUsed: true,
-    };
-  }
-
-  if (provider === "gemini") {
-    const apiKey = env.EMBEDDING_API_KEY.trim();
-    const model = env.EMBEDDING_MODEL.trim() || "text-embedding-004";
-    if (apiKey) {
-      try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:embedContent?key=${encodeURIComponent(apiKey)}`,
-          {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              content: { parts: [{ text }] },
-            }),
-            signal: AbortSignal.timeout(8000),
-          },
-        );
-        if (res.ok) {
-          const json = (await res.json()) as { embedding?: { values?: number[] } };
-          const vec = json.embedding?.values;
-          if (Array.isArray(vec) && vec.length > 0) {
-            return {
-              vector: l2Normalize(vec),
-              model,
-              dim: vec.length,
-              provider: "gemini",
-              fallbackUsed: false,
-            };
-          }
-        }
-      } catch {
-        // Fallback gracefully to hybrid-local
-      }
+    if (!env.EMBEDDING_ALLOW_FALLBACK) {
+      throw new AppError(
+        502,
+        ApiErrorCode.INTERNAL_ERROR,
+        "OpenAI embedding API returned invalid response",
+      );
     }
     return {
       vector: local.vector,
@@ -213,6 +244,40 @@ export async function generateProviderEmbedding(text: string): Promise<Embedding
     provider: "hybrid-local",
     fallbackUsed: false,
   };
+}
+
+export async function generateCrossModalTextEmbedding(
+  text: string,
+): Promise<CrossModalTextResult | null> {
+  const visualProvider = env.VISUAL_EMBEDDING_PROVIDER;
+  const textProvider = env.EMBEDDING_PROVIDER;
+
+  if (
+    visualProvider === "neural-local" ||
+    (textProvider === "neural-local" && visualProvider === "local-grid")
+  ) {
+    if (visualProvider === "neural-local") {
+      const res = await embedCrossModalTextNeural(text);
+      return {
+        vector: res.vector,
+        model: res.model,
+        dim: res.dim,
+        provider: "neural-local",
+      };
+    }
+  }
+
+  if (visualProvider === "gemini" || visualProvider === "gemini-vision") {
+    const res = await embedCrossModalTextGemini(text);
+    return {
+      vector: res.vector,
+      model: res.model,
+      dim: res.dim,
+      provider: "gemini",
+    };
+  }
+
+  return null;
 }
 
 function extractEmbeddingInputFromProject(project: typeof projects.$inferSelect) {
@@ -235,69 +300,128 @@ function extractEmbeddingInputFromProject(project: typeof projects.$inferSelect)
   };
 }
 
+async function syncTextPgvectorColumns(params: {
+  projectId: string;
+  textVector: readonly number[];
+  clipTextVector: readonly number[] | null;
+}): Promise<void> {
+  if (!(await hasPgvectorSupport())) return;
+  const textLiteral = `[${params.textVector.join(",")}]`;
+  const textDim = params.textVector.length;
+
+  try {
+    if (textDim === 384) {
+      await pgSql`
+        UPDATE project_embeddings
+        SET neural_pgvec_384 = ${textLiteral}::vector
+        WHERE project_id = ${params.projectId}::uuid
+      `;
+    } else if (textDim === 768) {
+      await pgSql`
+        UPDATE project_embeddings
+        SET neural_pgvec_768 = ${textLiteral}::vector
+        WHERE project_id = ${params.projectId}::uuid
+      `;
+    } else if (textDim === 1024) {
+      await pgSql`
+        UPDATE project_embeddings
+        SET neural_pgvec_1024 = ${textLiteral}::vector
+        WHERE project_id = ${params.projectId}::uuid
+      `;
+    } else if (textDim === 256) {
+      await pgSql`
+        UPDATE project_embeddings
+        SET embedding_pgvec = ${textLiteral}::vector
+        WHERE project_id = ${params.projectId}::uuid
+      `;
+    }
+
+    if (params.clipTextVector) {
+      const clipLiteral = `[${params.clipTextVector.join(",")}]`;
+      if (params.clipTextVector.length === 512) {
+        await pgSql`
+          UPDATE project_embeddings
+          SET clip_pgvec_512 = ${clipLiteral}::vector
+          WHERE project_id = ${params.projectId}::uuid
+        `;
+      } else if (params.clipTextVector.length === 768) {
+        await pgSql`
+          UPDATE project_embeddings
+          SET clip_pgvec_768 = ${clipLiteral}::vector
+          WHERE project_id = ${params.projectId}::uuid
+        `;
+      }
+    }
+  } catch {
+    // Non-fatal if optional pgvector columns are absent
+  }
+}
+
 export async function upsertProjectEmbedding(
   executor: DbExecutor,
   projectId: string,
-): Promise<void> {
+  options?: { force?: boolean },
+): Promise<typeof projectEmbeddings.$inferSelect | null> {
   const [project] = await executor
     .select()
     .from(projects)
     .where(eq(projects.id, projectId))
     .limit(1);
 
-  if (!project) return;
+  if (!project) return null;
 
   const embInput = extractEmbeddingInputFromProject(project);
   const local = computeLocalEmbedding(embInput);
   const rawDocument = [
-    embInput.title,
-    embInput.genre ?? "",
-    embInput.engine,
-    embInput.language,
-    embInput.description,
+    `${embInput.title}${embInput.genre ? ` (${embInput.genre})` : ""}: ${embInput.description}`,
+    `Engine: ${embInput.engine}, Language: ${embInput.language}.`,
     embInput.architectureNotes ?? "",
-    ...(embInput.moddingHooks ?? []),
-    embInput.extraText,
+    embInput.moddingHooks?.length ? `Modding hooks: ${embInput.moddingHooks.join(", ")}.` : "",
   ]
     .filter(Boolean)
     .join(" ");
 
-  const providerResult =
-    env.EMBEDDING_PROVIDER === "hybrid-local"
-      ? {
-          vector: local.vector,
-          model: local.model,
-          dim: local.dim,
-        }
-      : await generateProviderEmbedding(rawDocument);
+  const providerResult = await generateProviderEmbedding(rawDocument);
+  const clipResult = await generateCrossModalTextEmbedding(
+    [embInput.title, embInput.genre ?? "", embInput.description.slice(0, 260)]
+      .filter(Boolean)
+      .join(" "),
+  );
 
   const contentHash = createHash("sha256")
     .update(
       JSON.stringify({
         searchText: local.searchText,
+        provider: providerResult.provider,
         model: providerResult.model,
         dim: providerResult.dim,
+        clipModel: clipResult?.model ?? null,
+        clipDim: clipResult?.dim ?? null,
       }),
     )
     .digest("hex");
 
   const [existing] = await executor
-    .select({ contentHash: projectEmbeddings.contentHash })
+    .select()
     .from(projectEmbeddings)
     .where(eq(projectEmbeddings.projectId, project.id))
     .limit(1);
 
-  if (existing && existing.contentHash === contentHash) {
-    return;
+  if (!options?.force && existing && existing.contentHash === contentHash) {
+    return existing;
   }
 
-  await executor
+  const [upserted] = await executor
     .insert(projectEmbeddings)
     .values({
       projectId: project.id,
       embeddingModel: providerResult.model,
       embeddingDim: providerResult.dim,
       embeddingVector: providerResult.vector,
+      provider: providerResult.provider,
+      clipModel: clipResult?.model ?? null,
+      clipDim: clipResult?.dim ?? null,
+      clipTextVector: clipResult?.vector ?? null,
       facetsJson: local.facets,
       searchText: local.searchText,
       contentHash,
@@ -309,12 +433,25 @@ export async function upsertProjectEmbedding(
         embeddingModel: providerResult.model,
         embeddingDim: providerResult.dim,
         embeddingVector: providerResult.vector,
+        provider: providerResult.provider,
+        clipModel: clipResult?.model ?? null,
+        clipDim: clipResult?.dim ?? null,
+        clipTextVector: clipResult?.vector ?? null,
         facetsJson: local.facets,
         searchText: local.searchText,
         contentHash,
         updatedAt: new Date(),
       },
-    });
+    })
+    .returning();
+
+  await syncTextPgvectorColumns({
+    projectId: project.id,
+    textVector: providerResult.vector,
+    clipTextVector: clipResult?.vector ?? null,
+  });
+
+  return upserted ?? null;
 }
 
 function toDiscoveryCard(
@@ -365,6 +502,7 @@ function buildSearchExplanation(params: {
   matchedConcepts: readonly string[];
   dense: number;
   lexical: number;
+  crossModal?: number;
   lineageRelation?: LineageRelation;
 }): string {
   const parts: string[] = [];
@@ -383,6 +521,9 @@ function buildSearchExplanation(params: {
     const labels = params.matchedConcepts.slice(0, 3).map(getConceptLabel);
     parts.push(`Concepts: ${labels.join(", ")}`);
   }
+  if (params.crossModal && params.crossModal >= 0.18) {
+    parts.push("Cross-modal visual+text alignment");
+  }
   if (params.dense >= 0.35 && params.lexical >= 0.25) {
     parts.push("Strong semantic & bilingual lexical match");
   } else if (params.dense >= 0.25) {
@@ -399,22 +540,20 @@ export async function semanticSearchProjects(params: {
   engine?: string;
   language?: string;
   genre?: string;
-}): Promise<SemanticSearchResponse> {
+}): Promise<
+  SemanticSearchResponse & {
+    models?: MultimodalModelsInfo;
+    pgvectorActive?: boolean;
+  }
+> {
   const q = params.q.trim().slice(0, 500);
   const limit = Math.max(1, Math.min(50, params.limit));
 
   const expanded = expandAbstractQuery(q);
   const queryLocal = computeLocalEmbedding(q);
-  const providerQuery =
-    env.EMBEDDING_PROVIDER === "hybrid-local"
-      ? {
-          vector: queryLocal.vector,
-          model: queryLocal.model,
-          dim: queryLocal.dim,
-          provider: "hybrid-local",
-          fallbackUsed: false,
-        }
-      : await generateProviderEmbedding(q);
+  const providerQuery = await generateProviderEmbedding(q);
+  const clipQuery = await generateCrossModalTextEmbedding(q);
+  const pgvectorActive = await hasPgvectorSupport();
 
   const conditions = [eq(projects.discoveryStatus, "PUBLIC")];
   if (params.engine) conditions.push(ilike(projects.engine, `%${params.engine.trim()}%`));
@@ -426,10 +565,12 @@ export async function semanticSearchProjects(params: {
       project: projects,
       creator: users,
       embedding: projectEmbeddings,
+      visual: projectVisualEmbeddings,
     })
     .from(projects)
     .innerJoin(users, eq(projects.creatorId, users.id))
     .leftJoin(projectEmbeddings, eq(projects.id, projectEmbeddings.projectId))
+    .leftJoin(projectVisualEmbeddings, eq(projects.id, projectVisualEmbeddings.projectId))
     .where(and(...conditions))
     .limit(500);
 
@@ -439,6 +580,13 @@ export async function semanticSearchProjects(params: {
       expandedConcepts: expanded.matchedConcepts.map((c) => c.id),
       expandedTerms: expanded.expandedTerms,
       provider: providerQuery.provider,
+      models: {
+        text: providerQuery.model,
+        vision: clipQuery?.model ?? "none",
+        textDim: providerQuery.dim,
+        visionDim: clipQuery?.dim ?? 0,
+      },
+      pgvectorActive,
       results: [],
     };
   }
@@ -494,6 +642,50 @@ export async function semanticSearchProjects(params: {
     }
   }
 
+  // Optional pgvector HNSW pre-scored dense similarities
+  const pgvecDenseByProjectId = new Map<string, number>();
+  if (pgvectorActive && providerQuery.provider !== "hybrid-local") {
+    try {
+      const vecLiteral = `[${providerQuery.vector.join(",")}]`;
+      const dim = providerQuery.dim;
+      const topK = Math.max(limit * 4, 60);
+      const vecRows =
+        dim === 1024
+          ? await pgSql<Array<{ project_id: string; sim: number }>>`
+              SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_1024 <=> ${vecLiteral}::vector))) AS sim
+              FROM project_embeddings pe
+              JOIN projects p ON p.id = pe.project_id
+              WHERE p.discovery_status = 'PUBLIC' AND pe.neural_pgvec_1024 IS NOT NULL
+              ORDER BY pe.neural_pgvec_1024 <=> ${vecLiteral}::vector ASC
+              LIMIT ${topK}
+            `
+          : dim === 768
+            ? await pgSql<Array<{ project_id: string; sim: number }>>`
+                SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_768 <=> ${vecLiteral}::vector))) AS sim
+                FROM project_embeddings pe
+                JOIN projects p ON p.id = pe.project_id
+                WHERE p.discovery_status = 'PUBLIC' AND pe.neural_pgvec_768 IS NOT NULL
+                ORDER BY pe.neural_pgvec_768 <=> ${vecLiteral}::vector ASC
+                LIMIT ${topK}
+              `
+            : dim === 384
+              ? await pgSql<Array<{ project_id: string; sim: number }>>`
+                  SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_384 <=> ${vecLiteral}::vector))) AS sim
+                  FROM project_embeddings pe
+                  JOIN projects p ON p.id = pe.project_id
+                  WHERE p.discovery_status = 'PUBLIC' AND pe.neural_pgvec_384 IS NOT NULL
+                  ORDER BY pe.neural_pgvec_384 <=> ${vecLiteral}::vector ASC
+                  LIMIT ${topK}
+                `
+              : [];
+      for (const vr of vecRows) {
+        pgvecDenseByProjectId.set(vr.project_id, Number(vr.sim));
+      }
+    } catch {
+      // Fallback to in-process cosine similarity
+    }
+  }
+
   // Optional "like <title/slug>" anchor hint resolution
   let anchorFacets: Record<string, number> | null = null;
   let anchorVector: number[] | null = null;
@@ -517,6 +709,7 @@ export async function semanticSearchProjects(params: {
   }
 
   const maxDiscovery = Math.max(1, ...rows.map((r) => Math.max(0, r.project.discoveryScore)));
+  const crossModalByProjectId = new Map<string, number>();
 
   const candidates = rows.map((row) => {
     const fallbackLocal = computeLocalEmbedding(extractEmbeddingInputFromProject(row.project));
@@ -532,24 +725,48 @@ export async function semanticSearchProjects(params: {
       storedModel === providerQuery.model &&
       storedVec.length === providerQuery.vector.length
     ) {
-      denseScore = Math.max(0, cosineSimilarity(providerQuery.vector, storedVec));
+      denseScore = pgvecDenseByProjectId.has(row.project.id)
+        ? pgvecDenseByProjectId.get(row.project.id)!
+        : Math.max(0, cosineSimilarityVectors(providerQuery.vector, storedVec));
       vectorForMmr = storedVec;
     } else if (
+      providerQuery.provider === "hybrid-local" &&
       storedVec &&
       storedModel === LOCAL_EMBEDDING_MODEL &&
       storedVec.length === queryLocal.vector.length
     ) {
       denseScore = Math.max(0, cosineSimilarity(queryLocal.vector, storedVec));
       vectorForMmr = storedVec;
-    } else {
+    } else if (providerQuery.provider === "hybrid-local") {
       denseScore = Math.max(0, cosineSimilarity(queryLocal.vector, fallbackLocal.vector));
       vectorForMmr = fallbackLocal.vector;
     }
 
+    // Cross-modal similarity between query CLIP/SigLIP text and project visual image embedding
+    let crossModalScore = 0;
+    if (
+      clipQuery &&
+      row.visual &&
+      row.visual.embeddingModel === clipQuery.model &&
+      row.visual.embeddingVector.length === clipQuery.dim
+    ) {
+      const rawCrossModal = Math.max(
+        0,
+        cosineSimilarityVectors(clipQuery.vector, row.visual.embeddingVector),
+      );
+      // CLIP/SigLIP image-text cosines live in ~[0.05..0.30]; scale to [0..1] for fusion
+      crossModalScore = Math.min(1, rawCrossModal * 3.0);
+      crossModalByProjectId.set(row.project.id, Number(rawCrossModal.toFixed(4)));
+    }
+
+    const blendedDense =
+      crossModalScore > 0 ? Math.min(1, 0.78 * denseScore + 0.22 * crossModalScore) : denseScore;
+
+    let finalDense = blendedDense;
     if (anchorVector && anchorProjectId && row.project.id !== anchorProjectId) {
       if (vectorForMmr.length === anchorVector.length) {
-        const anchorSim = Math.max(0, cosineSimilarity(anchorVector, vectorForMmr));
-        denseScore = Math.min(1, 0.55 * denseScore + 0.45 * anchorSim);
+        const anchorSim = Math.max(0, cosineSimilarityVectors(anchorVector, vectorForMmr));
+        finalDense = Math.min(1, 0.55 * finalDense + 0.45 * anchorSim);
       }
     }
 
@@ -568,7 +785,7 @@ export async function semanticSearchProjects(params: {
       id: row.project.id,
       vector: vectorForMmr,
       facets,
-      denseScore,
+      denseScore: finalDense,
       lexicalScore,
       conceptScore: overlapScore,
       qualityPrior,
@@ -592,23 +809,38 @@ export async function semanticSearchProjects(params: {
     lambda: 0.84,
   });
 
-  const results: SemanticSearchResult[] = reranked.map((item) => ({
-    project: item.payload.card,
-    similarityScore: item.similarityScore,
-    signals: item.signals,
-    matchedConcepts: item.matchedConcepts,
-    explanation: buildSearchExplanation({
+  const results: SemanticSearchResult[] = reranked.map((item) => {
+    const crossModal = crossModalByProjectId.get(item.id);
+    const signals: SemanticSearchSignals = {
+      ...item.signals,
+      ...(crossModal !== undefined ? { crossModal } : {}),
+    };
+    return {
+      project: item.payload.card,
+      similarityScore: item.similarityScore,
+      signals,
       matchedConcepts: item.matchedConcepts,
-      dense: item.signals.dense,
-      lexical: item.signals.lexical,
-    }),
-  }));
+      explanation: buildSearchExplanation({
+        matchedConcepts: item.matchedConcepts,
+        dense: item.signals.dense,
+        lexical: item.signals.lexical,
+        crossModal,
+      }),
+    };
+  });
 
   return {
     query: q,
     expandedConcepts: expanded.matchedConcepts.map((c) => c.id),
     expandedTerms: expanded.expandedTerms,
     provider: providerQuery.provider,
+    models: {
+      text: providerQuery.model,
+      vision: clipQuery?.model ?? "none",
+      textDim: providerQuery.dim,
+      visionDim: clipQuery?.dim ?? 0,
+    },
+    pgvectorActive,
     results,
   };
 }

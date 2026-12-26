@@ -18,10 +18,12 @@ import {
   projectTiers,
   releaseAssets,
   subscriptions,
+  uploadedAssets,
   users,
 } from "../db/index.js";
 import { optionalAuth, requireAuth, requireModerator } from "../services/auth/session.js";
 import { dispatchNotification } from "../services/notifications/dispatcher.js";
+import { normalizeStorageKey } from "../services/storage/adapter.js";
 import { AppError } from "../utils/errors.js";
 import { getProjectBySlugOrThrow } from "./helpers.js";
 
@@ -45,18 +47,92 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const body = CreateReleaseRequestSchema.parse(request.body);
-    const safety = validateAssetUrl({
-      url: body.url,
-      kind: body.kind,
-      sha256: body.sha256 ?? null,
-    });
 
-    if (!safety.safe || !safety.normalizedUrl) {
+    let resolvedUrl: string;
+    let resolvedSha256: string | null = body.sha256 ?? null;
+    let resolvedSizeBytes: number | null = body.sizeBytes ?? null;
+    let safety: ReturnType<typeof validateAssetUrl>;
+
+    if (body.uploadedAssetId || body.url?.startsWith("/api/uploads/files/")) {
+      let assetRow: typeof uploadedAssets.$inferSelect | undefined;
+
+      if (body.uploadedAssetId) {
+        [assetRow] = await db
+          .select()
+          .from(uploadedAssets)
+          .where(eq(uploadedAssets.id, body.uploadedAssetId))
+          .limit(1);
+      } else if (body.url?.startsWith("/api/uploads/files/")) {
+        const key = normalizeStorageKey(body.url.slice("/api/uploads/files/".length));
+        [assetRow] = await db
+          .select()
+          .from(uploadedAssets)
+          .where(eq(uploadedAssets.storageKey, key))
+          .limit(1);
+      }
+
+      if (!assetRow) {
+        throw new AppError(404, ApiErrorCode.NOT_FOUND, "Referenced uploaded asset not found");
+      }
+      if (assetRow.uploaderId !== user.id && !user.isModerator) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "You do not own the referenced uploaded asset",
+        );
+      }
+      if (assetRow.projectId !== null && assetRow.projectId !== project.id) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Referenced uploaded asset belongs to a different project",
+        );
+      }
+      if (assetRow.scanStatus !== "CLEAN") {
+        throw new AppError(
+          422,
+          ApiErrorCode.UNSAFE_LINK,
+          `Uploaded asset cannot be attached (scanStatus: ${assetRow.scanStatus})`,
+        );
+      }
+
+      resolvedUrl = assetRow.publicUrl;
+      resolvedSha256 = assetRow.sha256;
+      resolvedSizeBytes = assetRow.sizeBytes;
+      safety = {
+        safe: true,
+        valid: true,
+        urlSafe: true,
+        sha256Valid: true,
+        normalizedUrl: resolvedUrl,
+        hostname: null,
+        trustTier: "TRUSTED_OFFICIAL",
+        isTrustedHost: true,
+        dangerousExtension: null,
+        warnings: [],
+        reasons: [],
+      };
+    } else if (body.url) {
+      safety = validateAssetUrl({
+        url: body.url,
+        kind: body.kind,
+        sha256: body.sha256 ?? null,
+      });
+
+      if (!safety.safe || !safety.normalizedUrl) {
+        throw new AppError(
+          400,
+          ApiErrorCode.UNSAFE_LINK,
+          safety.reasons.join("; ") || "Release URL failed safety validation",
+          { safety },
+        );
+      }
+      resolvedUrl = safety.normalizedUrl;
+    } else {
       throw new AppError(
         400,
-        ApiErrorCode.UNSAFE_LINK,
-        safety.reasons.join("; ") || "Release URL failed safety validation",
-        { safety },
+        ApiErrorCode.VALIDATION_ERROR,
+        "Either url or uploadedAssetId is required",
       );
     }
 
@@ -70,10 +146,10 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
         versionTag: body.versionTag,
         title: body.title,
         kind: body.kind,
-        url: safety.normalizedUrl,
+        url: resolvedUrl,
         trustTier: safety.trustTier,
-        sha256: body.sha256 ?? null,
-        sizeBytes: body.sizeBytes ?? null,
+        sha256: resolvedSha256,
+        sizeBytes: resolvedSizeBytes,
         signature: body.signature ?? null,
         isGated,
         unlockConditionType: body.unlockConditionType,

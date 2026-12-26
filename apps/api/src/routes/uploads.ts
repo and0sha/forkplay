@@ -1,0 +1,321 @@
+import type { FastifyInstance } from "fastify";
+import { eq } from "drizzle-orm";
+import {
+  ApiErrorCode,
+  DirectUploadJsonRequestSchema,
+  PresignUploadRequestSchema,
+  UploadPurposeSchema,
+  type UploadPurpose,
+} from "@forkplay/shared";
+import { env } from "../config/env.js";
+import { db, projects, uploadedAssets } from "../db/index.js";
+import { requireAuth } from "../services/auth/session.js";
+import {
+  buildStorageKey,
+  getStorageAdapter,
+  normalizeStorageKey,
+  sanitizeUploadFilename,
+} from "../services/storage/adapter.js";
+import { defaultMalwareScanner, isDangerousFilename } from "../services/storage/scanner.js";
+import { AppError } from "../utils/errors.js";
+
+const INLINE_SAFE_MEDIA_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/gif",
+  "image/webp",
+  "video/mp4",
+  "video/webm",
+]);
+
+function stripBase64DataUrlPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  const commaIdx = trimmed.indexOf(",");
+  if (trimmed.startsWith("data:") && commaIdx !== -1) {
+    return trimmed.slice(commaIdx + 1).replace(/\s+/g, "");
+  }
+  return trimmed.replace(/\s+/g, "");
+}
+
+function toUploadedAssetSummary(row: typeof uploadedAssets.$inferSelect) {
+  return {
+    id: row.id,
+    storageBackend: row.storageBackend,
+    storageKey: row.storageKey,
+    publicUrl: row.publicUrl,
+    originalFilename: row.originalFilename,
+    mimeType: row.mimeType,
+    sizeBytes: row.sizeBytes,
+    sha256: row.sha256,
+    scanStatus: row.scanStatus,
+    scanEngine: row.scanEngine,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+async function resolveProjectAccessForUpload(
+  projectSlug: string | undefined,
+  userId: string,
+  isModerator: boolean,
+): Promise<string | null> {
+  if (!projectSlug) return null;
+  const [project] = await db
+    .select({ id: projects.id, creatorId: projects.creatorId })
+    .from(projects)
+    .where(eq(projects.slug, projectSlug))
+    .limit(1);
+
+  if (!project) {
+    throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${projectSlug}" not found`);
+  }
+  if (project.creatorId !== userId && !isModerator) {
+    throw new AppError(
+      403,
+      ApiErrorCode.FORBIDDEN,
+      "Only the project creator or moderator can upload assets to this project",
+    );
+  }
+  return project.id;
+}
+
+export async function uploadRoutes(app: FastifyInstance): Promise<void> {
+  app.post(
+    "/api/uploads/direct",
+    {
+      bodyLimit: Math.max(10 * 1024 * 1024, Math.ceil(env.MAX_UPLOAD_BYTES * 1.4)),
+    },
+    async (request, reply) => {
+      const user = await requireAuth(request);
+
+      let filename = "";
+      let mimeType = "application/octet-stream";
+      let purpose: UploadPurpose = "BUILD_BINARY";
+      let projectSlug: string | undefined;
+      let bytes: Buffer | null = null;
+
+      if (request.isMultipart()) {
+        const fields: Record<string, string> = {};
+        for await (const part of request.parts()) {
+          if (part.type === "file") {
+            if (bytes !== null) {
+              // Drain extra file part cleanly, then reject
+              await part.toBuffer();
+              throw new AppError(
+                400,
+                ApiErrorCode.VALIDATION_ERROR,
+                "Only one file per upload request is allowed",
+              );
+            }
+            bytes = await part.toBuffer();
+            filename = part.filename || "upload.bin";
+            mimeType = part.mimetype || "application/octet-stream";
+          } else {
+            fields[part.fieldname] = String(part.value ?? "");
+          }
+        }
+
+        if (!bytes) {
+          throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Missing multipart file field");
+        }
+        if (fields.filename?.trim()) {
+          filename = fields.filename.trim();
+        }
+        if (fields.mimeType?.trim()) {
+          mimeType = fields.mimeType.trim();
+        }
+        if (fields.purpose) {
+          purpose = UploadPurposeSchema.parse(fields.purpose);
+        }
+        if (fields.projectSlug?.trim()) {
+          projectSlug = fields.projectSlug.trim();
+        }
+      } else {
+        const body = DirectUploadJsonRequestSchema.parse(request.body);
+        filename = body.filename;
+        mimeType = body.mimeType;
+        purpose = body.purpose;
+        projectSlug = body.projectSlug;
+        const cleanB64 = stripBase64DataUrlPrefix(body.dataBase64);
+        bytes = Buffer.from(cleanB64, "base64");
+      }
+
+      if (!bytes || bytes.length === 0) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Uploaded file cannot be empty");
+      }
+
+      if (bytes.length > env.MAX_UPLOAD_BYTES) {
+        throw new AppError(
+          413,
+          ApiErrorCode.VALIDATION_ERROR,
+          `File exceeds maximum upload size (${env.MAX_UPLOAD_BYTES} bytes)`,
+        );
+      }
+
+      const projectId = await resolveProjectAccessForUpload(
+        projectSlug,
+        user.id,
+        Boolean(user.isModerator),
+      );
+
+      const safeFilename = sanitizeUploadFilename(filename);
+      const storage = getStorageAdapter();
+      const storageKey = buildStorageKey(purpose, safeFilename);
+
+      const scan = await defaultMalwareScanner.scan({
+        bytes,
+        filename: safeFilename,
+        mimeType,
+        purpose,
+      });
+
+      if (scan.status === "INFECTED") {
+        // Ensure nothing remains on storage and record quarantined metadata
+        await storage.deleteObject(storageKey).catch(() => undefined);
+        const [blockedRow] = await db
+          .insert(uploadedAssets)
+          .values({
+            uploaderId: user.id,
+            projectId,
+            storageBackend: storage.backend,
+            storageKey,
+            publicUrl: `quarantined://${storageKey}`,
+            originalFilename: safeFilename,
+            mimeType,
+            sizeBytes: scan.sizeBytes,
+            sha256: scan.sha256,
+            scanStatus: "INFECTED",
+            scanEngine: scan.engine,
+            scanDetailJson: {
+              reasons: scan.reasons,
+              ...scan.details,
+            },
+          })
+          .returning();
+
+        throw new AppError(
+          422,
+          ApiErrorCode.UNSAFE_LINK,
+          scan.reasons.join("; ") || "Uploaded file blocked by malware scanner",
+          {
+            assetId: blockedRow?.id,
+            sha256: scan.sha256,
+            scanStatus: "INFECTED",
+            reasons: scan.reasons,
+          },
+        );
+      }
+
+      const putResult = await storage.putObject({
+        key: storageKey,
+        body: bytes,
+        contentType: mimeType,
+      });
+
+      const [asset] = await db
+        .insert(uploadedAssets)
+        .values({
+          uploaderId: user.id,
+          projectId,
+          storageBackend: putResult.storageBackend,
+          storageKey: putResult.storageKey,
+          publicUrl: putResult.publicUrl,
+          originalFilename: safeFilename,
+          mimeType,
+          sizeBytes: scan.sizeBytes,
+          sha256: scan.sha256,
+          scanStatus: scan.status,
+          scanEngine: scan.engine,
+          scanDetailJson: scan.details,
+        })
+        .returning();
+
+      return reply.status(201).send({
+        asset: toUploadedAssetSummary(asset!),
+      });
+    },
+  );
+
+  app.post("/api/uploads/presign", async (request) => {
+    const user = await requireAuth(request);
+    const body = PresignUploadRequestSchema.parse(request.body);
+
+    if (body.sizeBytes > env.MAX_UPLOAD_BYTES) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Requested size exceeds MAX_UPLOAD_BYTES (${env.MAX_UPLOAD_BYTES})`,
+      );
+    }
+
+    const dangerousExt = isDangerousFilename(body.filename, body.purpose);
+    if (dangerousExt) {
+      throw new AppError(
+        422,
+        ApiErrorCode.UNSAFE_LINK,
+        `Executable or unsafe file extension blocked: ${dangerousExt}`,
+      );
+    }
+
+    await resolveProjectAccessForUpload(body.projectSlug, user.id, Boolean(user.isModerator));
+
+    const storage = getStorageAdapter();
+    const storageKey = buildStorageKey(body.purpose, body.filename);
+    return storage.createPresignedUploadUrl({
+      key: storageKey,
+      contentType: body.mimeType,
+      sizeBytes: body.sizeBytes,
+    });
+  });
+
+  app.get("/api/uploads/files/*", async (request, reply) => {
+    const rawWildcard = (request.params as { "*": string })["*"] ?? "";
+    const safeKey = normalizeStorageKey(rawWildcard);
+
+    const [assetRecord] = await db
+      .select({
+        scanStatus: uploadedAssets.scanStatus,
+        originalFilename: uploadedAssets.originalFilename,
+        mimeType: uploadedAssets.mimeType,
+      })
+      .from(uploadedAssets)
+      .where(eq(uploadedAssets.storageKey, safeKey))
+      .limit(1);
+
+    if (assetRecord && assetRecord.scanStatus !== "CLEAN") {
+      throw new AppError(
+        403,
+        ApiErrorCode.UNSAFE_LINK,
+        "Access to unscanned or blocked upload is forbidden",
+      );
+    }
+
+    const storage = getStorageAdapter();
+    const obj = await storage.getObjectStream(safeKey);
+    if (!obj) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, "Uploaded file not found");
+    }
+
+    const effectiveMime = (assetRecord?.mimeType || obj.contentType || "application/octet-stream")
+      .split(";")[0]!
+      .trim()
+      .toLowerCase();
+    const isInlineMedia = INLINE_SAFE_MEDIA_MIMES.has(effectiveMime);
+
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("Cross-Origin-Resource-Policy", "cross-origin");
+    reply.header("Content-Type", assetRecord?.mimeType || obj.contentType);
+
+    if (isInlineMedia) {
+      reply.header("Cache-Control", "public, max-age=31536000, immutable");
+    } else {
+      const downloadName = sanitizeUploadFilename(
+        assetRecord?.originalFilename || safeKey.split("/").pop() || "download.bin",
+      );
+      reply.header("Content-Disposition", `attachment; filename="${downloadName}"`);
+      reply.header("Cache-Control", "private, no-store");
+    }
+
+    return reply.send(obj.buffer);
+  });
+}

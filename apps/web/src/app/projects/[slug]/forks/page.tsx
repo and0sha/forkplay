@@ -5,7 +5,12 @@ import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Check, Copy, FileText, GitFork, PlusCircle, Terminal, Trophy } from "lucide-react";
 import { useAccount, usePublicClient, useWriteContract } from "wagmi";
-import { ForkPlayManifestSchema, revenueSplitDagAbi, type ForkType } from "@forkplay/shared";
+import {
+  ForkPlayManifestSchema,
+  revenueSplitDagAbi,
+  type ForkDiffResponse,
+  type ForkType,
+} from "@forkplay/shared";
 import {
   api,
   type AgentContextResponse,
@@ -14,6 +19,8 @@ import {
 } from "@/lib/api";
 import { cn, formatBps, formatUsdc } from "@/lib/utils";
 import { ForkDagGraph } from "@/components/ForkDagGraph";
+import { ForkDiffPanel } from "@/components/ForkDiffPanel";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
 type HubTab = "dag" | "agent" | "register";
@@ -25,6 +32,7 @@ function ProjectForksInner() {
   const searchParams = useSearchParams();
 
   const { user, contracts, openAuthModal } = useAuth();
+  const { locale, dict } = useT();
   const { address: walletAddress, chainId } = useAccount();
   const publicClient = usePublicClient();
   const { writeContractAsync } = useWriteContract();
@@ -37,6 +45,10 @@ function ProjectForksInner() {
   );
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const [graph, setGraph] = useState<ForkGraphResponse | null>(null);
+  const [forkDiff, setForkDiff] = useState<ForkDiffResponse | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffRefreshing, setDiffRefreshing] = useState(false);
   const [agentContext, setAgentContext] = useState<AgentContextResponse | null>(null);
   const [licenseMd, setLicenseMd] = useState<string>("");
   const [loading, setLoading] = useState(true);
@@ -86,6 +98,22 @@ function ProjectForksInner() {
       setAgentContext(agentCtx);
       setLicenseMd(licenseText);
 
+      if (projDetail.parentFork) {
+        setDiffLoading(true);
+        setDiffError(null);
+        api
+          .getForkDiff(slug)
+          .then((d) => setForkDiff(d))
+          .catch((err) =>
+            setDiffError(err instanceof Error ? err.message : "Failed to load fork diff"),
+          )
+          .finally(() => setDiffLoading(false));
+      } else {
+        setForkDiff(null);
+        setDiffLoading(false);
+        setDiffError(null);
+      }
+
       if (!formInitRef.current) {
         formInitRef.current = true;
         const parentMin = projDetail.project.defaultMinUpstreamBps;
@@ -130,6 +158,19 @@ function ProjectForksInner() {
     await navigator.clipboard.writeText(text);
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 2000);
+  }
+
+  async function handleRefreshDiff() {
+    setDiffRefreshing(true);
+    setDiffError(null);
+    try {
+      const updated = await api.refreshForkDiff(slug);
+      setForkDiff(updated);
+    } catch (err) {
+      setDiffError(err instanceof Error ? err.message : "Failed to refresh fork diff");
+    } finally {
+      setDiffRefreshing(false);
+    }
   }
 
   async function handleRegisterFork(e: React.FormEvent) {
@@ -269,7 +310,7 @@ function ProjectForksInner() {
           </Link>
           <h1 className="mt-1 flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
             <GitFork className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
-            <span>Forks &amp; Agents</span>
+            <span>{dict.project.forksAndAgents}</span>
           </h1>
           <p className="mt-1 text-sm text-[#45494f]">
             Explore the fork graph, copy an AI-agent setup pack, or register your own mod (min
@@ -294,7 +335,7 @@ function ProjectForksInner() {
             )}
           >
             <GitFork className="h-4 w-4" aria-hidden="true" />
-            Fork Graph
+            {dict.forks.forkGraph}
           </button>
           <button
             type="button"
@@ -308,7 +349,7 @@ function ProjectForksInner() {
             )}
           >
             <Bot className="h-4 w-4" aria-hidden="true" />
-            Agent Pack
+            {dict.forks.agentPack}
           </button>
           <button
             type="button"
@@ -322,7 +363,7 @@ function ProjectForksInner() {
             )}
           >
             <PlusCircle className="h-4 w-4" aria-hidden="true" />
-            Register Fork
+            {dict.forks.registerFork}
           </button>
         </div>
       </div>
@@ -368,6 +409,20 @@ function ProjectForksInner() {
               </div>
             ))}
           </div>
+
+          {detail.parentFork ? (
+            <ForkDiffPanel
+              diff={forkDiff}
+              loading={diffLoading}
+              error={diffError}
+              canRefresh={Boolean(
+                user && (user.id === detail.project.creatorId || user.isModerator),
+              )}
+              refreshing={diffRefreshing}
+              onRefresh={() => void handleRefreshDiff()}
+              locale={locale}
+            />
+          ) : null}
         </section>
       ) : null}
 
@@ -402,12 +457,21 @@ function ProjectForksInner() {
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
                   <Terminal className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
-                  CLI Starter Command
+                  {dict.forks.mcpCli}
                 </h2>
                 <button
                   type="button"
                   onClick={() =>
-                    void copyText("cli", agentContext.cliSnippet ?? agentContext.cliCommand ?? "")
+                    void copyText(
+                      "cli",
+                      [
+                        `npx forkplay context ${slug} --write-manifest`,
+                        `npx forkplay bounties --project ${slug} --status OPEN`,
+                        `npx forkplay check . --parent ${slug}`,
+                        `npx forkplay fork --parent ${slug} --manifest forkplay.json`,
+                        `npx @forkplay/mcp`,
+                      ].join("\n"),
+                    )
                   }
                   className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
                 >
@@ -415,7 +479,13 @@ function ProjectForksInner() {
                 </button>
               </div>
               <pre className="mt-3 max-w-full overflow-x-auto rounded-xl border border-[#2c3036] bg-[#1c1f24] p-3.5 font-mono text-xs text-[#cde6d4]">
-                {agentContext.cliSnippet ?? agentContext.cliCommand}
+                {[
+                  `npx forkplay context ${slug} --write-manifest`,
+                  `npx forkplay bounties --project ${slug} --status OPEN`,
+                  `npx forkplay check . --parent ${slug}`,
+                  `npx forkplay fork --parent ${slug} --manifest forkplay.json`,
+                  `npx @forkplay/mcp`,
+                ].join("\n")}
               </pre>
             </div>
 

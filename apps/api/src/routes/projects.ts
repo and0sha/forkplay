@@ -1565,7 +1565,14 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           check.reason ?? "Checkout session is not confirmed",
         );
       }
-      defaultPaymentAdapter.consumePayment(body.externalPaymentId);
+      const consumed = await defaultPaymentAdapter.consumePayment(body.externalPaymentId);
+      if (!consumed) {
+        throw new AppError(
+          402,
+          ApiErrorCode.PAYMENT_REQUIRED,
+          "Checkout session has already been redeemed or is invalid",
+        );
+      }
     }
 
     const now = new Date();
@@ -1886,7 +1893,14 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           check.reason ?? "Donation payment is not confirmed",
         );
       }
-      defaultPaymentAdapter.consumePayment(body.externalPaymentId);
+      const consumed = await defaultPaymentAdapter.consumePayment(body.externalPaymentId);
+      if (!consumed) {
+        throw new AppError(
+          402,
+          ApiErrorCode.PAYMENT_REQUIRED,
+          "Checkout session has already been redeemed or is invalid",
+        );
+      }
     }
 
     const txResult = await db.transaction(async (tx) => {

@@ -2,23 +2,39 @@ import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
+import multipart from "@fastify/multipart";
 import rateLimit from "@fastify/rate-limit";
+import websocket from "@fastify/websocket";
 import { env } from "./config/env.js";
+import { analyticsRoutes } from "./routes/analytics.js";
 import { authRoutes } from "./routes/auth.js";
 import { bountyRoutes } from "./routes/bounties.js";
 import { creatorRoutes } from "./routes/creators.js";
 import { curationRoutes } from "./routes/curations.js";
+import { embeddingsRoutes } from "./routes/embeddings.js";
+import { forkDiffRoutes } from "./routes/fork-diff.js";
 import { forkRoutes } from "./routes/forks.js";
 import { healthRoutes } from "./routes/health.js";
+import { mediaRoutes } from "./routes/media.js";
+import { multiplayerRoutes } from "./routes/multiplayer.js";
+import { nativeReleasesRoutes } from "./routes/native-releases.js";
 import { notificationRoutes } from "./routes/notifications.js";
 import { projectRoutes } from "./routes/projects.js";
 import { proposalRoutes } from "./routes/proposals.js";
+import { provenanceCheckRoutes } from "./routes/provenance-check.js";
 import { provenanceRoutes } from "./routes/provenance.js";
 import { recommendationRoutes } from "./routes/recommendations.js";
 import { releaseRoutes } from "./routes/releases.js";
+import { sandboxRoutes } from "./routes/sandbox.js";
+import { savesGhostsRoutes } from "./routes/saves-ghosts.js";
+import { socialRoutes } from "./routes/social.js";
 import { telegramWalletRoutes } from "./routes/telegram-wallet.js";
 import { telemetryRoutes } from "./routes/telemetry.js";
+import { uploadRoutes } from "./routes/uploads.js";
+import { visualSearchRoutes } from "./routes/visual-search.js";
 import { webhookRoutes } from "./routes/webhooks.js";
+import { startRoomCleanupLoop, stopRoomCleanupLoop } from "./services/multiplayer-relay.js";
+import { shutdownNeuralWorker } from "./services/neural-embeddings.js";
 import { sendError } from "./utils/errors.js";
 
 declare module "fastify" {
@@ -39,6 +55,7 @@ const SENSITIVE_MUTATING_PATHS = [
   "/api/telegram/wallet/",
   "/api/transfers",
   "/malware-reports",
+  "/rooms",
 ];
 
 function isSensitiveRateLimitRequest(method: string, url: string): boolean {
@@ -56,7 +73,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const app = Fastify({
     trustProxy: true,
     logger: options.logger ?? env.NODE_ENV === "development",
-    bodyLimit: 10 * 1024 * 1024,
+    bodyLimit: Math.max(10 * 1024 * 1024, Math.ceil(env.MAX_UPLOAD_BYTES * 1.4)),
   });
 
   // Preserve exact rawBody bytes for GitHub / Stripe webhook HMAC-SHA256 verification
@@ -110,6 +127,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (env.NODE_ENV === "test") {
         return 10_000;
       }
+      if (env.RATE_LIMIT_MAX >= 1000) {
+        return env.RATE_LIMIT_MAX;
+      }
       if (isSensitiveRateLimitRequest(request.method, request.url)) {
         return 15;
       }
@@ -119,25 +139,59 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   await app.register(cookie);
 
+  await app.register(multipart, {
+    limits: {
+      fileSize: env.MAX_UPLOAD_BYTES,
+      files: 1,
+    },
+  });
+
+  await app.register(websocket, {
+    options: {
+      maxPayload: 128 * 1024,
+    },
+  });
+
   app.setErrorHandler((err, request, reply) => {
     return sendError(reply, err, request);
   });
 
   await app.register(healthRoutes);
+  await app.register(analyticsRoutes);
   await app.register(authRoutes);
   await app.register(creatorRoutes);
   await app.register(projectRoutes);
   await app.register(releaseRoutes);
+  await app.register(nativeReleasesRoutes);
   await app.register(forkRoutes);
+  await app.register(forkDiffRoutes);
   await app.register(proposalRoutes);
   await app.register(bountyRoutes);
   await app.register(telemetryRoutes);
   await app.register(curationRoutes);
   await app.register(provenanceRoutes);
+  await app.register(provenanceCheckRoutes);
   await app.register(notificationRoutes);
   await app.register(webhookRoutes);
   await app.register(telegramWalletRoutes);
   await app.register(recommendationRoutes);
+  await app.register(sandboxRoutes);
+  await app.register(savesGhostsRoutes);
+  await app.register(multiplayerRoutes);
+  await app.register(mediaRoutes);
+  await app.register(socialRoutes);
+  await app.register(uploadRoutes);
+  await app.register(visualSearchRoutes);
+  await app.register(embeddingsRoutes);
+
+  app.addHook("onReady", async () => {
+    startRoomCleanupLoop();
+  });
+
+  app.addHook("onClose", async () => {
+    stopRoomCleanupLoop();
+    await shutdownNeuralWorker();
+  });
 
   return app;
 }

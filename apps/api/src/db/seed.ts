@@ -28,10 +28,19 @@ import {
   curationLists,
   db,
   disputes,
+  donations,
   featureProposals,
   featureVotes,
   forkEdges,
+  leaderboardEntries,
   notifications,
+  playtimeSessions,
+  projectAchievements,
+  projectDevlogs,
+  projectLeaderboards,
+  projectMedia,
+  projectReviews,
+  projectSandboxBuilds,
   projects,
   projectTiers,
   projectVouches,
@@ -40,6 +49,7 @@ import {
   splitConfigs,
   splitRecipients,
   subscriptions,
+  userAchievements,
   userInteractions,
   users,
 } from "./index.js";
@@ -53,10 +63,13 @@ import {
   viemChain,
 } from "../services/blockchain/client.js";
 import { recalculateProjectDiscoveryScore } from "../services/discovery.js";
+import { getOrComputeForkDiff } from "../services/fork-diff.js";
 import { recordSplitLedgerEntries } from "../services/payments/adapter.js";
 import { upsertProjectFingerprint } from "../services/provenance.js";
+import { getBuiltinShowcaseSandboxBuild } from "../services/sandbox-builds.js";
 import { upsertProjectEmbedding } from "../services/semantic-search.js";
 import { deriveDemoTonAddress } from "../services/telegram-wallet.js";
+import { upsertProjectVisualEmbedding } from "../services/visual-search.js";
 
 // Standard Anvil deterministic accounts #0..#6
 export const SEED_ACCOUNTS = {
@@ -1190,6 +1203,17 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
     });
   }
 
+  const squirrelNativeLaunch: NonNullable<ForkPlayManifest["nativeLaunch"]> = {
+    runtime: "PYTHON",
+    archiveType: "zip",
+    downloadUrl: "/api/projects/eyes-of-a-squirrel/native-bundle",
+    sha256: "9661b1be71e3aec3bc4f7e1aa6ef79b9c282bb5d531212eeee893da06bc32352",
+    entrypoint: "squirrel_world/main.py",
+    args: [],
+    minPythonVersion: "3.10",
+    versionTag: "v0.9.0",
+  };
+
   let [squirrelGame] = await db
     .select()
     .from(projects)
@@ -1232,6 +1256,7 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
               "2,479 lines of pure Python across 28 scripts generating procedural oak bark, foliage, morning fog, squirrel paw IK, and synthesized woodland audio.",
             moddingHooks: ["CanopyGen::grow_oak_branch", "SquirrelRig::step_paw_leap"],
           },
+          nativeLaunch: squirrelNativeLaunch,
         },
         verifiedPlaytimeSeconds: 162_800,
         retentionD1: 0.76,
@@ -1243,6 +1268,40 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
       })
       .returning();
     squirrelGame = inserted!;
+  } else if (
+    !squirrelGame.forkplayJson?.nativeLaunch ||
+    squirrelGame.forkplayJson.nativeLaunch.sha256 !== squirrelNativeLaunch.sha256
+  ) {
+    const baseManifest: ForkPlayManifest = squirrelGame.forkplayJson ?? {
+      schemaVersion: "1.0",
+      slug: "eyes-of-a-squirrel",
+      title: "Eyes of a Squirrel",
+      engine: "Python / Procedural 3D",
+      language: "Python",
+      buildFromScratch: true,
+      license: "ForkPlay-RS-1.0",
+      minUpstreamBps: 1000,
+      agentContext: {
+        entrypoint: "squirrel_world/main.py",
+        buildCommand: "python -m squirrel_world.main",
+        testCommand: "pytest -q",
+        architectureNotes:
+          "2,479 lines of pure Python across 28 scripts generating procedural oak bark, foliage, morning fog, squirrel paw IK, and synthesized woodland audio.",
+        moddingHooks: ["CanopyGen::grow_oak_branch", "SquirrelRig::step_paw_leap"],
+      },
+    };
+    const [updatedSq] = await db
+      .update(projects)
+      .set({
+        forkplayJson: {
+          ...baseManifest,
+          nativeLaunch: squirrelNativeLaunch,
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(projects.id, squirrelGame.id))
+      .returning();
+    if (updatedSq) squirrelGame = updatedSq;
   }
 
   const splitSquirrel = computeFlattenedSplits({
@@ -1338,6 +1397,25 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
         unlockStatus: "GATED",
       },
     ]);
+  }
+
+  const nativeBundleUrl = "/api/projects/eyes-of-a-squirrel/native-bundle";
+  const hasNativeBundleAsset = existingSqReleases.some((r) => r.url === nativeBundleUrl);
+  if (!hasNativeBundleAsset) {
+    await db.insert(releaseAssets).values({
+      projectId: squirrelGame.id,
+      versionTag: "v0.9.0",
+      title: "Eyes of a Squirrel v0.9.0 Native Python Cartridge",
+      kind: "BUILD_BINARY",
+      url: nativeBundleUrl,
+      trustTier: "TRUSTED_OFFICIAL",
+      sha256: "9661b1be71e3aec3bc4f7e1aa6ef79b9c282bb5d531212eeee893da06bc32352",
+      sizeBytes: 12302,
+      isGated: false,
+      unlockConditionType: "NONE",
+      unlockStatus: "PUBLIC_FORKABLE",
+      unlockedAt: new Date(),
+    });
   }
 
   const existingSqSubs = await db
@@ -1977,8 +2055,721 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
     ]);
   }
 
+  // 12. Idempotently seed Platform v2 showcase data for the 4 public games
+  // (sandbox builds, media gallery, devlogs, playtime-gated reviews, leaderboards,
+  // achievements, fork diffs, and visual embeddings). Keep coral-reef-rip excluded.
+  const showcaseProjects = [
+    { project: coralDrift, creator: nora },
+    { project: whaleSlam, creator: sol },
+    { project: juniwick, creator: kevin },
+    { project: squirrelGame, creator: daniel },
+  ];
+
+  // 12a. Playable Sandbox Builds
+  for (const { project } of showcaseProjects) {
+    const spec = getBuiltinShowcaseSandboxBuild(project.slug);
+    if (!spec) continue;
+    await db
+      .insert(projectSandboxBuilds)
+      .values({
+        projectId: project.id,
+        runtimeType: spec.runtimeType,
+        entryFile: spec.entryFile,
+        inlineHtml: spec.inlineHtml,
+        filesJson: spec.filesJson,
+        allowPointerLock: spec.allowPointerLock,
+        allowAudio: spec.allowAudio,
+        sdkVersion: spec.sdkVersion,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: projectSandboxBuilds.projectId,
+        set: {
+          runtimeType: spec.runtimeType,
+          entryFile: spec.entryFile,
+          inlineHtml: spec.inlineHtml,
+          filesJson: spec.filesJson,
+          allowPointerLock: spec.allowPointerLock,
+          allowAudio: spec.allowAudio,
+          sdkVersion: spec.sdkVersion,
+          updatedAt: new Date(),
+        },
+      });
+  }
+
+  // 12b. Media Gallery (local /covers/*.jpg + /media/*-preview.svg)
+  for (const { project } of showcaseProjects) {
+    const existingMedia = await db
+      .select({ id: projectMedia.id })
+      .from(projectMedia)
+      .where(eq(projectMedia.projectId, project.id))
+      .limit(1);
+    if (existingMedia.length === 0) {
+      await db.insert(projectMedia).values([
+        {
+          projectId: project.id,
+          kind: "COVER",
+          url: `/covers/${project.slug}.jpg`,
+          thumbnailUrl: `/covers/${project.slug}.jpg`,
+          mimeType: "image/jpeg",
+          width: 1280,
+          height: 720,
+          caption: `${project.title} — Primary Showcase Key Art`,
+          sortOrder: 0,
+        },
+        {
+          projectId: project.id,
+          kind: "SCREENSHOT",
+          url: `/media/${project.slug}-preview.svg`,
+          thumbnailUrl: `/media/${project.slug}-preview.svg`,
+          mimeType: "image/svg+xml",
+          width: 1280,
+          height: 720,
+          caption: `${project.title} — Live Gameplay Capture`,
+          sortOrder: 1,
+        },
+      ]);
+    }
+  }
+
+  // 12c. Creator Devlogs (PUBLIC + PATRON_ONLY)
+  const devlogSeeds = [
+    {
+      project: coralDrift,
+      author: nora,
+      items: [
+        {
+          title: "Snell Window & Caustic Ray Coupling v1.2",
+          bodyMarkdown:
+            "Updated the WebGL2 caustic pass to couple surface Gerstner wave normals directly into seafloor light ribbons at a locked 60 FPS.",
+          visibility: "PUBLIC" as const,
+          releaseTag: "v1.2.0",
+          coverMediaUrl: "/media/coral-drift-preview.svg",
+        },
+        {
+          title: "Patron Preview: Bioluminescent Deep Trench Shader",
+          bodyMarkdown:
+            "Active patrons can test the experimental midnight trench branch with glowing siphonophores and dynamic volumetric turbidity.",
+          visibility: "PATRON_ONLY" as const,
+          releaseTag: "v1.3.0-rc1",
+          coverMediaUrl: null,
+        },
+      ],
+    },
+    {
+      project: whaleSlam,
+      author: sol,
+      items: [
+        {
+          title: "Cel-Shaded Splash Shockwave Pipeline",
+          bodyMarkdown:
+            "Every slam repaints the horizon palette and spawns concentric anime foam rings using deterministic canvas arcs.",
+          visibility: "PUBLIC" as const,
+          releaseTag: "v1.1.0",
+          coverMediaUrl: "/media/whale-slam-preview.svg",
+        },
+        {
+          title: "Patron Notes: Combo Multiplier Physics Tuning",
+          bodyMarkdown:
+            "Sharing the gravity curve tables and sunset palette LUTs used for chained orbital whale leaps.",
+          visibility: "PATRON_ONLY" as const,
+          releaseTag: "v1.2.0-beta",
+          coverMediaUrl: null,
+        },
+      ],
+    },
+    {
+      project: juniwick,
+      author: kevin,
+      items: [
+        {
+          title: "Orbital Diorama Brush & Cottage Placement",
+          bodyMarkdown:
+            "Added spherical snapping for teal cottages, cherry blossoms, and orbiting pastel moons with zero texture downloads.",
+          visibility: "PUBLIC" as const,
+          releaseTag: "v1.0.0",
+          coverMediaUrl: "/media/juniwick-planets-preview.svg",
+        },
+        {
+          title: "Patron Roadmap: Multi-Planet Gravity Bridges",
+          bodyMarkdown:
+            "Early prototype notes for linking twin mini-planets with sky-bridges and exportable GLB dioramas.",
+          visibility: "PATRON_ONLY" as const,
+          releaseTag: "v1.1.0-wip",
+          coverMediaUrl: null,
+        },
+      ],
+    },
+    {
+      project: squirrelGame,
+      author: daniel,
+      items: [
+        {
+          title: "2,479 Lines of Pure Python Forest Generation",
+          bodyMarkdown:
+            "Every oak branch, bark ridge, morning fog layer, and paw IK step is synthesized procedurally in Python with zero external assets.",
+          visibility: "PUBLIC" as const,
+          releaseTag: "v0.9.0",
+          coverMediaUrl: "/media/eyes-of-a-squirrel-preview.svg",
+        },
+        {
+          title: "Patron Dev Branch: Autumn Gusts & Fox AI State Machine",
+          bodyMarkdown:
+            "Patrons with dev-0.9 branch access can now preview wind-reactive canopy sway and patrolling woodland predator cues.",
+          visibility: "PATRON_ONLY" as const,
+          releaseTag: "v0.9.0-dev",
+          coverMediaUrl: null,
+        },
+      ],
+    },
+  ];
+
+  for (const group of devlogSeeds) {
+    const existingLogs = await db
+      .select({ id: projectDevlogs.id })
+      .from(projectDevlogs)
+      .where(eq(projectDevlogs.projectId, group.project.id))
+      .limit(1);
+    if (existingLogs.length === 0) {
+      await db.insert(projectDevlogs).values(
+        group.items.map((item) => ({
+          projectId: group.project.id,
+          authorId: group.author.id,
+          title: item.title,
+          bodyMarkdown: item.bodyMarkdown,
+          visibility: item.visibility,
+          releaseTag: item.releaseTag,
+          coverMediaUrl: item.coverMediaUrl,
+        })),
+      );
+    }
+  }
+
+  // 12d. Verified Playtime Sessions & Sample Playtime-Gated Review
+  const existingPlaySessions = await db
+    .select({ id: playtimeSessions.id })
+    .from(playtimeSessions)
+    .where(eq(playtimeSessions.sessionToken, "seed_playtime_kevin_coral_01"))
+    .limit(1);
+  if (existingPlaySessions.length === 0) {
+    const now = new Date();
+    const fiveMinAgo = new Date(now.getTime() - 300_000);
+    await db
+      .insert(playtimeSessions)
+      .values([
+        {
+          userId: kevin.id,
+          sessionToken: "seed_playtime_kevin_coral_01",
+          projectId: coralDrift.id,
+          clientVersion: "web-sandbox-1.0",
+          startedAt: fiveMinAgo,
+          lastHeartbeatAt: now,
+          durationSeconds: 320,
+          heartbeatCount: 10,
+          sybilScore: 0.05,
+          verified: true,
+        },
+        {
+          userId: dave.id,
+          sessionToken: "seed_playtime_dave_juniwick_01",
+          projectId: juniwick.id,
+          clientVersion: "web-sandbox-1.0",
+          startedAt: fiveMinAgo,
+          lastHeartbeatAt: now,
+          durationSeconds: 240,
+          heartbeatCount: 8,
+          sybilScore: 0.05,
+          verified: true,
+        },
+      ])
+      .onConflictDoNothing();
+  }
+
+  // 12d-bis. Historical multi-day D1/D7/D30 verified playtime cohorts + multi-hop fork donations
+  const nowCohortMs = Date.now();
+  const dayMs = 24 * 60 * 60 * 1000;
+  const historicalSessions = [
+    // coral-drift
+    {
+      userId: modUser.id,
+      projectId: coralDrift.id,
+      token: "seed_cohort_coral_mod_35d",
+      startAgoDays: 35,
+      endAgoDays: 2,
+      durationSeconds: 640,
+    },
+    {
+      userId: kevin.id,
+      projectId: coralDrift.id,
+      token: "seed_cohort_coral_kevin_34d",
+      startAgoDays: 34,
+      endAgoDays: 22,
+      durationSeconds: 420,
+    },
+    {
+      userId: daniel.id,
+      projectId: coralDrift.id,
+      token: "seed_cohort_coral_daniel_33d",
+      startAgoDays: 33,
+      endAgoDays: 28,
+      durationSeconds: 360,
+    },
+    {
+      userId: dave.id,
+      projectId: coralDrift.id,
+      token: "seed_cohort_coral_dave_15d",
+      startAgoDays: 15,
+      endAgoDays: 15,
+      durationSeconds: 180,
+    },
+    {
+      userId: eve.id,
+      projectId: coralDrift.id,
+      token: "seed_cohort_coral_eve_4d",
+      startAgoDays: 4,
+      endAgoDays: 1,
+      durationSeconds: 240,
+    },
+    // whale-slam
+    {
+      userId: modUser.id,
+      projectId: whaleSlam.id,
+      token: "seed_cohort_whale_mod_35d",
+      startAgoDays: 35,
+      endAgoDays: 1,
+      durationSeconds: 580,
+    },
+    {
+      userId: nora.id,
+      projectId: whaleSlam.id,
+      token: "seed_cohort_whale_nora_33d",
+      startAgoDays: 33,
+      endAgoDays: 20,
+      durationSeconds: 450,
+    },
+    {
+      userId: kevin.id,
+      projectId: whaleSlam.id,
+      token: "seed_cohort_whale_kevin_32d",
+      startAgoDays: 32,
+      endAgoDays: 29,
+      durationSeconds: 310,
+    },
+    {
+      userId: daniel.id,
+      projectId: whaleSlam.id,
+      token: "seed_cohort_whale_daniel_12d",
+      startAgoDays: 12,
+      endAgoDays: 12,
+      durationSeconds: 150,
+    },
+    {
+      userId: dave.id,
+      projectId: whaleSlam.id,
+      token: "seed_cohort_whale_dave_3d",
+      startAgoDays: 3,
+      endAgoDays: 1,
+      durationSeconds: 210,
+    },
+    // juniwick-planets
+    {
+      userId: modUser.id,
+      projectId: juniwick.id,
+      token: "seed_cohort_juniwick_mod_36d",
+      startAgoDays: 36,
+      endAgoDays: 3,
+      durationSeconds: 720,
+    },
+    {
+      userId: nora.id,
+      projectId: juniwick.id,
+      token: "seed_cohort_juniwick_nora_34d",
+      startAgoDays: 34,
+      endAgoDays: 24,
+      durationSeconds: 490,
+    },
+    {
+      userId: sol.id,
+      projectId: juniwick.id,
+      token: "seed_cohort_juniwick_sol_31d",
+      startAgoDays: 31,
+      endAgoDays: 28,
+      durationSeconds: 340,
+    },
+    {
+      userId: daniel.id,
+      projectId: juniwick.id,
+      token: "seed_cohort_juniwick_daniel_10d",
+      startAgoDays: 10,
+      endAgoDays: 2,
+      durationSeconds: 410,
+    },
+    {
+      userId: eve.id,
+      projectId: juniwick.id,
+      token: "seed_cohort_juniwick_eve_9d",
+      startAgoDays: 9,
+      endAgoDays: 9,
+      durationSeconds: 140,
+    },
+    // eyes-of-a-squirrel
+    {
+      userId: modUser.id,
+      projectId: squirrelGame.id,
+      token: "seed_cohort_squirrel_mod_35d",
+      startAgoDays: 35,
+      endAgoDays: 1,
+      durationSeconds: 660,
+    },
+    {
+      userId: nora.id,
+      projectId: squirrelGame.id,
+      token: "seed_cohort_squirrel_nora_33d",
+      startAgoDays: 33,
+      endAgoDays: 23,
+      durationSeconds: 440,
+    },
+    {
+      userId: sol.id,
+      projectId: squirrelGame.id,
+      token: "seed_cohort_squirrel_sol_32d",
+      startAgoDays: 32,
+      endAgoDays: 29,
+      durationSeconds: 330,
+    },
+    {
+      userId: kevin.id,
+      projectId: squirrelGame.id,
+      token: "seed_cohort_squirrel_kevin_14d",
+      startAgoDays: 14,
+      endAgoDays: 5,
+      durationSeconds: 390,
+    },
+    {
+      userId: dave.id,
+      projectId: squirrelGame.id,
+      token: "seed_cohort_squirrel_dave_11d",
+      startAgoDays: 11,
+      endAgoDays: 11,
+      durationSeconds: 170,
+    },
+  ];
+
+  await db
+    .delete(playtimeSessions)
+    .where(eq(playtimeSessions.sessionToken, "seed_cohort_coral_sol_34d"));
+
+  await db
+    .insert(playtimeSessions)
+    .values(
+      historicalSessions.map((hs) => {
+        const startedAt = new Date(nowCohortMs - hs.startAgoDays * dayMs);
+        const lastHeartbeatAt =
+          hs.startAgoDays === hs.endAgoDays
+            ? new Date(startedAt.getTime() + hs.durationSeconds * 1000)
+            : new Date(nowCohortMs - hs.endAgoDays * dayMs);
+        return {
+          userId: hs.userId,
+          sessionToken: hs.token,
+          projectId: hs.projectId,
+          clientVersion: "web-sandbox-1.0",
+          startedAt,
+          lastHeartbeatAt,
+          durationSeconds: hs.durationSeconds,
+          heartbeatCount: Math.max(2, Math.floor(hs.durationSeconds / 30)),
+          sybilScore: 0.04,
+          verified: true,
+        };
+      }),
+    )
+    .onConflictDoNothing();
+
+  for (const projId of [coralDrift.id, whaleSlam.id, juniwick.id, squirrelGame.id]) {
+    await recalculateProjectDiscoveryScore(db, projId);
+  }
+
+  // Idempotent multi-hop fork donations so Sankey analytics show Direct, Fork Inflow & Curator flows
+  const [existingWhaleDonation] = await db
+    .select({ id: donations.id })
+    .from(donations)
+    .where(eq(donations.externalPaymentId, "seed_donation_whale_01"))
+    .limit(1);
+  if (!existingWhaleDonation) {
+    const [whaleCfg] = await db
+      .select({ id: splitConfigs.id })
+      .from(splitConfigs)
+      .where(eq(splitConfigs.projectId, whaleSlam.id))
+      .limit(1);
+    const [donWhale] = await db
+      .insert(donations)
+      .values({
+        projectId: whaleSlam.id,
+        donorId: daniel.id,
+        donorWallet: daniel.walletAddress,
+        paymentRail: "USDC_ONCHAIN",
+        amountUsdc: "40.000000",
+        externalPaymentId: "seed_donation_whale_01",
+        status: "CONFIRMED",
+      })
+      .returning();
+    if (donWhale) {
+      await recordSplitLedgerEntries(db, {
+        paymentType: "DONATION",
+        paymentId: donWhale.id,
+        projectId: whaleSlam.id,
+        splitConfigId: whaleCfg?.id ?? null,
+        fallbackRecipientAddress: SEED_ACCOUNTS.bob.address,
+        amountUsdc: "40.000000",
+        paymentRail: "USDC_ONCHAIN",
+      });
+    }
+  }
+
+  const [existingJuniwickDonation] = await db
+    .select({ id: donations.id })
+    .from(donations)
+    .where(eq(donations.externalPaymentId, "seed_donation_juniwick_01"))
+    .limit(1);
+  if (!existingJuniwickDonation) {
+    const [juniCfg] = await db
+      .select({ id: splitConfigs.id })
+      .from(splitConfigs)
+      .where(eq(splitConfigs.projectId, juniwick.id))
+      .limit(1);
+    const [donJuni] = await db
+      .insert(donations)
+      .values({
+        projectId: juniwick.id,
+        donorId: eve.id,
+        donorWallet: eve.walletAddress,
+        paymentRail: "USDC_ONCHAIN",
+        amountUsdc: "50.000000",
+        externalPaymentId: "seed_donation_juniwick_01",
+        curatorRefId: dave.id,
+        status: "CONFIRMED",
+      })
+      .returning();
+    if (donJuni) {
+      await recordSplitLedgerEntries(db, {
+        paymentType: "DONATION",
+        paymentId: donJuni.id,
+        projectId: juniwick.id,
+        splitConfigId: juniCfg?.id ?? null,
+        fallbackRecipientAddress: SEED_ACCOUNTS.carol.address,
+        amountUsdc: "50.000000",
+        paymentRail: "USDC_ONCHAIN",
+        curatorAddress: SEED_ACCOUNTS.dave.address,
+        curatorUserId: dave.id,
+        curatorBps: 200,
+      });
+    }
+  }
+
+  const existingCoralReviews = await db
+    .select({ id: projectReviews.id })
+    .from(projectReviews)
+    .where(eq(projectReviews.projectId, coralDrift.id))
+    .limit(1);
+  if (existingCoralReviews.length === 0) {
+    await db
+      .insert(projectReviews)
+      .values({
+        projectId: coralDrift.id,
+        authorId: kevin.id,
+        rating: 5,
+        title: "Silky 60 FPS underwater caustics",
+        body: "Gliding through the coral arches feels super responsive and the procedural shader runs effortlessly inside the sandbox.",
+        verifiedPlaytimeSecondsAtPost: 320,
+      })
+      .onConflictDoNothing();
+  }
+
+  // 12e. Leaderboards & Entries (matching sandbox-builds.ts boardKeys)
+  const leaderboardDefs = [
+    {
+      project: coralDrift,
+      boardKey: "pearls",
+      title: "Pearls Collected",
+      unit: "pearls",
+      sortDirection: "DESC" as const,
+      scores: [
+        { user: sol, score: 42 },
+        { user: kevin, score: 31 },
+      ],
+    },
+    {
+      project: whaleSlam,
+      boardKey: "distance-m",
+      title: "Slam Distance",
+      unit: "m",
+      sortDirection: "DESC" as const,
+      scores: [
+        { user: daniel, score: 1840 },
+        { user: nora, score: 1290 },
+      ],
+    },
+    {
+      project: juniwick,
+      boardKey: "biomes-built",
+      title: "Biomes Placed",
+      unit: "tiles",
+      sortDirection: "DESC" as const,
+      scores: [
+        { user: dave, score: 28 },
+        { user: sol, score: 19 },
+      ],
+    },
+    {
+      project: squirrelGame,
+      boardKey: "acorns",
+      title: "Canopy Acorns",
+      unit: "acorns",
+      sortDirection: "DESC" as const,
+      scores: [
+        { user: sol, score: 37 },
+        { user: nora, score: 24 },
+      ],
+    },
+  ];
+
+  for (const def of leaderboardDefs) {
+    let [board] = await db
+      .select()
+      .from(projectLeaderboards)
+      .where(
+        and(
+          eq(projectLeaderboards.projectId, def.project.id),
+          eq(projectLeaderboards.boardKey, def.boardKey),
+        ),
+      )
+      .limit(1);
+
+    if (!board) {
+      const [insertedBoard] = await db
+        .insert(projectLeaderboards)
+        .values({
+          projectId: def.project.id,
+          boardKey: def.boardKey,
+          title: def.title,
+          unit: def.unit,
+          sortDirection: def.sortDirection,
+        })
+        .returning();
+      board = insertedBoard!;
+    }
+
+    for (const s of def.scores) {
+      await db
+        .insert(leaderboardEntries)
+        .values({
+          leaderboardId: board.id,
+          userId: s.user.id,
+          projectId: def.project.id,
+          score: s.score,
+          metadataJson: { seeded: true },
+        })
+        .onConflictDoNothing();
+    }
+  }
+
+  // 12f. Achievements & User Unlocks (matching sandbox-builds.ts codes)
+  const achievementDefs = [
+    {
+      project: coralDrift,
+      code: "first-dive",
+      title: "First Dive",
+      description: "Collect your first radiant pearl in the Coral Drift reef.",
+      points: 15,
+      unlockedBy: [kevin, sol],
+    },
+    {
+      project: coralDrift,
+      code: "reef-drifter",
+      title: "Reef Drifter",
+      description: "Gather 5 radiant pearls in a single sunlit dive.",
+      points: 30,
+      unlockedBy: [sol],
+    },
+    {
+      project: whaleSlam,
+      code: "tidal-slam",
+      title: "Tidal Slam",
+      description: "Trigger a sunset shockwave slam above the ocean waves.",
+      points: 25,
+      unlockedBy: [daniel],
+    },
+    {
+      project: juniwick,
+      code: "planet-architect",
+      title: "Planet Architect",
+      description: "Sculpt a living mini-planet diorama with cottages and trees.",
+      points: 25,
+      unlockedBy: [dave],
+    },
+    {
+      project: squirrelGame,
+      code: "canopy-leaper",
+      title: "Canopy Leaper",
+      description: "Gather your first autumn acorn across the procedural oak canopy.",
+      points: 20,
+      unlockedBy: [sol],
+    },
+  ];
+
+  for (const def of achievementDefs) {
+    let [ach] = await db
+      .select()
+      .from(projectAchievements)
+      .where(
+        and(
+          eq(projectAchievements.projectId, def.project.id),
+          eq(projectAchievements.code, def.code),
+        ),
+      )
+      .limit(1);
+
+    if (!ach) {
+      const [insertedAch] = await db
+        .insert(projectAchievements)
+        .values({
+          projectId: def.project.id,
+          code: def.code,
+          title: def.title,
+          description: def.description,
+          iconBadge: "TROPHY",
+          points: def.points,
+        })
+        .returning();
+      ach = insertedAch!;
+    }
+
+    for (const u of def.unlockedBy) {
+      await db
+        .insert(userAchievements)
+        .values({
+          achievementId: ach.id,
+          userId: u.id,
+          unlockedInProjectId: def.project.id,
+        })
+        .onConflictDoNothing();
+    }
+  }
+
+  // 12g. Fork Diffs for seeded child forks
+  for (const childSlug of ["whale-slam", "juniwick-planets"]) {
+    await getOrComputeForkDiff(childSlug).catch(() => undefined);
+  }
+
+  // 12h. Visual Embeddings from /covers/*.jpg ONLY for the 4 public showcase games
+  // (coral-reef-rip stays excluded from visual embeddings and visual search)
+  for (const { project } of showcaseProjects) {
+    await upsertProjectVisualEmbedding(db, project.id, {
+      imageUrl: `/covers/${project.slug}.jpg`,
+    }).catch(() => undefined);
+  }
+
   console.log(
-    `[seed] Seeded ForkPlay X-showcase world (on-chain=${useChain}, mod=${modUser.githubLogin}, projects=5, bounty=500 USDC)`,
+    `[seed] Seeded ForkPlay X-showcase world (on-chain=${useChain}, mod=${modUser.githubLogin}, projects=5, bounty=500 USDC, v2=sandbox/media/social/visual)`,
   );
 }
 

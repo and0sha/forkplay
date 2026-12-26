@@ -1,0 +1,912 @@
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { readFile, realpath } from "node:fs/promises";
+import path from "node:path";
+import { asc, eq, inArray } from "drizzle-orm";
+import {
+  ApiErrorCode,
+  type DiscoveryProjectCard,
+  type VisualSearchResponse,
+  type VisualSearchResult,
+} from "@forkplay/shared";
+import {
+  computeVisualEmbeddingFromBytes,
+  ssrfSafeFetch,
+  VISUAL_EMBEDDING_DIM,
+  VISUAL_EMBEDDING_MODEL,
+  visualCosineSimilarity,
+} from "@forkplay/provenance";
+import { env } from "../config/env.js";
+import {
+  db,
+  projectEmbeddings,
+  projectMedia,
+  projects,
+  projectVisualEmbeddings,
+  sql as pgSql,
+  uploadedAssets,
+  users,
+  type DbExecutor,
+} from "../db/index.js";
+import { AppError } from "../utils/errors.js";
+import {
+  cosineSimilarityVectors,
+  embedCrossModalTextGemini,
+  embedCrossModalTextNeural,
+  embedImageGemini,
+  embedImageNeural,
+  l2NormalizeVector,
+  validateSvgSafety,
+} from "./neural-embeddings.js";
+import { getStorageAdapter, normalizeStorageKey } from "./storage/adapter.js";
+
+const MAX_REMOTE_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_DATA_URL_BYTES = 4 * 1024 * 1024;
+
+let cachedPgvectorSupport: Promise<boolean> | null = null;
+
+export function resetPgvectorSupportCache(): void {
+  cachedPgvectorSupport = null;
+}
+
+export async function hasPgvectorSupport(): Promise<boolean> {
+  if (!cachedPgvectorSupport) {
+    cachedPgvectorSupport = (async () => {
+      try {
+        const rows = await pgSql<Array<{ ext_ok: boolean; col_ok: boolean }>>`
+          SELECT
+            EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') AS ext_ok,
+            EXISTS (
+              SELECT 1
+              FROM information_schema.columns
+              WHERE table_schema = 'public'
+                AND table_name = 'project_visual_embeddings'
+                AND column_name IN ('embedding_pgvec', 'clip_pgvec_768', 'clip_pgvec_512')
+            ) AS col_ok
+        `;
+        return Boolean(rows[0]?.ext_ok && rows[0]?.col_ok);
+      } catch {
+        return false;
+      }
+    })();
+  }
+  return cachedPgvectorSupport;
+}
+
+function findWebPublicRoots(): string[] {
+  const candidates = [
+    path.resolve(process.cwd(), "../../apps/web/public"),
+    path.resolve(process.cwd(), "apps/web/public"),
+    path.resolve(import.meta.dirname, "../../../../apps/web/public"),
+  ];
+  return Array.from(new Set(candidates)).filter((dir) => existsSync(dir));
+}
+
+function inferMimeFromFilename(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  return "application/octet-stream";
+}
+
+function isSvgAsset(url: string, mimeType?: string | null): boolean {
+  return (
+    Boolean(mimeType?.toLowerCase().includes("svg")) || url.trim().toLowerCase().endsWith(".svg")
+  );
+}
+
+function parseImageDataUrl(dataUrl: string): { bytes: Buffer; mimeType: string } {
+  const match = dataUrl.trim().match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match || !match[1] || !match[2]) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      "imageDataUrl must be a valid base64-encoded image data URL",
+    );
+  }
+  const mimeType = match[1].toLowerCase();
+  const bytes = Buffer.from(match[2].replace(/\s+/g, ""), "base64");
+  if (bytes.length === 0 || bytes.length > MAX_DATA_URL_BYTES) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      `Image data URL must decode to 1..${MAX_DATA_URL_BYTES} bytes`,
+    );
+  }
+  return { bytes, mimeType };
+}
+
+export async function resolveImageBytes(input: {
+  imageDataUrl?: string;
+  imageUrl?: string;
+  imageBytes?: Buffer;
+  imageMimeType?: string;
+}): Promise<{ bytes: Buffer; mimeType: string }> {
+  if (input.imageBytes && input.imageBytes.length > 0) {
+    if (input.imageBytes.length > MAX_REMOTE_IMAGE_BYTES) {
+      throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Uploaded image exceeds 10 MB cap");
+    }
+    return {
+      bytes: input.imageBytes,
+      mimeType: input.imageMimeType || "image/png",
+    };
+  }
+
+  if (input.imageDataUrl) {
+    return parseImageDataUrl(input.imageDataUrl);
+  }
+
+  if (!input.imageUrl) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      "Either imageDataUrl, imageUrl, or multipart image file is required",
+    );
+  }
+
+  const trimmedUrl = input.imageUrl.trim();
+
+  // 1. Platform uploaded file (/api/uploads/files/<key>) -> direct StorageAdapter read
+  if (trimmedUrl.startsWith("/api/uploads/files/")) {
+    const rawKey = trimmedUrl.slice("/api/uploads/files/".length);
+    const safeKey = normalizeStorageKey(rawKey);
+    const [assetRow] = await db
+      .select({ scanStatus: uploadedAssets.scanStatus, mimeType: uploadedAssets.mimeType })
+      .from(uploadedAssets)
+      .where(eq(uploadedAssets.storageKey, safeKey))
+      .limit(1);
+
+    if (assetRow && assetRow.scanStatus !== "CLEAN") {
+      throw new AppError(403, ApiErrorCode.UNSAFE_LINK, "Blocked upload cannot be searched");
+    }
+
+    const storage = getStorageAdapter();
+    const obj = await storage.getObjectStream(safeKey);
+    if (!obj) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, "Uploaded image not found");
+    }
+    return {
+      bytes: obj.buffer,
+      mimeType: assetRow?.mimeType || obj.contentType,
+    };
+  }
+
+  // 2. Local static /covers/* or /media/* asset -> canonical containment check in apps/web/public
+  if (trimmedUrl.startsWith("/covers/") || trimmedUrl.startsWith("/media/")) {
+    if (trimmedUrl.includes("..") || trimmedUrl.includes("\\") || trimmedUrl.includes("\0")) {
+      throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Invalid local media path");
+    }
+    const relPath = trimmedUrl.replace(/^\/+/, "");
+    const roots = findWebPublicRoots();
+    for (const root of roots) {
+      const canonicalRoot = await realpath(root);
+      const candidate = path.resolve(canonicalRoot, relPath);
+      const prefix = canonicalRoot.endsWith(path.sep)
+        ? canonicalRoot
+        : `${canonicalRoot}${path.sep}`;
+      if (!candidate.startsWith(prefix) || !existsSync(candidate)) {
+        continue;
+      }
+      const canonicalFile = await realpath(candidate);
+      if (!canonicalFile.startsWith(prefix)) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Path traversal rejected");
+      }
+      const bytes = await readFile(canonicalFile);
+      return {
+        bytes,
+        mimeType: inferMimeFromFilename(canonicalFile),
+      };
+    }
+    throw new AppError(404, ApiErrorCode.NOT_FOUND, `Local media asset not found: ${trimmedUrl}`);
+  }
+
+  // 3. External http(s):// URL -> strict ssrfSafeFetch with 10 MB byte cap & 10s timeout
+  let response;
+  try {
+    response = await ssrfSafeFetch(trimmedUrl, {
+      method: "GET",
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (err) {
+    throw new AppError(
+      400,
+      ApiErrorCode.UNSAFE_LINK,
+      err instanceof Error ? err.message : "Failed to fetch external image safely",
+    );
+  }
+
+  if (!response.ok) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      `External image fetch returned HTTP ${response.status}`,
+    );
+  }
+
+  const contentLength = Number(response.headers.get("content-length") ?? "0");
+  if (contentLength > MAX_REMOTE_IMAGE_BYTES) {
+    throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Remote image exceeds 10 MB size limit");
+  }
+
+  const reader = response.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  if (reader) {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_REMOTE_IMAGE_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          throw new AppError(
+            400,
+            ApiErrorCode.VALIDATION_ERROR,
+            "Remote image stream exceeds 10 MB size limit",
+          );
+        }
+        chunks.push(value);
+      }
+    }
+  } else {
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.length > MAX_REMOTE_IMAGE_BYTES) {
+      throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Remote image exceeds 10 MB cap");
+    }
+    chunks.push(buf);
+  }
+
+  const bytes = Buffer.concat(chunks);
+  const mimeType = response.headers.get("content-type")?.split(";")[0]?.trim() || "image/png";
+  return { bytes, mimeType };
+}
+
+function toDiscoveryCard(
+  project: typeof projects.$inferSelect,
+  creator?: typeof users.$inferSelect,
+): DiscoveryProjectCard {
+  return {
+    id: project.id,
+    slug: project.slug,
+    title: project.title,
+    description: project.description,
+    engine: project.engine,
+    language: project.language,
+    genre: project.genre,
+    discoveryStatus: project.discoveryStatus,
+    listingBondStatus: project.listingBondStatus,
+    discoveryScore: project.discoveryScore,
+    verifiedPlaytimeSeconds: project.verifiedPlaytimeSeconds,
+    activePatronsCount: project.activePatronsCount,
+    totalRaisedUsdc: project.totalRaisedUsdc,
+    githubCommits30d: project.githubCommits30d,
+    ...(creator
+      ? {
+          creator: {
+            id: creator.id,
+            displayName: creator.displayName,
+            githubLogin: creator.githubLogin,
+            avatarUrl: creator.avatarUrl,
+          },
+        }
+      : {}),
+  };
+}
+
+function parseHexRgb(hex: string): [number, number, number] | null {
+  const clean = hex.replace("#", "").trim();
+  if (clean.length !== 6) return null;
+  const r = Number.parseInt(clean.slice(0, 2), 16);
+  const g = Number.parseInt(clean.slice(2, 4), 16);
+  const b = Number.parseInt(clean.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+  return [r, g, b];
+}
+
+function computeMatchedPalette(
+  queryPalette: readonly string[],
+  targetPalette: readonly string[],
+): string[] {
+  if (targetPalette.length === 0) return [];
+  if (queryPalette.length === 0) return targetPalette.slice(0, 3);
+
+  const scored = targetPalette.map((targetHex) => {
+    const tRgb = parseHexRgb(targetHex);
+    if (!tRgb) return { hex: targetHex, dist: 999 };
+    let minDist = 999;
+    for (const qHex of queryPalette) {
+      const qRgb = parseHexRgb(qHex);
+      if (!qRgb) continue;
+      const dist = Math.hypot(tRgb[0] - qRgb[0], tRgb[1] - qRgb[1], tRgb[2] - qRgb[2]);
+      if (dist < minDist) minDist = dist;
+    }
+    return { hex: targetHex, dist: minDist };
+  });
+
+  scored.sort((a, b) => a.dist - b.dist);
+  return scored.slice(0, 4).map((s) => s.hex);
+}
+
+function buildVisualExplanation(params: {
+  similarity: number;
+  matchedPalette: readonly string[];
+  styleTags: readonly string[];
+  pgvectorActive: boolean;
+  model: string;
+  crossModalFused?: boolean;
+}): string {
+  const pct = Math.round(params.similarity * 100);
+  const parts: string[] = [`${pct}% visual match`];
+  if (params.crossModalFused) {
+    parts.push("CLIP/SigLIP image+text");
+  } else if (params.model !== VISUAL_EMBEDDING_MODEL) {
+    parts.push(params.model);
+  }
+  if (params.matchedPalette.length > 0) {
+    parts.push(`Palette ${params.matchedPalette.slice(0, 2).join(", ")}`);
+  }
+  if (params.styleTags.length > 0) {
+    parts.push(`Style: ${params.styleTags.slice(0, 3).join(", ")}`);
+  }
+  if (params.pgvectorActive) {
+    parts.push("pgvector HNSW");
+  }
+  return parts.join(" · ");
+}
+
+function computeQueryTextBoost(
+  query: string | undefined,
+  project: typeof projects.$inferSelect,
+  styleTags: readonly string[],
+): number {
+  if (!query || !query.trim()) return 0;
+  const tokens = query
+    .toLowerCase()
+    .split(/[^a-zа-яё0-9]+/i)
+    .filter((t) => t.length >= 2);
+  if (tokens.length === 0) return 0;
+
+  const haystack = [
+    project.title,
+    project.slug,
+    project.description,
+    project.genre ?? "",
+    project.engine,
+    ...styleTags,
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  let hits = 0;
+  for (const tok of tokens) {
+    if (haystack.includes(tok)) hits += 1;
+  }
+  return Math.min(0.12, (hits / tokens.length) * 0.12);
+}
+
+/**
+ * Raster-first COVER selection:
+ * 1. Raster COVER media (.jpg, .png, .webp)
+ * 2. Raster SCREENSHOT media
+ * 3. Local static /covers/<slug>.{jpg,png,webp}
+ * 4. SVG COVER media (rasterized via pure-Python PIL.ImageDraw when neural-local is active)
+ * 5. SVG SCREENSHOT media
+ */
+export async function resolveProjectPrimaryImage(
+  executor: DbExecutor,
+  project: typeof projects.$inferSelect,
+): Promise<{ mediaId: string | null; imageUrl: string | null }> {
+  const mediaRows = await executor
+    .select()
+    .from(projectMedia)
+    .where(eq(projectMedia.projectId, project.id))
+    .orderBy(asc(projectMedia.sortOrder), asc(projectMedia.createdAt));
+
+  const rasterCover = mediaRows.find((m) => m.kind === "COVER" && !isSvgAsset(m.url, m.mimeType));
+  if (rasterCover) {
+    return { mediaId: rasterCover.id, imageUrl: rasterCover.url };
+  }
+
+  const rasterShot = mediaRows.find(
+    (m) => m.kind === "SCREENSHOT" && !isSvgAsset(m.url, m.mimeType),
+  );
+  if (rasterShot) {
+    return { mediaId: rasterShot.id, imageUrl: rasterShot.url };
+  }
+
+  const roots = findWebPublicRoots();
+  for (const ext of ["jpg", "jpeg", "png", "webp"]) {
+    for (const root of roots) {
+      const candidate = path.resolve(root, "covers", `${project.slug}.${ext}`);
+      if (existsSync(candidate)) {
+        return { mediaId: null, imageUrl: `/covers/${project.slug}.${ext}` };
+      }
+    }
+  }
+
+  const anyCover = mediaRows.find((m) => m.kind === "COVER");
+  if (anyCover) {
+    return { mediaId: anyCover.id, imageUrl: anyCover.url };
+  }
+
+  const anyShot = mediaRows.find((m) => m.kind === "SCREENSHOT");
+  if (anyShot) {
+    return { mediaId: anyShot.id, imageUrl: anyShot.url };
+  }
+
+  return { mediaId: null, imageUrl: null };
+}
+
+interface ComputedVisualPayload {
+  vector: number[];
+  model: string;
+  dim: number;
+  provider: string;
+  modality: "IMAGE" | "TEXT" | "MULTIMODAL";
+  palette: string[];
+  styleTags: string[];
+}
+
+async function computeVisualEmbeddingForProvider(
+  bytes: Buffer,
+  mimeType: string,
+): Promise<ComputedVisualPayload> {
+  validateSvgSafety(bytes, mimeType);
+  const provider = env.VISUAL_EMBEDDING_PROVIDER;
+
+  if (provider === "neural-local") {
+    const res = await embedImageNeural(bytes, mimeType);
+    return {
+      vector: res.vector,
+      model: res.model,
+      dim: res.dim,
+      provider: "neural-local",
+      modality: "IMAGE",
+      palette: res.palette,
+      styleTags: res.styleTags,
+    };
+  }
+
+  if (provider === "gemini" || provider === "gemini-vision") {
+    const res = await embedImageGemini(bytes, mimeType);
+    return {
+      vector: res.vector,
+      model: res.model,
+      dim: res.dim,
+      provider: "gemini",
+      modality: "IMAGE",
+      palette: res.palette,
+      styleTags: res.styleTags,
+    };
+  }
+
+  if (provider === "openai-vision") {
+    const apiKey = env.EMBEDDING_API_KEY.trim();
+    if (!apiKey) {
+      throw new AppError(
+        501,
+        ApiErrorCode.NOT_CONFIGURED,
+        "openai-vision requires EMBEDDING_API_KEY to be configured",
+      );
+    }
+  }
+
+  const local = computeVisualEmbeddingFromBytes(bytes, mimeType);
+  return {
+    vector: local.vector,
+    model: VISUAL_EMBEDDING_MODEL,
+    dim: VISUAL_EMBEDDING_DIM,
+    provider: "local-grid",
+    modality: "IMAGE",
+    palette: local.palette,
+    styleTags: local.styleTags,
+  };
+}
+
+async function computeCrossModalTextIfAvailable(
+  text: string,
+  visualProvider: string,
+): Promise<{ vector: number[]; model: string; dim: number } | null> {
+  if (visualProvider === "neural-local") {
+    const res = await embedCrossModalTextNeural(text);
+    return { vector: res.vector, model: res.model, dim: res.dim };
+  }
+  if (visualProvider === "gemini" || visualProvider === "gemini-vision") {
+    const res = await embedCrossModalTextGemini(text);
+    return { vector: res.vector, model: res.model, dim: res.dim };
+  }
+  return null;
+}
+
+async function syncVisualPgvectorColumn(
+  projectId: string,
+  vector: readonly number[],
+): Promise<void> {
+  if (!(await hasPgvectorSupport())) return;
+  const vecLiteral = `[${vector.join(",")}]`;
+  const dim = vector.length;
+
+  try {
+    if (dim === 64) {
+      await pgSql`
+        UPDATE project_visual_embeddings
+        SET embedding_pgvec = ${vecLiteral}::vector
+        WHERE project_id = ${projectId}::uuid
+      `;
+    } else if (dim === 512) {
+      await pgSql`
+        UPDATE project_visual_embeddings
+        SET clip_pgvec_512 = ${vecLiteral}::vector
+        WHERE project_id = ${projectId}::uuid
+      `;
+    } else if (dim === 768) {
+      await pgSql`
+        UPDATE project_visual_embeddings
+        SET clip_pgvec_768 = ${vecLiteral}::vector
+        WHERE project_id = ${projectId}::uuid
+      `;
+    }
+  } catch {
+    // Non-fatal if column isn't present in an older migration state
+  }
+}
+
+export async function upsertProjectVisualEmbedding(
+  executor: DbExecutor,
+  projectId: string,
+  override?: {
+    mediaId?: string | null;
+    imageUrl?: string;
+    imageDataUrl?: string;
+    bytes?: Buffer;
+    mimeType?: string;
+  },
+): Promise<typeof projectVisualEmbeddings.$inferSelect | null> {
+  const [project] = await executor
+    .select()
+    .from(projects)
+    .where(eq(projects.id, projectId))
+    .limit(1);
+
+  if (!project) return null;
+
+  let mediaId: string | null = override?.mediaId ?? null;
+  let bytes: Buffer | null = override?.bytes ?? null;
+  let mimeType = override?.mimeType ?? "image/jpeg";
+
+  if (!bytes) {
+    if (override?.imageDataUrl || override?.imageUrl) {
+      const resolved = await resolveImageBytes({
+        imageDataUrl: override.imageDataUrl,
+        imageUrl: override.imageUrl,
+      });
+      bytes = resolved.bytes;
+      mimeType = resolved.mimeType;
+    } else {
+      const primary = await resolveProjectPrimaryImage(executor, project);
+      mediaId = primary.mediaId;
+      if (!primary.imageUrl) {
+        return null;
+      }
+      const resolved = await resolveImageBytes({ imageUrl: primary.imageUrl });
+      bytes = resolved.bytes;
+      mimeType = resolved.mimeType;
+    }
+  }
+
+  const emb = await computeVisualEmbeddingForProvider(bytes, mimeType);
+  let clipTextAlignmentScore = 0;
+
+  if (emb.provider === "neural-local" || emb.provider === "gemini") {
+    try {
+      const [embRow] = await executor
+        .select({
+          clipModel: projectEmbeddings.clipModel,
+          clipTextVector: projectEmbeddings.clipTextVector,
+        })
+        .from(projectEmbeddings)
+        .where(eq(projectEmbeddings.projectId, project.id))
+        .limit(1);
+
+      if (
+        embRow?.clipTextVector &&
+        embRow.clipModel === emb.model &&
+        embRow.clipTextVector.length === emb.dim
+      ) {
+        clipTextAlignmentScore = Math.max(
+          0,
+          cosineSimilarityVectors(emb.vector, embRow.clipTextVector),
+        );
+      } else {
+        const clipSummary = [project.title, project.genre ?? "", project.description.slice(0, 200)]
+          .filter(Boolean)
+          .join(" ");
+        const clipRes = await computeCrossModalTextIfAvailable(
+          clipSummary,
+          env.VISUAL_EMBEDDING_PROVIDER,
+        );
+        if (clipRes && clipRes.dim === emb.dim) {
+          clipTextAlignmentScore = Math.max(0, cosineSimilarityVectors(emb.vector, clipRes.vector));
+        }
+      }
+    } catch {
+      clipTextAlignmentScore = 0;
+    }
+  }
+
+  const contentHash = createHash("sha256")
+    .update(
+      JSON.stringify({
+        provider: emb.provider,
+        model: emb.model,
+        dim: emb.dim,
+        vector: emb.vector,
+      }),
+    )
+    .digest("hex");
+
+  const [upserted] = await executor
+    .insert(projectVisualEmbeddings)
+    .values({
+      projectId: project.id,
+      mediaId,
+      embeddingModel: emb.model,
+      embeddingDim: emb.dim,
+      embeddingVector: emb.vector,
+      provider: emb.provider,
+      modality: emb.modality,
+      clipTextAlignmentScore,
+      paletteJson: emb.palette,
+      styleTagsJson: emb.styleTags,
+      contentHash,
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: projectVisualEmbeddings.projectId,
+      set: {
+        mediaId,
+        embeddingModel: emb.model,
+        embeddingDim: emb.dim,
+        embeddingVector: emb.vector,
+        provider: emb.provider,
+        modality: emb.modality,
+        clipTextAlignmentScore,
+        paletteJson: emb.palette,
+        styleTagsJson: emb.styleTags,
+        contentHash,
+        updatedAt: new Date(),
+      },
+    })
+    .returning();
+
+  await syncVisualPgvectorColumn(project.id, emb.vector);
+
+  return upserted ?? null;
+}
+
+export async function visualSearchProjects(params: {
+  imageDataUrl?: string;
+  imageUrl?: string;
+  imageBytes?: Buffer;
+  imageMimeType?: string;
+  query?: string;
+  limit?: number;
+}): Promise<VisualSearchResponse> {
+  const limit = Math.max(1, Math.min(24, params.limit ?? 12));
+  const resolved = await resolveImageBytes({
+    imageDataUrl: params.imageDataUrl,
+    imageUrl: params.imageUrl,
+    imageBytes: params.imageBytes,
+    imageMimeType: params.imageMimeType,
+  });
+
+  const queryEmb = await computeVisualEmbeddingForProvider(resolved.bytes, resolved.mimeType);
+  let queryVector = queryEmb.vector;
+  let crossModalFused = false;
+
+  if (
+    params.query?.trim() &&
+    (queryEmb.provider === "neural-local" || queryEmb.provider === "gemini")
+  ) {
+    const clipText = await computeCrossModalTextIfAvailable(
+      params.query.trim(),
+      env.VISUAL_EMBEDDING_PROVIDER,
+    );
+    if (clipText && clipText.vector.length === queryEmb.vector.length) {
+      queryVector = l2NormalizeVector(
+        queryEmb.vector.map((v, idx) => 0.75 * v + 0.25 * (clipText.vector[idx] ?? 0)),
+      );
+      crossModalFused = true;
+    }
+  }
+
+  const pgvectorActive = await hasPgvectorSupport();
+
+  const publicRows = await db
+    .select({
+      project: projects,
+      creator: users,
+      visual: projectVisualEmbeddings,
+    })
+    .from(projects)
+    .innerJoin(users, eq(projects.creatorId, users.id))
+    .leftJoin(projectVisualEmbeddings, eq(projects.id, projectVisualEmbeddings.projectId))
+    .where(eq(projects.discoveryStatus, "PUBLIC"))
+    .limit(500);
+
+  if (publicRows.length === 0) {
+    return {
+      provider: queryEmb.provider,
+      pgvectorActive,
+      queryPalette: queryEmb.palette,
+      results: [],
+    };
+  }
+
+  // Lazily index PUBLIC projects that are missing visual embeddings or stored in a different model/dim
+  for (const row of publicRows) {
+    const incompatible =
+      !row.visual ||
+      row.visual.embeddingModel !== queryEmb.model ||
+      row.visual.embeddingDim !== queryEmb.dim;
+    if (incompatible) {
+      try {
+        const created = await upsertProjectVisualEmbedding(db, row.project.id);
+        if (created) {
+          row.visual = created;
+        }
+      } catch {
+        // Non-fatal if project has no local image yet or fails decoding
+      }
+    }
+  }
+
+  const publicIds = publicRows.map((r) => r.project.id);
+  const mediaRows =
+    publicIds.length > 0
+      ? await db
+          .select()
+          .from(projectMedia)
+          .where(inArray(projectMedia.projectId, publicIds))
+          .orderBy(asc(projectMedia.sortOrder), asc(projectMedia.createdAt))
+      : [];
+
+  const primaryMediaUrlByProjectId = new Map<string, string>();
+  for (const m of mediaRows) {
+    if (
+      !primaryMediaUrlByProjectId.has(m.projectId) &&
+      (m.kind === "COVER" || m.kind === "SCREENSHOT") &&
+      !isSvgAsset(m.url, m.mimeType)
+    ) {
+      primaryMediaUrlByProjectId.set(m.projectId, m.url);
+    }
+  }
+  const webPublicRoots = findWebPublicRoots();
+  for (const row of publicRows) {
+    if (!primaryMediaUrlByProjectId.has(row.project.id)) {
+      for (const ext of ["jpg", "jpeg", "png", "webp"]) {
+        const hasCover = webPublicRoots.some((root) =>
+          existsSync(path.resolve(root, "covers", `${row.project.slug}.${ext}`)),
+        );
+        if (hasCover) {
+          primaryMediaUrlByProjectId.set(row.project.id, `/covers/${row.project.slug}.${ext}`);
+          break;
+        }
+      }
+    }
+  }
+  for (const m of mediaRows) {
+    if (
+      !primaryMediaUrlByProjectId.has(m.projectId) &&
+      (m.kind === "COVER" || m.kind === "SCREENSHOT")
+    ) {
+      primaryMediaUrlByProjectId.set(m.projectId, m.url);
+    }
+  }
+
+  const hnswSimByProjectId = new Map<string, number>();
+  if (pgvectorActive) {
+    try {
+      const vecLiteral = `[${queryVector.join(",")}]`;
+      const topK = Math.max(limit * 3, 50);
+      const vecRows =
+        queryEmb.dim === 768
+          ? await pgSql<Array<{ project_id: string; sim: number }>>`
+              SELECT
+                pve.project_id,
+                GREATEST(0, LEAST(1, 1 - (pve.clip_pgvec_768 <=> ${vecLiteral}::vector))) AS sim
+              FROM project_visual_embeddings pve
+              JOIN projects p ON p.id = pve.project_id
+              WHERE p.discovery_status = 'PUBLIC'
+                AND pve.clip_pgvec_768 IS NOT NULL
+              ORDER BY pve.clip_pgvec_768 <=> ${vecLiteral}::vector ASC
+              LIMIT ${topK}
+            `
+          : queryEmb.dim === 512
+            ? await pgSql<Array<{ project_id: string; sim: number }>>`
+                SELECT
+                  pve.project_id,
+                  GREATEST(0, LEAST(1, 1 - (pve.clip_pgvec_512 <=> ${vecLiteral}::vector))) AS sim
+                FROM project_visual_embeddings pve
+                JOIN projects p ON p.id = pve.project_id
+                WHERE p.discovery_status = 'PUBLIC'
+                  AND pve.clip_pgvec_512 IS NOT NULL
+                ORDER BY pve.clip_pgvec_512 <=> ${vecLiteral}::vector ASC
+                LIMIT ${topK}
+              `
+            : queryEmb.dim === 64
+              ? await pgSql<Array<{ project_id: string; sim: number }>>`
+                  SELECT
+                    pve.project_id,
+                    GREATEST(0, LEAST(1, 1 - (pve.embedding_pgvec <=> ${vecLiteral}::vector))) AS sim
+                  FROM project_visual_embeddings pve
+                  JOIN projects p ON p.id = pve.project_id
+                  WHERE p.discovery_status = 'PUBLIC'
+                    AND pve.embedding_pgvec IS NOT NULL
+                  ORDER BY pve.embedding_pgvec <=> ${vecLiteral}::vector ASC
+                  LIMIT ${topK}
+                `
+              : [];
+
+      for (const vr of vecRows) {
+        hnswSimByProjectId.set(vr.project_id, Number(vr.sim));
+      }
+    } catch {
+      // Fallback cleanly to TypeScript cosine similarity
+    }
+  }
+
+  const scoredResults: VisualSearchResult[] = [];
+  for (const row of publicRows) {
+    if (!row.visual) continue;
+    if (row.visual.embeddingModel !== queryEmb.model || row.visual.embeddingDim !== queryEmb.dim) {
+      continue;
+    }
+
+    const baseSim =
+      pgvectorActive && hnswSimByProjectId.has(row.project.id)
+        ? hnswSimByProjectId.get(row.project.id)!
+        : queryEmb.dim === 64
+          ? visualCosineSimilarity(queryVector, row.visual.embeddingVector)
+          : Math.max(0, cosineSimilarityVectors(queryVector, row.visual.embeddingVector));
+
+    const textBoost = crossModalFused
+      ? 0
+      : computeQueryTextBoost(params.query, row.project, row.visual.styleTagsJson);
+    const visualSimilarity = Math.max(0, Math.min(1, Number((baseSim + textBoost).toFixed(4))));
+    const matchedPalette = computeMatchedPalette(queryEmb.palette, row.visual.paletteJson);
+
+    scoredResults.push({
+      project: toDiscoveryCard(row.project, row.creator),
+      visualSimilarity,
+      matchedPalette,
+      matchedMediaUrl: primaryMediaUrlByProjectId.get(row.project.id) ?? null,
+      explanation: buildVisualExplanation({
+        similarity: visualSimilarity,
+        matchedPalette,
+        styleTags: row.visual.styleTagsJson,
+        pgvectorActive: pgvectorActive && hnswSimByProjectId.has(row.project.id),
+        model: queryEmb.model,
+        crossModalFused,
+      }),
+    });
+  }
+
+  scoredResults.sort((a, b) => {
+    if (b.visualSimilarity !== a.visualSimilarity) {
+      return b.visualSimilarity - a.visualSimilarity;
+    }
+    return b.project.discoveryScore - a.project.discoveryScore;
+  });
+
+  return {
+    provider: queryEmb.provider,
+    pgvectorActive,
+    queryPalette: queryEmb.palette,
+    results: scoredResults.slice(0, limit),
+  };
+}

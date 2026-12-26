@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540">
+  <defs>
+    <linearGradient id="reefBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#073b4c"/>
+      <stop offset="55%" stop-color="#0a6c74"/>
+      <stop offset="100%" stop-color="#05212d"/>
+    </linearGradient>
+    <radialGradient id="causticGlow" cx="50%" cy="22%" r="60%">
+      <stop offset="0%" stop-color="#7ef9e8" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#073b4c" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="960" height="540" fill="url(#reefBg)"/>
+  <rect width="960" height="540" fill="url(#causticGlow)"/>
+  <g stroke="#8cfcf0" stroke-opacity="0.22" stroke-width="2" fill="none">
+    <path d="M0 95 Q160 55 320 100 T640 90 T960 110"/>
+    <path d="M0 155 Q190 120 380 165 T760 140 T960 165"/>
+    <path d="M0 215 Q210 185 420 225 T840 205 T960 220"/>
+  </g>
+  <g fill="#ff6b4a" opacity="0.9">
+    <path d="M80 540 L105 385 Q125 355 142 390 L165 540 Z"/>
+    <path d="M140 540 L175 425 Q195 395 215 430 L240 540 Z" fill="#ff9f68"/>
+    <path d="M740 540 L768 395 Q792 355 815 400 L840 540 Z" fill="#ff5500"/>
+    <path d="M820 540 L845 435 Q865 405 882 435 L910 540 Z" fill="#ffd166"/>
+  </g>
+  <circle cx="480" cy="255" r="78" fill="none" stroke="#9bf6ff" stroke-opacity="0.35" stroke-width="3" stroke-dasharray="10 8"/>
+  <g transform="translate(450,245)">
+    <ellipse cx="0" cy="0" rx="44" ry="28" fill="#1dd3b0" stroke="#affc41" stroke-width="3"/>
+    <circle cx="48" cy="-4" r="14" fill="#1dd3b0"/>
+    <circle cx="53" cy="-7" r="3.5" fill="#112418"/>
+    <path d="M-12 -25 L-34 -52 L-4 -32 Z" fill="#086375"/>
+    <path d="M-10 25 L-30 50 L-2 31 Z" fill="#086375"/>
+  </g>
+  <circle cx="660" cy="235" r="12" fill="#e0fbfc"/>
+  <circle cx="660" cy="235" r="22" fill="none" stroke="#7ef9e8" stroke-opacity="0.6" stroke-width="2"/>
+  <circle cx="310" cy="300" r="10" fill="#ffd166"/>
+  <g fill="#caf0f8" opacity="0.75">
+    <ellipse cx="265" cy="185" rx="12" ry="6"/>
+    <ellipse cx="295" cy="202" rx="10" ry="5"/>
+    <ellipse cx="695" cy="150" rx="14" ry="7"/>
+  </g>
+  <rect x="24" y="22" width="210" height="32" rx="6" fill="#112418" fill-opacity="0.78" stroke="#7ef9e8" stroke-opacity="0.5"/>
+  <text x="38" y="43" fill="#d4e8da" font-family="monospace" font-size="14" font-weight="bold">CORAL DRIFT // REEF SIM</text>
+</svg>

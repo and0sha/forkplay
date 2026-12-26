@@ -5,3 +5,5 @@ export * from "./github.js";
 export * from "./license-generator.js";
 export * from "./semantic.js";
 export * from "./recommendations.js";
+export * from "./visual.js";
+export * from "./fork-diff.js";
