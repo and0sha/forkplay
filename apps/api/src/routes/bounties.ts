@@ -30,7 +30,6 @@ import { requireAuth, toUserSummary } from "../services/auth/session.js";
 import {
   contractAddresses,
   executeSetPrSubmittedLock,
-  getDeployerAccount,
   recordIndexedEventTx,
   signBountyCreationApproval,
   verifyTxEvent,
@@ -143,12 +142,30 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
 
     let verifiedFund: Awaited<ReturnType<typeof verifyTxEvent>> | null = null;
     if (body.txHash) {
+      if (!user.walletAddress) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Authenticated account must have a linked walletAddress when attaching a funding txHash",
+        );
+      }
       verifiedFund = await verifyTxEvent({
         txHash: body.txHash as `0x${string}`,
         contractAddress: contractAddresses.bountyEscrow,
         abi: bountyEscrowAbi,
         expectedEventName: "BountyFunded",
       });
+      const eventContributor =
+        typeof verifiedFund.args.contributor === "string"
+          ? verifiedFund.args.contributor.toLowerCase()
+          : null;
+      if (!eventContributor || eventContributor !== user.walletAddress.toLowerCase()) {
+        throw new AppError(
+          403,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "BountyFunded txHash contributor does not match authenticated wallet address",
+        );
+      }
     }
 
     const initialAmount =
@@ -229,14 +246,14 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
       return bounty;
     });
 
-    const creatorAddr = (user.walletAddress ?? getDeployerAccount().address) as Address;
-    const bountyCreationSig = !verifiedFund
-      ? await signBountyCreationApproval({
-          bountyId: onChainBountyId,
-          creator: creatorAddr,
-          deadline: BigInt(Math.floor(deadlineDate.getTime() / 1000)),
-        })
-      : null;
+    const bountyCreationSig =
+      !verifiedFund && user.walletAddress
+        ? await signBountyCreationApproval({
+            bountyId: onChainBountyId,
+            creator: user.walletAddress as Address,
+            deadline: BigInt(Math.floor(deadlineDate.getTime() / 1000)),
+          })
+        : null;
 
     return reply.status(201).send({
       bounty: created,
@@ -253,6 +270,13 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
     if (!bounty) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Bounty not found");
     }
+    if (bounty.creatorId !== user.id && !user.isModerator) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "Only the bounty creator or a moderator can request a creation signature",
+      );
+    }
     if (bounty.status !== "OPEN") {
       throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Bounty is not open");
     }
@@ -266,9 +290,14 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
       .where(eq(users.id, bounty.creatorId))
       .limit(1);
 
-    const creatorAddr = (creator?.walletAddress ??
-      user.walletAddress ??
-      getDeployerAccount().address) as Address;
+    if (!creator?.walletAddress) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Bounty creator must have a linked walletAddress to sign on-chain creation",
+      );
+    }
+    const creatorAddr = creator.walletAddress as Address;
 
     const onChainBountyId = (bounty.onChainBountyId ??
       computeOnChainBountyId(
@@ -338,6 +367,14 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
     const { id } = request.params as { id: string };
     const body = ContributeBountyRequestSchema.parse(request.body);
 
+    if (!user.walletAddress) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Authenticated account must have a linked walletAddress to contribute to bounties",
+      );
+    }
+
     const [bounty] = await db.select().from(bounties).where(eq(bounties.id, id)).limit(1);
 
     if (!bounty) {
@@ -368,16 +405,24 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
+    const eventContributor =
+      typeof verified.args.contributor === "string"
+        ? verified.args.contributor.toLowerCase()
+        : null;
+    if (!eventContributor || eventContributor !== user.walletAddress.toLowerCase()) {
+      throw new AppError(
+        403,
+        ApiErrorCode.CHAIN_TX_INVALID,
+        "BountyFunded txHash contributor does not match authenticated wallet address",
+      );
+    }
+
     const amountUsdc =
       typeof verified.args.amount === "string"
         ? formatBaseUnitsToUsdc(BigInt(verified.args.amount))
         : body.amountUsdc;
 
-    const contributorWallet = (
-      (typeof verified.args.contributor === "string"
-        ? verified.args.contributor
-        : user.walletAddress) ?? "0x0000000000000000000000000000000000000001"
-    ).toLowerCase();
+    const contributorWallet = eventContributor;
 
     const result = await db.transaction(async (tx) => {
       const dedup = await recordIndexedEventTx(tx, {
@@ -537,6 +582,13 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
 
     // When GitHub token is configured, verify PR authorship & repo ownership directly on GitHub
     const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
+    if (env.NODE_ENV === "production" && !octokit.isLive) {
+      throw new AppError(
+        501,
+        ApiErrorCode.NOT_CONFIGURED,
+        "GITHUB_TOKEN is required in production to verify bounty PR authorship",
+      );
+    }
     let initialCiStatus: "PENDING" | "PASSING" | "FAILING" = "PENDING";
     if (octokit.isLive) {
       const prInfo = await octokit.getPullRequest(

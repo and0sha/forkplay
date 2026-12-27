@@ -6,22 +6,18 @@ import {
   type SandboxRuntimeType,
   UpsertSandboxBuildRequestSchema,
 } from "@forkplay/shared";
-import {
-  db,
-  projectSandboxBuilds,
-  uploadedAssets,
-  type projects,
-  type users,
-} from "../db/index.js";
+import { db, projectSandboxBuilds, uploadedAssets, users, type projects } from "../db/index.js";
 import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import {
   buildSandboxCspHeader,
+  createSandboxPreviewToken,
   extractZipEntriesSafe,
   getBuiltinShowcaseSandboxBuild,
   injectForkPlayBridge,
   normalizeSandboxAssetPath,
   readSandboxBundleBuffer,
   resolveSandboxAssetContentType,
+  verifySandboxPreviewToken,
 } from "../services/sandbox-builds.js";
 import { AppError } from "../utils/errors.js";
 import { getProjectBySlugOrThrow } from "./helpers.js";
@@ -52,6 +48,54 @@ function assertSandboxProjectAccessible(
       throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${project.slug}" not found`);
     }
   }
+}
+
+async function assertSandboxServeAccessible(
+  project: typeof projects.$inferSelect,
+  request: FastifyRequest,
+): Promise<string | undefined> {
+  if (project.discoveryStatus === "FROZEN" || project.discoveryStatus === "BANNED") {
+    throw new AppError(
+      403,
+      ApiErrorCode.PROJECT_FROZEN,
+      `Sandbox blocked: project is ${project.discoveryStatus}`,
+    );
+  }
+  if (project.discoveryStatus === "SUSPECTED_PARASITE") {
+    throw new AppError(
+      403,
+      ApiErrorCode.PARASITE_DETECTED,
+      "Sandbox blocked: project is under provenance review",
+    );
+  }
+  if (project.discoveryStatus === "PUBLIC") {
+    return undefined;
+  }
+
+  // Non-PUBLIC sandbox serving NEVER honors ambient forkplay_session cookies;
+  // it requires a short-lived project/slug-scoped previewToken issued via authenticated API.
+  const rawToken = (request.query as { previewToken?: unknown } | undefined)?.previewToken;
+  const previewToken = typeof rawToken === "string" ? rawToken.trim() : "";
+  if (!previewToken) {
+    throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${project.slug}" not found`);
+  }
+
+  const verified = verifySandboxPreviewToken(previewToken, project.id, project.slug);
+  if (!verified) {
+    throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${project.slug}" not found`);
+  }
+
+  const [tokenOwner] = await db
+    .select({ id: users.id, isModerator: users.isModerator })
+    .from(users)
+    .where(eq(users.id, verified.sub))
+    .limit(1);
+
+  if (!tokenOwner || (tokenOwner.id !== project.creatorId && !tokenOwner.isModerator)) {
+    throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${project.slug}" not found`);
+  }
+
+  return previewToken;
 }
 
 function resolveRequestOrigin(request: FastifyRequest): string | undefined {
@@ -122,14 +166,21 @@ async function resolveSandboxBuildForProject(
   return null;
 }
 
-function toSandboxBuildInfo(slug: string, build: ResolvedSandboxBuild): SandboxBuildInfo {
+function toSandboxBuildInfo(
+  slug: string,
+  build: ResolvedSandboxBuild,
+  previewToken?: string,
+): SandboxBuildInfo {
+  const baseLaunchUrl = `/api/sandbox/${encodeURIComponent(slug)}/index.html`;
   return {
     id: build.id,
     projectId: build.projectId,
     projectSlug: slug,
     runtimeType: build.runtimeType,
     entryFile: build.entryFile,
-    launchUrl: `/api/sandbox/${encodeURIComponent(slug)}/index.html`,
+    launchUrl: previewToken
+      ? `${baseLaunchUrl}?previewToken=${encodeURIComponent(previewToken)}`
+      : baseLaunchUrl,
     cspMode: build.runtimeType === "PYTHON_PYODIDE" ? "pyodide-wasm" : "strict-opaque",
     sdkVersion: build.sdkVersion,
     allowPointerLock: build.allowPointerLock,
@@ -140,21 +191,30 @@ function toSandboxBuildInfo(slug: string, build: ResolvedSandboxBuild): SandboxB
 
 export async function sandboxRoutes(app: FastifyInstance): Promise<void> {
   // Scoped plugin for /api/sandbox/:slug/* so onSend runs AFTER @fastify/helmet
-  // and ensures X-Frame-Options is removed and Cross-Origin-Resource-Policy: cross-origin is preserved.
+  // and ensures X-Frame-Options/Set-Cookie are removed, Vary: Origin is set, and CORP: cross-origin is preserved.
   await app.register(async (sandboxScope) => {
     sandboxScope.addHook("onSend", async (_request, reply, payload) => {
       reply.removeHeader("X-Frame-Options");
       reply.removeHeader("x-frame-options");
+      reply.removeHeader("Set-Cookie");
+      reply.removeHeader("set-cookie");
       reply.header("Cross-Origin-Resource-Policy", "cross-origin");
       reply.header("X-Content-Type-Options", "nosniff");
+      const existingVary = reply.getHeader("vary");
+      if (typeof existingVary === "string" && existingVary.trim().length > 0) {
+        if (!existingVary.toLowerCase().includes("origin")) {
+          reply.header("Vary", `${existingVary}, Origin`);
+        }
+      } else {
+        reply.header("Vary", "Origin");
+      }
       return payload;
     });
 
     sandboxScope.get("/api/sandbox/:slug/index.html", async (request, reply) => {
-      const caller = await optionalAuth(request);
       const { slug } = request.params as { slug: string };
       const project = await getProjectBySlugOrThrow(slug);
-      assertSandboxProjectAccessible(project, caller);
+      const previewToken = await assertSandboxServeAccessible(project, request);
 
       const build = await resolveSandboxBuildForProject(project);
       if (!build) {
@@ -185,11 +245,17 @@ export async function sandboxRoutes(app: FastifyInstance): Promise<void> {
         throw new AppError(404, ApiErrorCode.NOT_FOUND, "Sandbox entry HTML not found");
       }
 
-      const htmlWithBridge = injectForkPlayBridge(rawHtml, project.slug, build.sdkVersion);
+      const htmlWithBridge = injectForkPlayBridge(
+        rawHtml,
+        project.slug,
+        build.sdkVersion,
+        previewToken,
+      );
       const csp = buildSandboxCspHeader({
         slug: project.slug,
         runtimeType: build.runtimeType,
         requestOrigin: resolveRequestOrigin(request),
+        allowPointerLock: build.allowPointerLock,
       });
 
       reply.header("Content-Type", "text/html; charset=utf-8");
@@ -199,10 +265,9 @@ export async function sandboxRoutes(app: FastifyInstance): Promise<void> {
     });
 
     sandboxScope.get("/api/sandbox/:slug/assets/*", async (request, reply) => {
-      const caller = await optionalAuth(request);
       const params = request.params as { slug: string; "*": string };
       const project = await getProjectBySlugOrThrow(params.slug);
-      assertSandboxProjectAccessible(project, caller);
+      await assertSandboxServeAccessible(project, request);
 
       const assetPath = normalizeSandboxAssetPath(params["*"] ?? "");
 
@@ -232,6 +297,7 @@ export async function sandboxRoutes(app: FastifyInstance): Promise<void> {
         slug: project.slug,
         runtimeType: build.runtimeType,
         requestOrigin: resolveRequestOrigin(request),
+        allowPointerLock: build.allowPointerLock,
       });
 
       reply.header("Content-Type", resolveSandboxAssetContentType(assetPath));
@@ -248,8 +314,16 @@ export async function sandboxRoutes(app: FastifyInstance): Promise<void> {
     assertSandboxProjectAccessible(project, caller);
 
     const build = await resolveSandboxBuildForProject(project);
+    const previewToken =
+      build && project.discoveryStatus !== "PUBLIC" && caller
+        ? createSandboxPreviewToken({
+            projectId: project.id,
+            slug: project.slug,
+            userId: caller.id,
+          })
+        : undefined;
     return {
-      sandbox: build ? toSandboxBuildInfo(project.slug, build) : null,
+      sandbox: build ? toSandboxBuildInfo(project.slug, build, previewToken) : null,
     };
   });
 
@@ -370,11 +444,24 @@ export async function sandboxRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to save sandbox build");
     }
 
+    const previewToken =
+      project.discoveryStatus !== "PUBLIC"
+        ? createSandboxPreviewToken({
+            projectId: project.id,
+            slug: project.slug,
+            userId: user.id,
+          })
+        : undefined;
+
     return {
-      sandbox: toSandboxBuildInfo(project.slug, {
-        ...upserted,
-        filesJson: upserted.filesJson ?? {},
-      }),
+      sandbox: toSandboxBuildInfo(
+        project.slug,
+        {
+          ...upserted,
+          filesJson: upserted.filesJson ?? {},
+        },
+        previewToken,
+      ),
     };
   });
 }

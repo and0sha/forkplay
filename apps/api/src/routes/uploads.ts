@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { eq } from "drizzle-orm";
+import { and, eq, gt, inArray } from "drizzle-orm";
 import {
   ApiErrorCode,
   DirectUploadJsonRequestSchema,
@@ -8,8 +8,15 @@ import {
   type UploadPurpose,
 } from "@forkplay/shared";
 import { env } from "../config/env.js";
-import { db, projects, uploadedAssets } from "../db/index.js";
-import { requireAuth } from "../services/auth/session.js";
+import {
+  db,
+  projects,
+  projectTiers,
+  releaseAssets,
+  subscriptions,
+  uploadedAssets,
+} from "../db/index.js";
+import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import {
   buildStorageKey,
   getStorageAdapter,
@@ -18,6 +25,7 @@ import {
 } from "../services/storage/adapter.js";
 import { defaultMalwareScanner, isDangerousFilename } from "../services/storage/scanner.js";
 import { AppError } from "../utils/errors.js";
+import { verifyReleaseAccessToken } from "./releases.js";
 
 const INLINE_SAFE_MEDIA_MIMES = new Set([
   "image/png",
@@ -274,6 +282,10 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
 
     const [assetRecord] = await db
       .select({
+        id: uploadedAssets.id,
+        projectId: uploadedAssets.projectId,
+        uploaderId: uploadedAssets.uploaderId,
+        publicUrl: uploadedAssets.publicUrl,
         scanStatus: uploadedAssets.scanStatus,
         originalFilename: uploadedAssets.originalFilename,
         mimeType: uploadedAssets.mimeType,
@@ -282,12 +294,143 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
       .where(eq(uploadedAssets.storageKey, safeKey))
       .limit(1);
 
-    if (assetRecord && assetRecord.scanStatus !== "CLEAN") {
+    if (!assetRecord || assetRecord.scanStatus !== "CLEAN") {
       throw new AppError(
         403,
         ApiErrorCode.UNSAFE_LINK,
-        "Access to unscanned or blocked upload is forbidden",
+        "Access to unscanned, missing, or blocked upload is forbidden",
       );
+    }
+
+    const fileRouteUrl = `/api/uploads/files/${safeKey}`;
+    const candidateUrls =
+      assetRecord.publicUrl && assetRecord.publicUrl !== fileRouteUrl
+        ? [fileRouteUrl, assetRecord.publicUrl]
+        : [fileRouteUrl];
+
+    const linkedReleases = await db
+      .select()
+      .from(releaseAssets)
+      .where(inArray(releaseAssets.url, candidateUrls));
+
+    if (linkedReleases.some((r) => r.trustTier === "BLOCKED")) {
+      throw new AppError(403, ApiErrorCode.UNSAFE_LINK, "Release asset is blocked");
+    }
+
+    const projectIds = Array.from(
+      new Set(
+        [assetRecord.projectId, ...linkedReleases.map((r) => r.projectId)].filter(
+          (id): id is string => Boolean(id),
+        ),
+      ),
+    );
+
+    const linkedProjects =
+      projectIds.length > 0
+        ? await db.select().from(projects).where(inArray(projects.id, projectIds))
+        : [];
+    const projectById = new Map(linkedProjects.map((p) => [p.id, p]));
+
+    const gatedReleases = linkedReleases.filter((r) => r.isGated && r.unlockStatus === "GATED");
+    const hasRestrictedProjectStatus = linkedProjects.some((p) => p.discoveryStatus !== "PUBLIC");
+
+    const caller =
+      hasRestrictedProjectStatus || gatedReleases.length > 0 ? await optionalAuth(request) : null;
+
+    let isPrivateOrGated = false;
+
+    for (const proj of linkedProjects) {
+      if (proj.discoveryStatus === "FROZEN" || proj.discoveryStatus === "BANNED") {
+        throw new AppError(
+          403,
+          ApiErrorCode.PROJECT_FROZEN,
+          `Upload access blocked: project is ${proj.discoveryStatus}`,
+        );
+      }
+      if (proj.discoveryStatus === "SUSPECTED_PARASITE") {
+        throw new AppError(
+          403,
+          ApiErrorCode.PARASITE_DETECTED,
+          "Upload access blocked: project is under provenance review",
+        );
+      }
+      if (proj.discoveryStatus !== "PUBLIC") {
+        isPrivateOrGated = true;
+        const isCreatorOrMod = Boolean(
+          caller && (caller.id === proj.creatorId || caller.isModerator),
+        );
+        if (!isCreatorOrMod) {
+          throw new AppError(
+            403,
+            ApiErrorCode.FORBIDDEN,
+            "Access to non-public project upload is restricted to the creator or moderator",
+          );
+        }
+      }
+    }
+
+    if (gatedReleases.length > 0) {
+      isPrivateOrGated = true;
+      const queryToken = (request.query as { token?: unknown } | undefined)?.token;
+      const headerToken = request.headers["x-release-access-token"];
+      const rawToken =
+        typeof queryToken === "string"
+          ? queryToken
+          : typeof headerToken === "string"
+            ? headerToken
+            : null;
+
+      const now = new Date();
+      for (const gatedAsset of gatedReleases) {
+        const tokenValid =
+          rawToken !== null && verifyReleaseAccessToken(rawToken, gatedAsset.id) !== null;
+        if (tokenValid) {
+          continue;
+        }
+
+        const proj = projectById.get(gatedAsset.projectId);
+        const isCreatorOrMod = Boolean(
+          caller && proj && (caller.id === proj.creatorId || caller.isModerator),
+        );
+        if (isCreatorOrMod) {
+          continue;
+        }
+
+        let patronAuthorized = false;
+        if (caller) {
+          const [activeSub] = await db
+            .select({
+              grantsGatedBuilds: projectTiers.grantsGatedBuilds,
+              grantsPrivateBranch: projectTiers.grantsPrivateBranch,
+            })
+            .from(subscriptions)
+            .innerJoin(projectTiers, eq(subscriptions.tierId, projectTiers.id))
+            .where(
+              and(
+                eq(subscriptions.projectId, gatedAsset.projectId),
+                eq(subscriptions.subscriberId, caller.id),
+                eq(subscriptions.status, "ACTIVE"),
+                gt(subscriptions.expiresAt, now),
+              ),
+            )
+            .limit(1);
+
+          if (activeSub) {
+            patronAuthorized =
+              gatedAsset.kind === "DEV_BRANCH"
+                ? activeSub.grantsPrivateBranch
+                : activeSub.grantsGatedBuilds;
+          }
+        }
+
+        if (!patronAuthorized) {
+          throw new AppError(
+            403,
+            ApiErrorCode.FORBIDDEN,
+            "Active patron subscription or valid release access token is required",
+          );
+        }
+      }
     }
 
     const storage = getStorageAdapter();
@@ -296,7 +439,7 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Uploaded file not found");
     }
 
-    const effectiveMime = (assetRecord?.mimeType || obj.contentType || "application/octet-stream")
+    const effectiveMime = (assetRecord.mimeType || obj.contentType || "application/octet-stream")
       .split(";")[0]!
       .trim()
       .toLowerCase();
@@ -304,13 +447,15 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
 
     reply.header("X-Content-Type-Options", "nosniff");
     reply.header("Cross-Origin-Resource-Policy", "cross-origin");
-    reply.header("Content-Type", assetRecord?.mimeType || obj.contentType);
+    reply.header("Content-Type", assetRecord.mimeType || obj.contentType);
 
-    if (isInlineMedia) {
+    if (isInlineMedia && !isPrivateOrGated) {
       reply.header("Cache-Control", "public, max-age=31536000, immutable");
+    } else if (isInlineMedia) {
+      reply.header("Cache-Control", "private, no-store");
     } else {
       const downloadName = sanitizeUploadFilename(
-        assetRecord?.originalFilename || safeKey.split("/").pop() || "download.bin",
+        assetRecord.originalFilename || safeKey.split("/").pop() || "download.bin",
       );
       reply.header("Content-Disposition", `attachment; filename="${downloadName}"`);
       reply.header("Cache-Control", "private, no-store");

@@ -156,6 +156,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return sendError(reply, err, request);
   });
 
+  app.addHook("onSend", async (_request, reply, payload) => {
+    if (!reply.hasHeader("content-security-policy")) {
+      reply.header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+    }
+    if (!reply.hasHeader("x-content-type-options")) {
+      reply.header("X-Content-Type-Options", "nosniff");
+    }
+    return payload;
+  });
+
   await app.register(healthRoutes);
   await app.register(analyticsRoutes);
   await app.register(authRoutes);

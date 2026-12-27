@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, desc, eq, gt, ilike, inArray, isNotNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -31,6 +31,7 @@ import {
 import { OctokitClient } from "@forkplay/provenance";
 import { env } from "../config/env.js";
 import {
+  checkoutSessions,
   creatorProfiles,
   curationEntries,
   curationLists,
@@ -38,6 +39,7 @@ import {
   donations,
   forkEdges,
   patronAccessRequests,
+  processedWebhookDeliveries,
   projects,
   projectTiers,
   projectVouches,
@@ -162,7 +164,13 @@ function verifyStripeWebhookSignature(
   const parts = sigHeader.split(",").map((p) => p.trim());
   const timestamp = parts.find((p) => p.startsWith("t="))?.slice(2);
   const signatures = parts.filter((p) => p.startsWith("v1=")).map((p) => p.slice(3));
-  if (!timestamp || signatures.length === 0) return false;
+  if (!timestamp || !/^\d+$/.test(timestamp) || signatures.length === 0) return false;
+
+  const tsSec = Number.parseInt(timestamp, 10);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > 300) {
+    return false;
+  }
 
   const expected = createHmac("sha256", secret)
     .update(`${timestamp}.${rawBody.toString("utf8")}`)
@@ -174,6 +182,54 @@ function verifyStripeWebhookSignature(
     const providedBuf = Buffer.from(sig, "hex");
     return expectedBuf.length === providedBuf.length && timingSafeEqual(expectedBuf, providedBuf);
   });
+}
+
+async function verifyGithubRepoAdminAccess(
+  owner: string,
+  repo: string,
+  userOauthToken: string,
+): Promise<{ isAdmin: boolean; repoId: string | null }> {
+  const staticFn = (
+    OctokitClient as unknown as {
+      verifyUserRepoAdmin?: (o: string, r: string, t: string) => Promise<boolean>;
+    }
+  ).verifyUserRepoAdmin;
+  if (typeof staticFn === "function") {
+    const isAdmin = await staticFn(owner, repo, userOauthToken);
+    return { isAdmin, repoId: null };
+  }
+  const client = new OctokitClient({ token: userOauthToken });
+  const instFn = (
+    client as unknown as {
+      verifyUserRepoAdmin?: (o: string, r: string, t?: string) => Promise<boolean>;
+    }
+  ).verifyUserRepoAdmin;
+  if (typeof instFn === "function") {
+    const isAdmin = await instFn.call(client, owner, repo, userOauthToken);
+    return { isAdmin, repoId: null };
+  }
+  const res = await fetch(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    {
+      headers: {
+        authorization: `Bearer ${userOauthToken}`,
+        accept: "application/vnd.github+json",
+        "user-agent": "ForkPlay-API",
+      },
+      signal: AbortSignal.timeout(5000),
+    },
+  );
+  if (!res.ok) {
+    return { isAdmin: false, repoId: null };
+  }
+  const data = (await res.json()) as {
+    id?: number;
+    permissions?: { admin?: boolean; maintain?: boolean };
+  };
+  return {
+    isAdmin: Boolean(data.permissions?.admin || data.permissions?.maintain),
+    repoId: data.id ? String(data.id) : null,
+  };
 }
 
 export async function projectRoutes(app: FastifyInstance): Promise<void> {
@@ -572,6 +628,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           genre: body.genre ?? null,
           githubOwner: body.githubOwner,
           githubRepo: body.githubRepo,
+          githubRepoVerified: false,
           defaultBranch: body.defaultBranch,
           discoveryStatus: "DRAFT",
           listingBondStatus: "NONE",
@@ -830,6 +887,13 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const body = UpdateProjectRequestSchema.parse(request.body);
+    const maybeRepoFields = body as { githubOwner?: string; githubRepo?: string };
+    const repoChanged =
+      (maybeRepoFields.githubOwner !== undefined &&
+        maybeRepoFields.githubOwner.toLowerCase() !== project.githubOwner.toLowerCase()) ||
+      (maybeRepoFields.githubRepo !== undefined &&
+        maybeRepoFields.githubRepo.toLowerCase() !== project.githubRepo.toLowerCase());
+
     const [updated] = await db
       .update(projects)
       .set({
@@ -838,6 +902,13 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         ...(body.engine !== undefined ? { engine: body.engine } : {}),
         ...(body.language !== undefined ? { language: body.language } : {}),
         ...(body.genre !== undefined ? { genre: body.genre } : {}),
+        ...(maybeRepoFields.githubOwner !== undefined
+          ? { githubOwner: maybeRepoFields.githubOwner }
+          : {}),
+        ...(maybeRepoFields.githubRepo !== undefined
+          ? { githubRepo: maybeRepoFields.githubRepo }
+          : {}),
+        ...(repoChanged ? { githubRepoVerified: false, githubRepoId: null } : {}),
         ...(body.defaultBranch !== undefined ? { defaultBranch: body.defaultBranch } : {}),
         ...(body.timeDelayedEnabled !== undefined
           ? { timeDelayedEnabled: body.timeDelayedEnabled }
@@ -856,6 +927,61 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     }
 
     return { project: updated };
+  });
+
+  app.post("/api/projects/:slug/verify-github", async (request) => {
+    const user = await requireAuth(request);
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+
+    if (project.creatorId !== user.id && !user.isModerator) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "Only the project creator or a moderator can verify repository ownership",
+      );
+    }
+
+    const body = z
+      .object({
+        oauthToken: z.string().trim().min(1).max(500).optional(),
+        githubOauthToken: z.string().trim().min(1).max(500).optional(),
+      })
+      .parse(request.body ?? {});
+
+    const userOauthToken = body.oauthToken ?? body.githubOauthToken;
+    if (!userOauthToken) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "GitHub user OAuth token (oauthToken) is required to verify repository admin access",
+      );
+    }
+
+    const { isAdmin, repoId } = await verifyGithubRepoAdminAccess(
+      project.githubOwner,
+      project.githubRepo,
+      userOauthToken,
+    );
+    if (!isAdmin) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        `Provided GitHub OAuth token lacks admin/maintain permissions on ${project.githubOwner}/${project.githubRepo}`,
+      );
+    }
+
+    const [updated] = await db
+      .update(projects)
+      .set({
+        githubRepoVerified: true,
+        ...(repoId ? { githubRepoId: repoId } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(projects.id, project.id))
+      .returning();
+
+    return { verified: true, project: updated };
   });
 
   app.post("/api/projects/:slug/bond-confirm", async (request) => {
@@ -1425,16 +1551,104 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(401, ApiErrorCode.INVALID_SIGNATURE, "Invalid Stripe webhook signature");
     }
 
-    const payload = (request.body ?? {}) as {
+    const event = (request.body ?? {}) as {
+      id?: string;
       type?: string;
-      data?: { object?: { id?: string } };
+      data?: {
+        object?: {
+          id?: string;
+          payment_status?: string;
+          currency?: string;
+          amount_total?: number;
+        };
+      };
     };
-    if (payload.type === "checkout.session.completed" && payload.data?.object?.id) {
-      await defaultPaymentAdapter.completeCheckoutSession(payload.data.object.id);
-      return { ok: true, completedSessionId: payload.data.object.id };
+
+    const eventId = typeof event.id === "string" ? event.id.trim() : "";
+    if (!eventId) {
+      throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Stripe webhook event.id is required");
     }
 
-    return { ok: true, ignored: true };
+    const deliveryId = createHash("sha256").update(`stripe:${eventId}`).digest("hex");
+
+    return db.transaction(async (tx) => {
+      const inserted = await tx
+        .insert(processedWebhookDeliveries)
+        .values({
+          deliveryId,
+          eventName: event.type ?? "stripe.unknown",
+        })
+        .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
+        .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
+
+      if (inserted.length === 0) {
+        return { ok: true, duplicate: true };
+      }
+
+      const isSupportedCompletion =
+        event.type === "checkout.session.completed" ||
+        event.type === "checkout.session.async_payment_succeeded" ||
+        event.type === "async_payment_succeeded";
+
+      const sessionObj = event.data?.object;
+      if (!isSupportedCompletion || !sessionObj?.id) {
+        return { ok: true, ignored: true };
+      }
+
+      const [existingSession] = await tx
+        .select()
+        .from(checkoutSessions)
+        .where(eq(checkoutSessions.externalPaymentId, sessionObj.id))
+        .for("update");
+
+      if (!existingSession) {
+        return { ok: true, ignored: true };
+      }
+      if (existingSession.refunded) {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          `Checkout session "${sessionObj.id}" has been refunded`,
+        );
+      }
+
+      if (sessionObj.payment_status !== "paid") {
+        throw new AppError(
+          402,
+          ApiErrorCode.PAYMENT_REQUIRED,
+          `Stripe checkout session payment_status is "${sessionObj.payment_status ?? "unknown"}", expected "paid"`,
+        );
+      }
+
+      const paidCurrency =
+        typeof sessionObj.currency === "string" ? sessionObj.currency.trim().toUpperCase() : "";
+      if (!paidCurrency || paidCurrency !== existingSession.fiatCurrency.toUpperCase()) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `Stripe session currency (${paidCurrency || "missing"}) does not match expected ${existingSession.fiatCurrency}`,
+        );
+      }
+
+      if (
+        typeof sessionObj.amount_total !== "number" ||
+        !Number.isFinite(sessionObj.amount_total) ||
+        sessionObj.amount_total < existingSession.fiatAmountMinor
+      ) {
+        throw new AppError(
+          402,
+          ApiErrorCode.PAYMENT_REQUIRED,
+          `Stripe amount_total (${String(sessionObj.amount_total)}) is below expected ${existingSession.fiatAmountMinor}`,
+        );
+      }
+
+      await tx
+        .update(checkoutSessions)
+        .set({ status: "CONFIRMED", updatedAt: new Date() })
+        .where(eq(checkoutSessions.id, existingSession.id));
+
+      return { ok: true, completedSessionId: sessionObj.id };
+    });
   });
 
   app.post("/api/projects/:slug/subscribe", async (request, reply) => {
@@ -1455,7 +1669,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       )
       .limit(1);
 
-    if (!tier) {
+    if (!tier || !tier.isActive) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Active subscription tier not found");
     }
 
@@ -1555,8 +1769,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         kind: "SUBSCRIPTION",
         provider: expectedProvider,
         projectId: project.id,
+        buyerId: user.id,
         tierId: tier.id,
         amountUsdc: tier.priceUsdc,
+        curatorRefId: curator?.curatorUserId ?? null,
       });
       if (!check.confirmed) {
         throw new AppError(
@@ -1565,20 +1781,23 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           check.reason ?? "Checkout session is not confirmed",
         );
       }
-      const consumed = await defaultPaymentAdapter.consumePayment(body.externalPaymentId);
-      if (!consumed) {
-        throw new AppError(
-          402,
-          ApiErrorCode.PAYMENT_REQUIRED,
-          "Checkout session has already been redeemed or is invalid",
-        );
-      }
     }
 
     const now = new Date();
     const durationMs = tier.billingPeriodDays * 24 * 60 * 60 * 1000;
 
     const txResult = await db.transaction(async (tx) => {
+      if (body.paymentRail !== "USDC_ONCHAIN" && body.externalPaymentId) {
+        const consumed = await defaultPaymentAdapter.consumePayment(body.externalPaymentId, tx);
+        if (!consumed) {
+          throw new AppError(
+            402,
+            ApiErrorCode.PAYMENT_REQUIRED,
+            "Checkout session has already been redeemed or is invalid",
+          );
+        }
+      }
+
       if (verifiedOnChain && body.txHash) {
         const dedup = await recordIndexedEventTx(tx, {
           chainId: env.CHAIN_ID,
@@ -1884,7 +2103,9 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         kind: "DONATION",
         provider: expectedProvider,
         projectId: project.id,
+        buyerId: caller?.id ?? "anonymous",
         amountUsdc: body.amountUsdc,
+        curatorRefId: curator?.curatorUserId ?? null,
       });
       if (!check.confirmed) {
         throw new AppError(
@@ -1893,17 +2114,20 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           check.reason ?? "Donation payment is not confirmed",
         );
       }
-      const consumed = await defaultPaymentAdapter.consumePayment(body.externalPaymentId);
-      if (!consumed) {
-        throw new AppError(
-          402,
-          ApiErrorCode.PAYMENT_REQUIRED,
-          "Checkout session has already been redeemed or is invalid",
-        );
-      }
     }
 
     const txResult = await db.transaction(async (tx) => {
+      if (body.paymentRail !== "USDC_ONCHAIN" && body.externalPaymentId) {
+        const consumed = await defaultPaymentAdapter.consumePayment(body.externalPaymentId, tx);
+        if (!consumed) {
+          throw new AppError(
+            402,
+            ApiErrorCode.PAYMENT_REQUIRED,
+            "Checkout session has already been redeemed or is invalid",
+          );
+        }
+      }
+
       if (verifiedOnChain && body.txHash) {
         const dedup = await recordIndexedEventTx(tx, {
           chainId: env.CHAIN_ID,

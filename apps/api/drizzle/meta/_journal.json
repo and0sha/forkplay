@@ -50,6 +50,13 @@
       "when": 1798610800000,
       "tag": "0006_creator_analytics",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798697200000,
+      "tag": "0007_wave1_security",
+      "breakpoints": true
     }
   ]
 }

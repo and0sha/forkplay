@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, eq, gt, inArray } from "drizzle-orm";
 import {
@@ -29,11 +29,44 @@ import { getProjectBySlugOrThrow } from "./helpers.js";
 
 const AUTO_FREEZE_UNIQUE_REPORTERS_THRESHOLD = 3;
 
-function buildReleaseAccessToken(assetId: string, userId: string | null): string {
+export function buildReleaseAccessToken(assetId: string, userId: string | null): string {
   const exp = Math.floor(Date.now() / 1000) + 300;
   const payload = `${assetId}:${userId ?? "public"}:${exp}`;
   const sig = createHmac("sha256", env.SESSION_SECRET).update(payload).digest("hex");
   return `${payload}:${sig}`;
+}
+
+export function verifyReleaseAccessToken(
+  token: string,
+  expectedAssetId: string,
+): { assetId: string; userId: string | null } | null {
+  const parts = token.trim().split(":");
+  if (parts.length !== 4) return null;
+  const [assetId, rawUserId, expRaw, providedSig] = parts;
+  if (!assetId || !rawUserId || !expRaw || !providedSig) return null;
+  if (assetId !== expectedAssetId) return null;
+
+  const exp = Number(expRaw);
+  if (!Number.isInteger(exp) || exp <= Math.floor(Date.now() / 1000)) {
+    return null;
+  }
+
+  if (!/^[a-fA-F0-9]{64}$/.test(providedSig)) {
+    return null;
+  }
+
+  const payload = `${assetId}:${rawUserId}:${expRaw}`;
+  const expectedSig = createHmac("sha256", env.SESSION_SECRET).update(payload).digest("hex");
+  const providedBuf = Buffer.from(providedSig.toLowerCase(), "hex");
+  const expectedBuf = Buffer.from(expectedSig, "hex");
+  if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+    return null;
+  }
+
+  return {
+    assetId,
+    userId: rawUserId === "public" ? null : rawUserId,
+  };
 }
 
 export async function releaseRoutes(app: FastifyInstance): Promise<void> {
@@ -192,6 +225,23 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
+    if (project.discoveryStatus === "SUSPECTED_PARASITE") {
+      throw new AppError(
+        403,
+        ApiErrorCode.PARASITE_DETECTED,
+        "Release access blocked: project is under provenance review",
+      );
+    }
+
+    if (project.discoveryStatus === "DRAFT") {
+      const isCreatorOrMod = Boolean(
+        caller && (caller.id === project.creatorId || caller.isModerator),
+      );
+      if (!isCreatorOrMod) {
+        throw new AppError(404, ApiErrorCode.NOT_FOUND, "Release asset not found");
+      }
+    }
+
     if (asset.isGated && asset.unlockStatus === "GATED") {
       if (!caller) {
         throw new AppError(
@@ -266,6 +316,29 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
     const user = await requireAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
+
+    if (project.discoveryStatus === "FROZEN" || project.discoveryStatus === "BANNED") {
+      throw new AppError(
+        403,
+        ApiErrorCode.PROJECT_FROZEN,
+        `Patron access requests blocked: project is ${project.discoveryStatus}`,
+      );
+    }
+    if (project.discoveryStatus === "SUSPECTED_PARASITE") {
+      throw new AppError(
+        403,
+        ApiErrorCode.PARASITE_DETECTED,
+        "Patron access requests blocked: project is under provenance review",
+      );
+    }
+    if (project.discoveryStatus !== "PUBLIC") {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "Patron access requests are only permitted for PUBLIC projects",
+      );
+    }
+
     const body = PatronAccessRequestBodySchema.parse(request.body);
 
     const now = new Date();
@@ -328,6 +401,14 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(403, ApiErrorCode.FORBIDDEN, "Creator or moderator required");
     }
 
+    if (project.discoveryStatus !== "PUBLIC" || project.githubRepoVerified !== true) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "GitHub repository ownership must be verified and project must be PUBLIC to approve collaborator access",
+      );
+    }
+
     const [updated] = await db
       .update(patronAccessRequests)
       .set({
@@ -366,6 +447,14 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
 
     if (project.creatorId !== user.id && !user.isModerator) {
       throw new AppError(403, ApiErrorCode.FORBIDDEN, "Creator or moderator required");
+    }
+
+    if (project.discoveryStatus !== "PUBLIC" || project.githubRepoVerified !== true) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "GitHub repository ownership must be verified and project must be PUBLIC to revoke collaborator access",
+      );
     }
 
     const [updated] = await db

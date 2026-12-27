@@ -117,6 +117,55 @@ contract BountyEscrowTest is Test {
         escrow.createBountyWithSig(BOUNTY_ID, stranger, deadline, 0, 100, sigExpiry, dupSig);
     }
 
+    function test_Crit06_RejectsThirdPartyFrontrunOfCreateBountyWithSig() public {
+        bytes32 frontrunBountyId = keccak256("frontrun-bounty");
+        uint64 deadline = uint64(block.timestamp + 7 days);
+        uint256 sigExpiry = block.timestamp + 1 hours;
+        uint256 nonce = nextCreateNonce++;
+
+        bytes memory victimSig = _signCreate(
+            oraclePk,
+            frontrunBountyId,
+            funder1,
+            deadline,
+            nonce,
+            sigExpiry
+        );
+
+        // Attacker attempts to frontrun funder1's oracle signature with initialAmount = 1
+        vm.startPrank(stranger);
+        usdc.approve(address(escrow), 1);
+        vm.expectRevert(BountyEscrow.Unauthorized.selector);
+        escrow.createBountyWithSig(
+            frontrunBountyId,
+            funder1,
+            deadline,
+            1,
+            nonce,
+            sigExpiry,
+            victimSig
+        );
+        vm.stopPrank();
+
+        // Legitimate creator funder1 can still use the unconsumed signature
+        vm.startPrank(funder1);
+        usdc.approve(address(escrow), 200e6);
+        escrow.createBountyWithSig(
+            frontrunBountyId,
+            funder1,
+            deadline,
+            200e6,
+            nonce,
+            sigExpiry,
+            victimSig
+        );
+        vm.stopPrank();
+
+        (uint256 totalEscrowed, , address creator, , , ) = escrow.bounties(frontrunBountyId);
+        assertEq(totalEscrowed, 200e6);
+        assertEq(creator, funder1);
+    }
+
     function test_CrowdfundAndRefundAfterDeadlinePlusGracePeriod() public {
         uint64 deadline = uint64(block.timestamp + 7 days);
 

@@ -122,6 +122,10 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
 
   async function handleInstall() {
     if (!nativeLaunch) return;
+    if (!releaseAsset?.id) {
+      setError("Release asset ID is required for verified native install");
+      return;
+    }
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -129,13 +133,9 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
       await syncDesktopAuth(Boolean(user));
       const receipt = await installNativeGame({
         slug,
-        assetId: releaseAsset?.id ?? null,
-        version: nativeLaunch.versionTag,
+        assetId: releaseAsset.id,
         runtime: nativeLaunch.runtime,
         archiveType: nativeLaunch.archiveType,
-        downloadUrl: nativeLaunch.downloadUrl,
-        expectedSha256: expectedSha,
-        trustTier: releaseAsset?.trustTier ?? "TRUSTED_OFFICIAL",
         entrypoint: nativeLaunch.entrypoint,
         args: nativeLaunch.args ?? [],
       });

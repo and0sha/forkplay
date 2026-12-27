@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { and, eq, ilike } from "drizzle-orm";
+import { and, eq, ilike, ne } from "drizzle-orm";
 import {
   ApiErrorCode,
   bountyEscrowAbi,
@@ -103,9 +103,11 @@ export async function processGithubWebhookEvent(params: {
     const nextCiStatus =
       checkSuite?.status !== "completed"
         ? "PENDING"
-        : conclusion === "success" || conclusion === "neutral" || conclusion === "skipped"
+        : conclusion === "success"
           ? "PASSING"
-          : "FAILING";
+          : conclusion === "neutral" || conclusion === "skipped"
+            ? "PENDING"
+            : "FAILING";
 
     let updatedCount = 0;
     const openBounties = await db
@@ -129,6 +131,7 @@ export async function processGithubWebhookEvent(params: {
             and(
               eq(bountySubmissions.bountyId, bounty.id),
               eq(bountySubmissions.prNumber, pr.number),
+              ...(nextCiStatus === "PENDING" ? [ne(bountySubmissions.ciStatus, "FAILING")] : []),
             ),
           )
           .returning({ id: bountySubmissions.id });
@@ -298,6 +301,40 @@ export async function processGithubWebhookEvent(params: {
           403,
           ApiErrorCode.FORBIDDEN,
           `PR merge actor "${actorLogin || "unknown"}" is not an authorized maintainer for ${owner}/${repo}`,
+        );
+      }
+
+      // Verify merged PR authorship matches the submission owner's GitHub login
+      const prAuthorLogin = pr.user?.login?.trim().toLowerCase() ?? "";
+      const [submitter] = matchedSubmission.submitterId
+        ? await db
+            .select({ id: users.id, githubLogin: users.githubLogin })
+            .from(users)
+            .where(eq(users.id, matchedSubmission.submitterId))
+            .limit(1)
+        : [undefined];
+
+      const allowNullGithubLoginInDev = env.ENABLE_DEV_AUTH && env.NODE_ENV !== "production";
+      if (!submitter) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Bounty submission has no valid submitter account",
+        );
+      }
+      if (submitter.githubLogin) {
+        if (!prAuthorLogin || prAuthorLogin !== submitter.githubLogin.toLowerCase()) {
+          throw new AppError(
+            403,
+            ApiErrorCode.FORBIDDEN,
+            `Merged PR #${pr.number} author (${pr.user?.login ?? "unknown"}) does not match submission owner (${submitter.githubLogin})`,
+          );
+        }
+      } else if (!allowNullGithubLoginInDev) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Submission owner does not have a verified GitHub account linked",
         );
       }
 
@@ -580,6 +617,28 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
       forkRepo: body.forkRepo,
       senderLogin: body.senderLogin,
     });
+
+    if (body.eventType === "pr_merged" && body.prNumber) {
+      const [subRow] = await db
+        .select({ githubLogin: users.githubLogin })
+        .from(bountySubmissions)
+        .innerJoin(bounties, eq(bountySubmissions.bountyId, bounties.id))
+        .leftJoin(users, eq(bountySubmissions.submitterId, users.id))
+        .where(
+          and(
+            ilike(bounties.githubIssueOwner, body.owner),
+            ilike(bounties.githubIssueRepo, body.repo),
+            eq(bounties.status, "OPEN"),
+            eq(bountySubmissions.prNumber, body.prNumber),
+          ),
+        )
+        .limit(1);
+
+      const simPr = simulated.payload.pull_request as { user?: { login?: string } } | undefined;
+      if (subRow?.githubLogin && simPr?.user) {
+        simPr.user.login = subRow.githubLogin;
+      }
+    }
 
     const result = await processGithubWebhookEvent({
       eventName: simulated.eventName,

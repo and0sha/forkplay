@@ -161,6 +161,79 @@ function resolveWorkerScriptPath(): string {
   );
 }
 
+const NEURAL_WORKER_PASSTHROUGH_ENV_KEYS = [
+  "PATH",
+  "SYSTEMROOT",
+  "WINDIR",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "HOME",
+  "USERPROFILE",
+  "HF_HOME",
+  "TORCH_HOME",
+  "PYTHONUTF8",
+  "PYTHONIOENCODING",
+  "TF_ENABLE_ONEDNN_OPTS",
+  "USE_TF",
+  "TRANSFORMERS_NO_TF",
+  "USE_TORCH",
+  "HF_HUB_DISABLE_SYMLINKS_WARNING",
+  "USERNAME",
+  "USER",
+  "TORCHINDUCTOR_CACHE_DIR",
+  "NEURAL_TEXT_MODEL",
+  "NEURAL_VISION_MODEL",
+  "CUDA_VISIBLE_DEVICES",
+] as const;
+
+function readEnvCaseInsensitive(
+  sourceEnv: Record<string, string | undefined>,
+  canonicalKey: string,
+): string | undefined {
+  if (typeof sourceEnv[canonicalKey] === "string") {
+    return sourceEnv[canonicalKey];
+  }
+  const upper = canonicalKey.toUpperCase();
+  for (const [key, val] of Object.entries(sourceEnv)) {
+    if (key.toUpperCase() === upper && typeof val === "string") {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+export function buildNeuralWorkerEnv(
+  sourceEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const safeEnv: Record<string, string> = {};
+
+  for (const key of NEURAL_WORKER_PASSTHROUGH_ENV_KEYS) {
+    const val = readEnvCaseInsensitive(sourceEnv, key);
+    if (typeof val === "string" && val.length > 0) {
+      safeEnv[key] = val;
+    }
+  }
+
+  const fallbackUser = safeEnv.USERNAME || safeEnv.USER || os.userInfo().username || "forkplay";
+
+  safeEnv.PYTHONUTF8 = "1";
+  safeEnv.PYTHONIOENCODING = "utf-8";
+  safeEnv.TF_ENABLE_ONEDNN_OPTS = "0";
+  safeEnv.USE_TF = "0";
+  safeEnv.TRANSFORMERS_NO_TF = "1";
+  safeEnv.USE_TORCH = "1";
+  safeEnv.HF_HUB_DISABLE_SYMLINKS_WARNING = "1";
+  safeEnv.USERNAME = safeEnv.USERNAME || fallbackUser;
+  safeEnv.USER = safeEnv.USER || fallbackUser;
+  safeEnv.TORCHINDUCTOR_CACHE_DIR =
+    safeEnv.TORCHINDUCTOR_CACHE_DIR || path.join(os.tmpdir(), "torchinductor_forkplay");
+  safeEnv.NEURAL_TEXT_MODEL = safeEnv.NEURAL_TEXT_MODEL || env.NEURAL_TEXT_MODEL;
+  safeEnv.NEURAL_VISION_MODEL = safeEnv.NEURAL_VISION_MODEL || env.NEURAL_VISION_MODEL;
+
+  return safeEnv;
+}
+
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -201,23 +274,7 @@ class NeuralWorkerClient {
     this.startPromise = new Promise<NeuralWorkerHealthInfo>((resolve, reject) => {
       const child = spawn(pythonBin, [scriptPath], {
         stdio: ["pipe", "pipe", "pipe"],
-        env: {
-          ...process.env,
-          PYTHONUTF8: "1",
-          PYTHONIOENCODING: "utf-8",
-          TF_ENABLE_ONEDNN_OPTS: "0",
-          USE_TF: "0",
-          TRANSFORMERS_NO_TF: "1",
-          USE_TORCH: "1",
-          HF_HUB_DISABLE_SYMLINKS_WARNING: "1",
-          USERNAME:
-            process.env.USERNAME || process.env.USER || os.userInfo().username || "forkplay",
-          USER: process.env.USER || process.env.USERNAME || os.userInfo().username || "forkplay",
-          TORCHINDUCTOR_CACHE_DIR:
-            process.env.TORCHINDUCTOR_CACHE_DIR || path.join(os.tmpdir(), "torchinductor_forkplay"),
-          NEURAL_TEXT_MODEL: env.NEURAL_TEXT_MODEL,
-          NEURAL_VISION_MODEL: env.NEURAL_VISION_MODEL,
-        },
+        env: buildNeuralWorkerEnv(process.env),
       });
 
       this.proc = child;

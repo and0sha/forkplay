@@ -259,7 +259,7 @@ export async function scanProjectProvenance(params: {
         winnowingHashes: ref.fingerprint.winnowingHashesJson,
         fileCount: ref.fingerprint.fileCount,
       },
-      { hasUpstream: hasUpstreamSplit },
+      { hasUpstream: false },
     );
 
     const refFullName = `${ref.project.githubOwner}/${ref.project.githubRepo}`.toLowerCase();

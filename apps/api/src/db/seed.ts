@@ -653,6 +653,7 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
         genre: "Underwater Sandbox",
         githubOwner: "nora-reef",
         githubRepo: "coral-drift",
+        githubRepoVerified: true,
         defaultBranch: "main",
         discoveryStatus: "PUBLIC",
         listingBondStatus: "BONDED",
@@ -669,6 +670,13 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
       })
       .returning();
     coralDrift = inserted!;
+  } else if (!coralDrift.githubRepoVerified) {
+    const [updated] = await db
+      .update(projects)
+      .set({ githubRepoVerified: true, updatedAt: new Date() })
+      .where(eq(projects.id, coralDrift.id))
+      .returning();
+    if (updated) coralDrift = updated;
   }
 
   await upsertProjectFingerprint(db, coralDrift.id, CORAL_DRIFT_SOURCE_FILES);
@@ -833,6 +841,7 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
         genre: "Arcade Action",
         githubOwner: "sol-whale",
         githubRepo: "whale-slam",
+        githubRepoVerified: true,
         defaultBranch: "main",
         discoveryStatus: "PUBLIC",
         listingBondStatus: "VOUCHED",
@@ -849,6 +858,13 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
       })
       .returning();
     whaleSlam = inserted!;
+  } else if (!whaleSlam.githubRepoVerified) {
+    const [updated] = await db
+      .update(projects)
+      .set({ githubRepoVerified: true, updatedAt: new Date() })
+      .where(eq(projects.id, whaleSlam.id))
+      .returning();
+    if (updated) whaleSlam = updated;
   }
 
   await db
@@ -1000,6 +1016,7 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
         genre: "Planet Builder",
         githubOwner: "kevin-juniwick",
         githubRepo: "juniwick-planets",
+        githubRepoVerified: true,
         defaultBranch: "main",
         discoveryStatus: "PUBLIC",
         listingBondStatus: "BONDED",
@@ -1016,6 +1033,13 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
       })
       .returning();
     juniwick = inserted!;
+  } else if (!juniwick.githubRepoVerified) {
+    const [updated] = await db
+      .update(projects)
+      .set({ githubRepoVerified: true, updatedAt: new Date() })
+      .where(eq(projects.id, juniwick.id))
+      .returning();
+    if (updated) juniwick = updated;
   }
 
   await db
@@ -1234,6 +1258,7 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
         genre: "Nature Parkour",
         githubOwner: "daniel-zambrini",
         githubRepo: "eyes-of-a-squirrel",
+        githubRepoVerified: true,
         defaultBranch: "main",
         discoveryStatus: "PUBLIC",
         listingBondStatus: "BONDED",
@@ -1269,6 +1294,7 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
       .returning();
     squirrelGame = inserted!;
   } else if (
+    !squirrelGame.githubRepoVerified ||
     !squirrelGame.forkplayJson?.nativeLaunch ||
     squirrelGame.forkplayJson.nativeLaunch.sha256 !== squirrelNativeLaunch.sha256
   ) {
@@ -1293,6 +1319,7 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
     const [updatedSq] = await db
       .update(projects)
       .set({
+        githubRepoVerified: true,
         forkplayJson: {
           ...baseManifest,
           nativeLaunch: squirrelNativeLaunch,

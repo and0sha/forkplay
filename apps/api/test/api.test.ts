@@ -792,10 +792,19 @@ describe("ForkPlay API Integration Suite", () => {
     expect(createBountyRes.json().bountyCreationSig.signature).toMatch(/^0x[a-fA-F0-9]+$/);
     const bountyId = createBountyRes.json().bounty.id as string;
 
-    const creationSigRes = await app.inject({
+    const nonCreatorSigRes = await app.inject({
       method: "POST",
       url: `/api/bounties/${bountyId}/creation-sig`,
       headers: { authorization: `Bearer ${bobAuth.token}` },
+      payload: {},
+    });
+    expect(nonCreatorSigRes.statusCode).toBe(403);
+    expect(nonCreatorSigRes.json().error.code).toBe("FORBIDDEN");
+
+    const creationSigRes = await app.inject({
+      method: "POST",
+      url: `/api/bounties/${bountyId}/creation-sig`,
+      headers: { authorization: `Bearer ${aliceAuth.token}` },
       payload: {},
     });
     expect(creationSigRes.statusCode).toBe(200);

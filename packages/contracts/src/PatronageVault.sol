@@ -7,6 +7,8 @@ import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {RevenueSplitDAG} from "./RevenueSplitDAG.sol";
 
 /**
@@ -14,30 +16,60 @@ import {RevenueSplitDAG} from "./RevenueSplitDAG.sol";
  * @notice Handles recurring subscriptions and one-off donations in USDC, collecting optional
  *         protocol fees and crediting net amounts directly into RevenueSplitDAG under strict CEI.
  */
-contract PatronageVault is Ownable2Step, Pausable, ReentrancyGuard {
+contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     uint16 public constant TOTAL_BPS = 10_000;
     uint16 public constant MAX_PROTOCOL_FEE_BPS = 500;
     uint64 public constant MAX_DURATION_SECONDS = 3650 days;
+    uint64 public constant MAX_BILLING_PERIOD = 365 days;
+    uint256 public constant MIN_SUBSCRIPTION_AMOUNT = 1e6;
+    bytes32 public constant TIER_QUOTE_TYPEHASH =
+        keccak256(
+            "TierQuote(bytes32 projectId,uint256 tierId,uint256 minAmount,uint64 durationSeconds,uint256 sigExpiry,uint256 nonce)"
+        );
+
+    struct TierConfig {
+        uint256 minAmount;
+        uint64 durationSeconds;
+        bool active;
+    }
 
     IERC20 public immutable usdc;
     RevenueSplitDAG public immutable splitDag;
     address public protocolTreasury;
     uint16 public protocolFeeBps;
+    address public quoteSigner;
 
     mapping(bytes32 => mapping(address => uint64)) public subscriptionExpiry;
     mapping(bytes32 => mapping(address => uint256)) public subscriptionTier;
     mapping(bytes32 => uint256) public totalFundedUsdc;
+    mapping(bytes32 => mapping(uint256 => TierConfig)) public tierConfigs;
+    mapping(uint256 => bool) public usedQuoteNonces;
 
     error ZeroAddress();
     error ZeroAmount();
     error InvalidDuration();
+    error AmountBelowMinimum(uint256 amount, uint256 minimum);
+    error TierInactive();
+    error TierDurationMismatch(uint64 provided, uint64 expected);
+    error Unauthorized();
+    error SignatureExpired();
+    error NonceAlreadyUsed(uint256 nonce);
+    error InvalidQuoteSignature();
     error ProtocolFeeTooHigh(uint16 feeBps);
     error SelfReferralNotAllowed();
     error FeeOnTransferNotSupported();
 
     event ProtocolFeeUpdated(address indexed treasury, uint16 feeBps);
+    event QuoteSignerUpdated(address indexed oldSigner, address indexed newSigner);
+    event TierConfigUpdated(
+        bytes32 indexed projectId,
+        uint256 indexed tierId,
+        uint256 minAmount,
+        uint64 durationSeconds,
+        bool active
+    );
     event Subscribed(
         bytes32 indexed projectId,
         address indexed subscriber,
@@ -62,7 +94,7 @@ contract PatronageVault is Ownable2Step, Pausable, ReentrancyGuard {
         address splitDag_,
         address treasury_,
         uint16 feeBps_
-    ) Ownable(msg.sender) {
+    ) EIP712("ForkPlayPatronageVault", "1") Ownable(msg.sender) {
         if (usdc_ == address(0) || splitDag_ == address(0) || treasury_ == address(0)) {
             revert ZeroAddress();
         }
@@ -72,7 +104,9 @@ contract PatronageVault is Ownable2Step, Pausable, ReentrancyGuard {
         splitDag = RevenueSplitDAG(splitDag_);
         protocolTreasury = treasury_;
         protocolFeeBps = feeBps_;
+        quoteSigner = msg.sender;
         emit ProtocolFeeUpdated(treasury_, feeBps_);
+        emit QuoteSignerUpdated(address(0), msg.sender);
     }
 
     function setProtocolFee(address treasury_, uint16 feeBps_) external onlyOwner {
@@ -81,6 +115,48 @@ contract PatronageVault is Ownable2Step, Pausable, ReentrancyGuard {
         protocolTreasury = treasury_;
         protocolFeeBps = feeBps_;
         emit ProtocolFeeUpdated(treasury_, feeBps_);
+    }
+
+    function setQuoteSigner(address newSigner) external onlyOwner {
+        if (newSigner == address(0)) revert ZeroAddress();
+        address oldSigner = quoteSigner;
+        quoteSigner = newSigner;
+        emit QuoteSignerUpdated(oldSigner, newSigner);
+    }
+
+    function setTierConfig(
+        bytes32 projectId,
+        uint256 tierId,
+        uint256 minAmount,
+        uint64 durationSeconds,
+        bool active
+    ) external {
+        (address payout, , , , , , bool registered) = splitDag.nodes(projectId);
+        if (
+            msg.sender != owner() &&
+            !splitDag.authorizedRegistrars(msg.sender) &&
+            (!registered || msg.sender != payout)
+        ) {
+            revert Unauthorized();
+        }
+
+        if (active) {
+            if (durationSeconds == 0 || durationSeconds > MAX_BILLING_PERIOD) {
+                revert InvalidDuration();
+            }
+            if (minAmount < MIN_SUBSCRIPTION_AMOUNT) {
+                revert AmountBelowMinimum(minAmount, MIN_SUBSCRIPTION_AMOUNT);
+            }
+        } else if (durationSeconds > MAX_BILLING_PERIOD) {
+            revert InvalidDuration();
+        }
+
+        tierConfigs[projectId][tierId] = TierConfig({
+            minAmount: minAmount,
+            durationSeconds: durationSeconds,
+            active: active
+        });
+        emit TierConfigUpdated(projectId, tierId, minAmount, durationSeconds, active);
     }
 
     function pause() external onlyOwner {
@@ -100,11 +176,95 @@ contract PatronageVault is Ownable2Step, Pausable, ReentrancyGuard {
         uint16 curatorBps
     ) external nonReentrant whenNotPaused {
         if (amount == 0) revert ZeroAmount();
-        if (durationSeconds == 0 || durationSeconds > MAX_DURATION_SECONDS) {
+        if (durationSeconds == 0 || durationSeconds > MAX_BILLING_PERIOD) {
             revert InvalidDuration();
         }
+        if (amount < MIN_SUBSCRIPTION_AMOUNT) {
+            revert AmountBelowMinimum(amount, MIN_SUBSCRIPTION_AMOUNT);
+        }
+
+        TierConfig storage cfg = tierConfigs[projectId][tierId];
+        if (cfg.minAmount > 0 || cfg.active) {
+            if (!cfg.active) revert TierInactive();
+            if (amount < cfg.minAmount) revert AmountBelowMinimum(amount, cfg.minAmount);
+            if (durationSeconds != cfg.durationSeconds) {
+                revert TierDurationMismatch(durationSeconds, cfg.durationSeconds);
+            }
+        }
+
         if (curator == msg.sender) revert SelfReferralNotAllowed();
 
+        _executeSubscribe(projectId, tierId, amount, durationSeconds, curator, curatorBps);
+    }
+
+    function subscribeWithSig(
+        bytes32 projectId,
+        uint256 tierId,
+        uint256 amount,
+        uint256 minAmount,
+        uint64 durationSeconds,
+        address curator,
+        uint16 curatorBps,
+        uint256 sigExpiry,
+        uint256 nonce,
+        bytes calldata quoteSignature
+    ) external nonReentrant whenNotPaused {
+        if (amount == 0) revert ZeroAmount();
+        if (durationSeconds == 0 || durationSeconds > MAX_BILLING_PERIOD) {
+            revert InvalidDuration();
+        }
+        if (minAmount < MIN_SUBSCRIPTION_AMOUNT) {
+            revert AmountBelowMinimum(minAmount, MIN_SUBSCRIPTION_AMOUNT);
+        }
+        if (amount < minAmount) {
+            revert AmountBelowMinimum(amount, minAmount);
+        }
+        if (block.timestamp > sigExpiry) revert SignatureExpired();
+        if (usedQuoteNonces[nonce]) revert NonceAlreadyUsed(nonce);
+
+        bytes32 structHash = keccak256(
+            abi.encode(
+                TIER_QUOTE_TYPEHASH,
+                projectId,
+                tierId,
+                minAmount,
+                durationSeconds,
+                sigExpiry,
+                nonce
+            )
+        );
+        if (ECDSA.recover(_hashTypedDataV4(structHash), quoteSignature) != quoteSigner) {
+            revert InvalidQuoteSignature();
+        }
+
+        usedQuoteNonces[nonce] = true;
+
+        TierConfig storage cfg = tierConfigs[projectId][tierId];
+        if (cfg.minAmount > 0 || cfg.active) {
+            if (!cfg.active) revert TierInactive();
+            if (amount < cfg.minAmount) revert AmountBelowMinimum(amount, cfg.minAmount);
+            if (durationSeconds != cfg.durationSeconds) {
+                revert TierDurationMismatch(durationSeconds, cfg.durationSeconds);
+            }
+        }
+
+        if (curator == msg.sender) revert SelfReferralNotAllowed();
+
+        _executeSubscribe(projectId, tierId, amount, durationSeconds, curator, curatorBps);
+    }
+
+    function domainSeparator() external view returns (bytes32) {
+        return _domainSeparatorV4();
+    }
+
+    function _executeSubscribe(
+        bytes32 projectId,
+        uint256 tierId,
+        uint256 amount,
+        uint64 durationSeconds,
+        address curator,
+        uint16 curatorBps
+    ) internal {
         uint256 fee = (amount * protocolFeeBps) / TOTAL_BPS;
         uint256 net = amount - fee;
 

@@ -175,6 +175,41 @@ export class OctokitClient {
     return this.octokit !== null;
   }
 
+  async getRepoNumericId(owner: string, repo: string): Promise<string | null> {
+    if (!this.octokit) {
+      return null;
+    }
+
+    try {
+      const { data } = await this.octokit.rest.repos.get({ owner, repo });
+      return data?.id !== undefined ? String(data.id) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async verifyUserRepoAdmin(
+    owner: string,
+    repo: string,
+    userOauthToken: string,
+    octokitOverride?: Octokit,
+  ): Promise<boolean> {
+    const trimmedToken = userOauthToken.trim();
+    if (!trimmedToken && !octokitOverride) {
+      return false;
+    }
+
+    const userClient = octokitOverride ?? new Octokit({ auth: trimmedToken });
+    try {
+      const { data } = await userClient.rest.repos.get({ owner, repo });
+      const perms = data?.permissions as
+        { admin?: boolean; maintain?: boolean; push?: boolean; pull?: boolean } | undefined;
+      return Boolean(perms?.admin === true || perms?.maintain === true);
+    } catch {
+      return false;
+    }
+  }
+
   async getRepoLineage(owner: string, repo: string): Promise<RepoLineageInfo> {
     if (!this.octokit) {
       return {

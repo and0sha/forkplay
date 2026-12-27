@@ -317,6 +317,7 @@ export const projects = pgTable(
     githubOwner: varchar("github_owner", { length: 100 }).notNull(),
     githubRepo: varchar("github_repo", { length: 100 }).notNull(),
     githubRepoId: varchar("github_repo_id", { length: 64 }),
+    githubRepoVerified: boolean("github_repo_verified").default(false).notNull(),
     defaultBranch: varchar("default_branch", { length: 80 }).default("main").notNull(),
     discoveryStatus: discoveryStatusEnum("discovery_status").default("DRAFT").notNull(),
     listingBondStatus: listingBondStatusEnum("listing_bond_status").default("NONE").notNull(),

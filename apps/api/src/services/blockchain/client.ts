@@ -27,6 +27,7 @@ import {
   formatBaseUnitsToUsdc,
   getContractAddresses,
   listingAndCurationStakeAbi,
+  parseUsdcToBaseUnits,
   patronageVaultAbi,
   revenueSplitDagAbi,
   ZERO_BYTES32,
@@ -144,6 +145,14 @@ export function getDeployerAccount(): PrivateKeyAccount {
   return privateKeyToAccount(env.DEPLOYER_PRIVATE_KEY as Hex);
 }
 
+export function getRegistrarAccount(): PrivateKeyAccount {
+  return privateKeyToAccount((env.REGISTRAR_PRIVATE_KEY || env.DEPLOYER_PRIVATE_KEY) as Hex);
+}
+
+export function getLockerAccount(): PrivateKeyAccount {
+  return privateKeyToAccount((env.LOCKER_PRIVATE_KEY || env.DEPLOYER_PRIVATE_KEY) as Hex);
+}
+
 export const oracleWalletClient: WalletClient<HttpTransport, Chain, PrivateKeyAccount> =
   createWalletClient({
     account: getOracleAccount(),
@@ -158,21 +167,39 @@ export const deployerWalletClient: WalletClient<HttpTransport, Chain, PrivateKey
     transport: http(env.RPC_URL, { timeout: 8000, retryCount: 1 }),
   });
 
-let deployerTxTail: Promise<void> = Promise.resolve();
+export const registrarWalletClient: WalletClient<HttpTransport, Chain, PrivateKeyAccount> =
+  createWalletClient({
+    account: getRegistrarAccount(),
+    chain: viemChain,
+    transport: http(env.RPC_URL, { timeout: 8000, retryCount: 1 }),
+  });
+
+export const lockerWalletClient: WalletClient<HttpTransport, Chain, PrivateKeyAccount> =
+  createWalletClient({
+    account: getLockerAccount(),
+    chain: viemChain,
+    transport: http(env.RPC_URL, { timeout: 8000, retryCount: 1 }),
+  });
+
+const signerTxTails = new Map<string, Promise<void>>();
 
 /**
- * Serializes transactions sent by `deployerWalletClient` so concurrent webhooks
+ * Serializes transactions sent by a given signer address so concurrent webhooks
  * or dispute resolutions do not collide on EVM account nonces.
  */
-export async function withDeployerTxLock<T>(fn: () => Promise<T>): Promise<T> {
+export async function withSignerTxLock<T>(address: string, fn: () => Promise<T>): Promise<T> {
+  const key = address.toLowerCase();
   let release!: () => void;
   const next = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const prev = deployerTxTail;
-  deployerTxTail = prev.then(
-    () => next,
-    () => next,
+  const prev = signerTxTails.get(key) ?? Promise.resolve();
+  signerTxTails.set(
+    key,
+    prev.then(
+      () => next,
+      () => next,
+    ),
   );
   await prev;
   try {
@@ -180,6 +207,14 @@ export async function withDeployerTxLock<T>(fn: () => Promise<T>): Promise<T> {
   } finally {
     release();
   }
+}
+
+/**
+ * Serializes transactions sent by `deployerWalletClient` so concurrent webhooks
+ * or dispute resolutions do not collide on EVM account nonces.
+ */
+export async function withDeployerTxLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withSignerTxLock(getDeployerAccount().address, fn);
 }
 
 export function generateSecureNonce(): bigint {
@@ -609,8 +644,8 @@ export async function executeSubmitBountyClaimWithSig(
   eventName: "BountyClaimed" | "BountyClaimSubmitted";
   executableAt: Date | null;
 }> {
-  const { txHash, receipt } = await withDeployerTxLock(async () => {
-    const hash = await deployerWalletClient.writeContract({
+  const { txHash, receipt } = await withSignerTxLock(getRegistrarAccount().address, async () => {
+    const hash = await registrarWalletClient.writeContract({
       address: contractAddresses.bountyEscrow,
       abi: bountyEscrowAbi,
       functionName: "submitBountyClaimWithSig",
@@ -682,8 +717,8 @@ export async function executeSetPrSubmittedLock(
   locked: boolean,
 ): Promise<Hex | null> {
   try {
-    const txHash = await withDeployerTxLock(async () => {
-      const hash = await deployerWalletClient.writeContract({
+    const txHash = await withSignerTxLock(getOracleAccount().address, async () => {
+      const hash = await oracleWalletClient.writeContract({
         address: contractAddresses.bountyEscrow,
         abi: bountyEscrowAbi,
         functionName: "setPrSubmittedLock",
@@ -717,8 +752,8 @@ export async function executeSetListingBondLock(
     const alreadyLocked = bond[4];
     if (!isActive || alreadyLocked === locked) return null;
 
-    return await withDeployerTxLock(async () => {
-      const hash = await deployerWalletClient.writeContract({
+    return await withSignerTxLock(getLockerAccount().address, async () => {
+      const hash = await lockerWalletClient.writeContract({
         address: contractAddresses.listingAndCurationStake,
         abi: listingAndCurationStakeAbi,
         functionName: "setListingBondLock",
@@ -751,8 +786,8 @@ export async function executeSetCurationLock(
     const alreadyLocked = stake[5];
     if (!isActive || alreadyLocked === locked) return null;
 
-    return await withDeployerTxLock(async () => {
-      const hash = await deployerWalletClient.writeContract({
+    return await withSignerTxLock(getLockerAccount().address, async () => {
+      const hash = await lockerWalletClient.writeContract({
         address: contractAddresses.listingAndCurationStake,
         abi: listingAndCurationStakeAbi,
         functionName: "setCurationLock",
@@ -1274,41 +1309,58 @@ export async function pollChainEvents(): Promise<{
                 .where(eq(subscriptions.txHash, txHashLower))
                 .limit(1);
               if (!existingTxSub) {
-                const subWallet = args.subscriber.toLowerCase();
-                let [subUser] = await tx
-                  .select()
-                  .from(users)
-                  .where(eq(users.walletAddress, subWallet))
-                  .limit(1);
-                if (!subUser) {
-                  const [createdUser] = await tx
-                    .insert(users)
-                    .values({
-                      walletAddress: subWallet,
-                      displayName: `${subWallet.slice(0, 6)}...${subWallet.slice(-4)}`,
-                    })
-                    .returning();
-                  subUser = createdUser!;
-                }
-
                 const tiers = await tx
                   .select()
                   .from(projectTiers)
                   .where(eq(projectTiers.projectId, proj.id));
                 const onChainTierNum = Number(args.tierId ?? 1);
-                const matchedTier =
-                  tiers.find((t) => t.sortOrder === onChainTierNum - 1) ??
-                  tiers.find((t) => t.isActive) ??
-                  tiers[0];
+                const matchedTier = tiers.find((t) => t.sortOrder === onChainTierNum - 1);
 
-                if (matchedTier) {
-                  const amountUsdc = formatBaseUnitsToUsdc(BigInt(args.amount));
+                const rawAmount = BigInt(args.amount);
+                const requiredAmount = matchedTier
+                  ? parseUsdcToBaseUnits(matchedTier.priceUsdc)
+                  : 0n;
+
+                if (!matchedTier || !matchedTier.isActive || rawAmount < requiredAmount) {
+                  const ignoredReason = !matchedTier
+                    ? "TIER_NOT_FOUND"
+                    : !matchedTier.isActive
+                      ? "TIER_INACTIVE"
+                      : "UNDERPAID";
+                  if (dedup.id) {
+                    await tx
+                      .update(indexedEvents)
+                      .set({
+                        eventName: `${decoded.eventName}:IGNORED`,
+                        payloadJson: {
+                          ...args,
+                          _ignored: true,
+                          _ignoredReason: ignoredReason,
+                          ...(matchedTier ? { _expectedPriceUsdc: matchedTier.priceUsdc } : {}),
+                        },
+                      })
+                      .where(eq(indexedEvents.id, dedup.id));
+                  }
+                } else {
+                  const subWallet = args.subscriber.toLowerCase();
+                  let [subUser] = await tx
+                    .select()
+                    .from(users)
+                    .where(eq(users.walletAddress, subWallet))
+                    .limit(1);
+                  if (!subUser) {
+                    const [createdUser] = await tx
+                      .insert(users)
+                      .values({
+                        walletAddress: subWallet,
+                        displayName: `${subWallet.slice(0, 6)}...${subWallet.slice(-4)}`,
+                      })
+                      .returning();
+                    subUser = createdUser!;
+                  }
+
+                  const amountUsdc = formatBaseUnitsToUsdc(rawAmount);
                   const now = new Date();
-                  const expirySec = Number(args.newExpiry ?? 0);
-                  const expiresAt =
-                    expirySec > 0
-                      ? new Date(expirySec * 1000)
-                      : new Date(now.getTime() + matchedTier.billingPeriodDays * 86400_000);
 
                   let curatorUser: typeof users.$inferSelect | undefined;
                   const curAddr =
@@ -1337,6 +1389,12 @@ export async function pollChainEvents(): Promise<{
                       ),
                     )
                     .limit(1);
+
+                  const baseMs =
+                    existingActive && existingActive.expiresAt.getTime() > now.getTime()
+                      ? existingActive.expiresAt.getTime()
+                      : now.getTime();
+                  const expiresAt = new Date(baseMs + matchedTier.billingPeriodDays * 86400_000);
 
                   let subRow: typeof subscriptions.$inferSelect | undefined;
                   if (existingActive) {

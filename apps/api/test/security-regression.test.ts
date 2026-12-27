@@ -307,7 +307,9 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
 
   it("enforces tier grantsPrivateBranch=false on DEV_BRANCH releases in GET /api/releases/:assetId/access", async () => {
     const alice = await devLogin("nora-reef");
+    const bob = await devLogin("sol-whale");
     const carol = await devLogin("kevin-juniwick");
+    const eve = await devLogin("eve-shadow");
 
     const slug = `sec-branch-${randomUUID().slice(0, 8)}`;
     await app.inject({
@@ -339,6 +341,20 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
     });
     const tierId = tierRes.json().tier.id as string;
 
+    const fullTierRes = await app.inject({
+      method: "POST",
+      url: `/api/projects/${slug}/tiers`,
+      headers: { authorization: `Bearer ${alice.token}` },
+      payload: {
+        name: "Full Source Patron",
+        description: "Allows gated builds and private dev branch",
+        priceUsdc: "10.000000",
+        grantsPrivateBranch: true,
+        grantsGatedBuilds: true,
+      },
+    });
+    const fullTierId = fullTierRes.json().tier.id as string;
+
     const releaseRes = await app.inject({
       method: "POST",
       url: `/api/projects/${slug}/releases`,
@@ -353,6 +369,17 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
       },
     });
     const assetId = releaseRes.json().asset.id as string;
+
+    // CRIT-09: Non-creators receive 404 on DRAFT project release access
+    const draftAccess = await app.inject({
+      method: "GET",
+      url: `/api/releases/${assetId}/access`,
+      headers: { authorization: `Bearer ${carol.token}` },
+    });
+    expect(draftAccess.statusCode).toBe(404);
+
+    // Publish project to PUBLIC before testing patron-gated release access
+    await db.update(projects).set({ discoveryStatus: "PUBLIC" }).where(eq(projects.slug, slug));
 
     const subPayId2 = await createAndCompleteCheckout({
       token: carol.token,
@@ -371,12 +398,42 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
       },
     });
 
+    const nonPatronAccess = await app.inject({
+      method: "GET",
+      url: `/api/releases/${assetId}/access`,
+      headers: { authorization: `Bearer ${eve.token}` },
+    });
+    expect(nonPatronAccess.statusCode).toBe(403);
+
     const devBranchAccess = await app.inject({
       method: "GET",
       url: `/api/releases/${assetId}/access`,
       headers: { authorization: `Bearer ${carol.token}` },
     });
     expect(devBranchAccess.statusCode).toBe(403);
+
+    const fullSubPayId = await createAndCompleteCheckout({
+      token: bob.token,
+      slug,
+      kind: "SUBSCRIPTION",
+      tierId: fullTierId,
+    });
+    await app.inject({
+      method: "POST",
+      url: `/api/projects/${slug}/subscribe`,
+      headers: { authorization: `Bearer ${bob.token}` },
+      payload: {
+        tierId: fullTierId,
+        paymentRail: "FIAT_ADAPTER",
+        externalPaymentId: fullSubPayId,
+      },
+    });
+    const activePatronAccess = await app.inject({
+      method: "GET",
+      url: `/api/releases/${assetId}/access`,
+      headers: { authorization: `Bearer ${bob.token}` },
+    });
+    expect(activePatronAccess.statusCode).toBe(200);
   });
 
   it("rejects missing, malformed, length-mismatched, and invalid X-Hub-Signature-256 on GitHub webhooks", async () => {
@@ -565,6 +622,18 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
       },
     });
 
+    // CRIT-07: Non-PUBLIC (DRAFT) projects reject patron access requests
+    const draftAccessReqRes = await app.inject({
+      method: "POST",
+      url: `/api/projects/${slug}/patron-access-requests`,
+      headers: { authorization: `Bearer ${bob.token}` },
+      payload: { githubUsername: "sol-whale" },
+    });
+    expect(draftAccessReqRes.statusCode).toBe(403);
+
+    // Publish project (still githubRepoVerified=false)
+    await db.update(projects).set({ discoveryStatus: "PUBLIC" }).where(eq(projects.slug, slug));
+
     const accessReqRes = await app.inject({
       method: "POST",
       url: `/api/projects/${slug}/patron-access-requests`,
@@ -580,6 +649,27 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
       headers: { authorization: `Bearer ${eve.token}` },
     });
     expect(nonCreatorApprove.statusCode).toBe(403);
+
+    // CRIT-07: Even creator cannot approve while githubRepoVerified !== true
+    const unverifiedRepoApprove = await app.inject({
+      method: "POST",
+      url: `/api/projects/${slug}/patron-access-requests/${requestId}/approve`,
+      headers: { authorization: `Bearer ${alice.token}` },
+    });
+    expect(unverifiedRepoApprove.statusCode).toBe(403);
+
+    // Once PUBLIC and githubRepoVerified=true, creator can approve
+    await db
+      .update(projects)
+      .set({ discoveryStatus: "PUBLIC", githubRepoVerified: true })
+      .where(eq(projects.slug, slug));
+    const creatorApprove = await app.inject({
+      method: "POST",
+      url: `/api/projects/${slug}/patron-access-requests/${requestId}/approve`,
+      headers: { authorization: `Bearer ${alice.token}` },
+    });
+    expect(creatorApprove.statusCode).toBe(200);
+    expect(creatorApprove.json().accessRequest.status).toBe("APPROVED");
 
     const nonCreatorTierAdd = await app.inject({
       method: "POST",

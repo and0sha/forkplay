@@ -97,12 +97,50 @@ export async function nativeReleasesRoutes(app: FastifyInstance): Promise<void> 
       assets.find((a) => a.trustTier !== "BLOCKED") ??
       null;
 
-    const nativeLaunch = project.forkplayJson?.nativeLaunch ?? null;
+    const rawNativeLaunch = project.forkplayJson?.nativeLaunch ?? null;
+    const isAssetGated = Boolean(matchingAsset?.isGated && matchingAsset.unlockStatus === "GATED");
+
+    let gatedLocked = false;
+    if (isAssetGated) {
+      const isCreatorOrMod = Boolean(
+        caller && (caller.id === project.creatorId || caller.isModerator),
+      );
+      let authorized = isCreatorOrMod;
+
+      if (!authorized && caller) {
+        const now = new Date();
+        const [activeSub] = await db
+          .select({ grantsGatedBuilds: projectTiers.grantsGatedBuilds })
+          .from(subscriptions)
+          .innerJoin(projectTiers, eq(subscriptions.tierId, projectTiers.id))
+          .where(
+            and(
+              eq(subscriptions.projectId, project.id),
+              eq(subscriptions.subscriberId, caller.id),
+              eq(subscriptions.status, "ACTIVE"),
+              gt(subscriptions.expiresAt, now),
+            ),
+          )
+          .limit(1);
+        authorized = Boolean(activeSub?.grantsGatedBuilds);
+      }
+
+      if (!authorized) {
+        gatedLocked = true;
+      }
+    }
+
+    const nativeLaunch = rawNativeLaunch
+      ? gatedLocked
+        ? { ...rawNativeLaunch, downloadUrl: null }
+        : rawNativeLaunch
+      : null;
 
     return {
       projectSlug: project.slug,
       projectTitle: project.title,
       discoveryStatus: project.discoveryStatus,
+      gatedLocked,
       nativeLaunch,
       releaseAsset: matchingAsset
         ? {
@@ -110,7 +148,7 @@ export async function nativeReleasesRoutes(app: FastifyInstance): Promise<void> 
             versionTag: matchingAsset.versionTag,
             title: matchingAsset.title,
             kind: matchingAsset.kind,
-            url: matchingAsset.url,
+            url: gatedLocked ? null : matchingAsset.url,
             sha256: matchingAsset.sha256,
             sizeBytes: matchingAsset.sizeBytes,
             trustTier: matchingAsset.trustTier,
@@ -189,12 +227,15 @@ export async function nativeReleasesRoutes(app: FastifyInstance): Promise<void> 
       );
     }
 
+    const isGatedBundle = Boolean(asset?.isGated && asset.unlockStatus === "GATED");
     reply.header("Content-Type", "application/zip");
     reply.header("Content-Disposition", `attachment; filename="${bundle.filename}"`);
     reply.header("X-ForkPlay-Sha256", bundle.sha256);
     reply.header(
       "Cache-Control",
-      project.discoveryStatus === "PUBLIC" ? "public, max-age=60" : "private, no-store",
+      project.discoveryStatus === "PUBLIC" && !isGatedBundle
+        ? "public, max-age=60"
+        : "private, no-store",
     );
     return reply.send(bundle.buffer);
   });

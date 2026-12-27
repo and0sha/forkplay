@@ -65,6 +65,28 @@ function formatMmSs(totalSeconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function resolveSandboxLaunchUrl(launchUrl: string): string {
+  const trimmed = launchUrl.trim();
+  if (!trimmed.startsWith("/api/sandbox/")) {
+    return trimmed;
+  }
+  const configuredOrigin = (
+    process.env.NEXT_PUBLIC_SANDBOX_URL?.trim() ||
+    process.env.NEXT_PUBLIC_API_URL?.trim() ||
+    ""
+  ).replace(/\/+$/, "");
+  if (configuredOrigin) {
+    return `${configuredOrigin}${trimmed}`;
+  }
+  if (
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+  ) {
+    return `${window.location.protocol}//${window.location.hostname}:3001${trimmed}`;
+  }
+  return `http://127.0.0.1:3001${trimmed}`;
+}
+
 // Strip all PII / secrets before crossing postMessage boundary to opaque null-origin iframe
 function sanitizeCloudSaveForIframe(save: CloudSaveRecord) {
   return {
@@ -1004,8 +1026,9 @@ export function PlaySandboxModal({
   }
 
   const sandboxAttr = allowPointerLock ? "allow-scripts allow-pointer-lock" : "allow-scripts";
+  const resolvedLaunchUrl = resolveSandboxLaunchUrl(launchUrl);
   const iframeSrc = open
-    ? `${launchUrl}${launchUrl.includes("?") ? "&" : "?"}v=${reloadNonce}`
+    ? `${resolvedLaunchUrl}${resolvedLaunchUrl.includes("?") ? "&" : "?"}v=${reloadNonce}`
     : "about:blank";
 
   return (

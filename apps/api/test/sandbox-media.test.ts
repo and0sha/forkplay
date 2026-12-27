@@ -182,6 +182,18 @@ describe("Milestone 2 — Browser Sandbox, 4 Playable Builds & Multimedia Galler
       expect(htmlRes.headers["x-content-type-options"]).toBe("nosniff");
 
       const csp = String(htmlRes.headers["content-security-policy"] ?? "");
+      if (slug === "eyes-of-a-squirrel") {
+        expect(csp.startsWith("sandbox allow-scripts allow-pointer-lock;")).toBe(true);
+      } else {
+        expect(csp.startsWith("sandbox allow-scripts;")).toBe(true);
+        expect(csp).not.toContain("allow-pointer-lock");
+      }
+      expect(csp).not.toContain("allow-same-origin");
+      expect(csp).not.toContain("allow-popups");
+      expect(csp).not.toContain("allow-top-navigation");
+      expect(csp).not.toContain("allow-forms");
+      expect(String(htmlRes.headers["vary"] ?? "")).toContain("Origin");
+      expect(htmlRes.headers["set-cookie"]).toBeUndefined();
       expect(csp).toContain(`/api/sandbox/${slug}/`);
       expect(csp).toContain("http://localhost:3000/api/sandbox/");
       expect(csp).toContain("http://localhost:3001/api/sandbox/");
@@ -570,5 +582,112 @@ describe("Milestone 2 — Browser Sandbox, 4 Playable Builds & Multimedia Galler
     });
     expect(delRes.statusCode).toBe(200);
     expect(delRes.json().deleted).toBe(true);
+  });
+
+  it("enforces CSP sandbox isolation, ignores ambient session cookies on /api/sandbox/:slug/*, and scopes DRAFT previewTokens", async () => {
+    const loginRes = await app.inject({
+      method: "POST",
+      url: "/api/auth/dev-login",
+      payload: { handle: "nora-reef" },
+    });
+    expect(loginRes.statusCode).toBe(200);
+    const alice = loginRes.json() as { token: string; user: { id: string } };
+    const setCookieHeader = loginRes.headers["set-cookie"];
+    const cookieVal = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
+    const sessionCookie = cookieVal!.split(";")[0]!;
+
+    const draftSlug = `draft-sbx-iso-${randomUUID().slice(0, 8)}`;
+    const createRes = await app.inject({
+      method: "POST",
+      url: "/api/projects",
+      headers: { authorization: `Bearer ${alice.token}` },
+      payload: {
+        slug: draftSlug,
+        title: "Draft Isolation Probe",
+        description: "Verifying sandbox CSP and previewToken scoping on DRAFT.",
+        engine: "HTML5",
+        language: "JavaScript",
+        buildFromScratch: true,
+        githubOwner: "nora-reef",
+        githubRepo: draftSlug,
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+
+    const putRes = await app.inject({
+      method: "PUT",
+      url: `/api/projects/${draftSlug}/sandbox`,
+      headers: { authorization: `Bearer ${alice.token}` },
+      payload: {
+        runtimeType: "HTML5",
+        allowPointerLock: true,
+        inlineHtml:
+          '<!doctype html><html><head><title>Draft</title></head><body><script src="assets/boot.js"></script></body></html>',
+        filesJson: {
+          "boot.js": "window.ForkPlay && window.ForkPlay.ready();",
+        },
+      },
+    });
+    expect(putRes.statusCode).toBe(200);
+    const launchUrl = putRes.json().sandbox.launchUrl as string;
+    expect(launchUrl).toContain(`/api/sandbox/${draftSlug}/index.html?previewToken=`);
+    const previewToken = new URL(`http://localhost${launchUrl}`).searchParams.get("previewToken")!;
+    expect(previewToken).toBeTruthy();
+
+    // Ambient forkplay_session cookie MUST NOT grant access to /api/sandbox/:slug/*
+    const cookieOnlyHtml = await app.inject({
+      method: "GET",
+      url: `/api/sandbox/${draftSlug}/index.html`,
+      headers: { cookie: sessionCookie },
+    });
+    expect(cookieOnlyHtml.statusCode).toBe(404);
+
+    const cookieOnlyAsset = await app.inject({
+      method: "GET",
+      url: `/api/sandbox/${draftSlug}/assets/boot.js`,
+      headers: { cookie: sessionCookie },
+    });
+    expect(cookieOnlyAsset.statusCode).toBe(404);
+
+    // Valid scoped previewToken grants access and propagates into relative assets/ links
+    const previewHtml = await app.inject({
+      method: "GET",
+      url: launchUrl,
+    });
+    expect(previewHtml.statusCode).toBe(200);
+    expect(previewHtml.headers["set-cookie"]).toBeUndefined();
+    expect(String(previewHtml.headers["vary"] ?? "")).toContain("Origin");
+    const csp = String(previewHtml.headers["content-security-policy"] ?? "");
+    expect(csp.startsWith("sandbox allow-scripts allow-pointer-lock;")).toBe(true);
+    expect(csp).not.toContain("allow-same-origin");
+    expect(csp).not.toContain("allow-popups");
+    expect(csp).not.toContain("allow-top-navigation");
+    expect(csp).not.toContain("allow-forms");
+    expect(previewHtml.body).toContain(
+      `assets/boot.js?previewToken=${encodeURIComponent(previewToken)}`,
+    );
+
+    const previewAsset = await app.inject({
+      method: "GET",
+      url: `/api/sandbox/${draftSlug}/assets/boot.js?previewToken=${encodeURIComponent(previewToken)}`,
+    });
+    expect(previewAsset.statusCode).toBe(200);
+    expect(previewAsset.body).toContain("window.ForkPlay.ready()");
+
+    // previewToken MUST NEVER grant general API access
+    const apiMeWithPreview = await app.inject({
+      method: "GET",
+      url: "/api/auth/me",
+      headers: { authorization: `Bearer ${previewToken}` },
+    });
+    expect(apiMeWithPreview.statusCode).toBe(200);
+    expect(apiMeWithPreview.json().user).toBeNull();
+
+    const apiDesktopTokenWithPreview = await app.inject({
+      method: "POST",
+      url: "/api/auth/desktop-token",
+      headers: { authorization: `Bearer ${previewToken}` },
+    });
+    expect(apiDesktopTokenWithPreview.statusCode).toBe(401);
   });
 });

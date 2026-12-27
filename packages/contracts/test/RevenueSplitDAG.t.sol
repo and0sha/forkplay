@@ -623,6 +623,54 @@ contract RevenueSplitDAGTest is Test {
         dag.withdraw(address(evil));
     }
 
+    function test_Crit10_OwnerCannotHijackPayoutOrInstantlyReduceArbitrationTimelock() public {
+        vm.prank(registrar);
+        dag.registerProject(ID_A, alice, bytes32(0), 0, 1500);
+
+        // Contract owner (address(this)) cannot hijack creator's payout address
+        vm.expectRevert(RevenueSplitDAG.Unauthorized.selector);
+        dag.updatePayoutAddress(ID_A, attacker);
+
+        // Creator (node.payout) can rotate payout address
+        address aliceNew = makeAddr("aliceNew");
+        vm.prank(alice);
+        dag.updatePayoutAddress(ID_A, aliceNew);
+        (address currentPayout, , , , , , ) = dag.nodes(ID_A);
+        assertEq(currentPayout, aliceNew);
+
+        // Increasing timelock 0 -> 48h works immediately
+        dag.setArbitrationTimelock(48 hours);
+        assertEq(dag.arbitrationTimelockSeconds(), 48 hours);
+
+        // Instant reduction 48h -> 0 reverts
+        vm.expectRevert(RevenueSplitDAG.TimelockRequired.selector);
+        dag.setArbitrationTimelock(0);
+
+        // Schedule reduction 48h -> 12h, then cancel, then schedule 48h -> 0
+        dag.scheduleArbitrationTimelockReduction(12 hours);
+        dag.cancelArbitrationTimelockReduction();
+        assertFalse(dag.hasPendingArbitrationTimelock());
+
+        uint64 expectedReadyAt = uint64(block.timestamp + 48 hours);
+        dag.scheduleArbitrationTimelockReduction(0);
+        assertTrue(dag.hasPendingArbitrationTimelock());
+        assertEq(dag.arbitrationTimelockChangeAt(), expectedReadyAt);
+
+        // Executing before timelock elapses reverts
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                RevenueSplitDAG.TimelockChangeNotReady.selector,
+                expectedReadyAt
+            )
+        );
+        dag.executeArbitrationTimelockReduction();
+
+        vm.warp(expectedReadyAt);
+        dag.executeArbitrationTimelockReduction();
+        assertEq(dag.arbitrationTimelockSeconds(), 0);
+        assertFalse(dag.hasPendingArbitrationTimelock());
+    }
+
     function testFuzz_ArbitraryDAGAndPaymentAmountsPreserveInvariant(
         uint8 depth,
         uint16 upstreamBps,

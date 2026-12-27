@@ -76,6 +76,9 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     address public registrarSigner;
     IListingAndCurationStake public stakeContract;
     uint256 public arbitrationTimelockSeconds;
+    uint256 public pendingArbitrationTimelock;
+    uint64 public arbitrationTimelockChangeAt;
+    bool public hasPendingArbitrationTimelock;
 
     error ZeroAddress();
     error InvalidProjectId();
@@ -105,6 +108,8 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     error TimelockRequired();
     error AttachmentNotPending();
     error TimelockNotElapsed(uint64 executeAfter);
+    error NoPendingTimelockChange();
+    error TimelockChangeNotReady(uint64 executeAfter);
 
     event RegistrarUpdated(address indexed registrar, bool allowed);
     event RegistrarSignerUpdated(address indexed oldSigner, address indexed newSigner);
@@ -112,6 +117,8 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     event AllowedTokenUpdated(address indexed token, bool allowed);
     event StakeContractUpdated(address indexed oldContract, address indexed newContract);
     event ArbitrationTimelockUpdated(uint256 oldDelay, uint256 newDelay);
+    event ArbitrationTimelockChangeScheduled(uint256 newDelay, uint64 executeAfter);
+    event ArbitrationTimelockChangeCancelled();
     event ProjectRegistered(
         bytes32 indexed projectId,
         address indexed payout,
@@ -183,9 +190,48 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
     function setArbitrationTimelock(uint256 delaySeconds) external onlyOwner {
         if (delaySeconds > MAX_ARBITRATION_TIMELOCK) revert InvalidTimelock(delaySeconds);
+        if (delaySeconds < arbitrationTimelockSeconds) revert TimelockRequired();
+
+        pendingArbitrationTimelock = 0;
+        arbitrationTimelockChangeAt = 0;
+        hasPendingArbitrationTimelock = false;
+
         uint256 old = arbitrationTimelockSeconds;
         arbitrationTimelockSeconds = delaySeconds;
         emit ArbitrationTimelockUpdated(old, delaySeconds);
+    }
+
+    function scheduleArbitrationTimelockReduction(uint256 newDelay) external onlyOwner {
+        if (newDelay >= arbitrationTimelockSeconds || newDelay > MAX_ARBITRATION_TIMELOCK) {
+            revert InvalidTimelock(newDelay);
+        }
+        uint64 executeAfter = uint64(block.timestamp + arbitrationTimelockSeconds);
+        pendingArbitrationTimelock = newDelay;
+        arbitrationTimelockChangeAt = executeAfter;
+        hasPendingArbitrationTimelock = true;
+        emit ArbitrationTimelockChangeScheduled(newDelay, executeAfter);
+    }
+
+    function executeArbitrationTimelockReduction() external onlyOwner {
+        if (!hasPendingArbitrationTimelock) revert NoPendingTimelockChange();
+        if (block.timestamp < arbitrationTimelockChangeAt) {
+            revert TimelockChangeNotReady(arbitrationTimelockChangeAt);
+        }
+        uint256 old = arbitrationTimelockSeconds;
+        uint256 next = pendingArbitrationTimelock;
+        arbitrationTimelockSeconds = next;
+        pendingArbitrationTimelock = 0;
+        arbitrationTimelockChangeAt = 0;
+        hasPendingArbitrationTimelock = false;
+        emit ArbitrationTimelockUpdated(old, next);
+    }
+
+    function cancelArbitrationTimelockReduction() external onlyOwner {
+        if (!hasPendingArbitrationTimelock) revert NoPendingTimelockChange();
+        pendingArbitrationTimelock = 0;
+        arbitrationTimelockChangeAt = 0;
+        hasPendingArbitrationTimelock = false;
+        emit ArbitrationTimelockChangeCancelled();
     }
 
     function pause() external onlyOwner {
@@ -248,7 +294,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         ProjectNode storage node = nodes[projectId];
         if (!node.registered) revert ProjectNotFound(projectId);
         if (newPayout == address(0)) revert ZeroAddress();
-        if (msg.sender != node.payout && msg.sender != owner()) revert Unauthorized();
+        if (msg.sender != node.payout) revert Unauthorized();
 
         address oldPayout = node.payout;
         node.payout = newPayout;

@@ -20,6 +20,8 @@ contract DeployLocal is Script {
         address oracleSigner = vm.envOr("ORACLE_SIGNER_ADDRESS", deployer);
         address registrarSigner = vm.envOr("REGISTRAR_SIGNER_ADDRESS", oracleSigner);
         address extraRegistrar = vm.envOr("REGISTRAR_ADDRESS", address(0));
+        address extraLocker = vm.envOr("LOCKER_ADDRESS", address(0));
+        address governanceTimelock = vm.envOr("GOVERNANCE_TIMELOCK_ADDRESS", address(0));
         address protocolTreasury = vm.envOr("PROTOCOL_TREASURY_ADDRESS", deployer);
         uint256 protocolFeeBps = vm.envOr("PROTOCOL_FEE_BPS", uint256(0));
         uint256 challengeWindow = vm.envOr("BOUNTY_CHALLENGE_WINDOW_SECONDS", uint256(48 hours));
@@ -60,6 +62,9 @@ contract DeployLocal is Script {
         }
 
         stakeContract.setAuthorizedLocker(deployer, true);
+        if (extraLocker != address(0)) {
+            stakeContract.setAuthorizedLocker(extraLocker, true);
+        }
         stakeContract.setProtocolTreasury(protocolTreasury);
 
         if (challengeWindow != 48 hours) {
@@ -68,6 +73,13 @@ contract DeployLocal is Script {
 
         for (uint256 i = 0; i < anvilAccounts.length; ++i) {
             usdc.mint(anvilAccounts[i], FAUCET_MINT_AMOUNT);
+        }
+
+        if (governanceTimelock != address(0)) {
+            splitDag.transferOwnership(governanceTimelock);
+            patronageVault.transferOwnership(governanceTimelock);
+            bountyEscrow.transferOwnership(governanceTimelock);
+            stakeContract.transferOwnership(governanceTimelock);
         }
 
         vm.stopBroadcast();

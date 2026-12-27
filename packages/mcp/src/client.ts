@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { isIP, isIPv4 } from "node:net";
 import path from "node:path";
 import {
   buildBountyPrSigningMessage,
@@ -24,7 +25,191 @@ import {
 import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
-const DEFAULT_API_BASE_URL = "http://127.0.0.1:3001";
+export const DEFAULT_API_BASE_URL = "http://127.0.0.1:3001";
+const SIWE_NONCE_REGEX = /^[a-zA-Z0-9_-]{8,128}$/;
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+const MAX_SOURCE_TOTAL_BYTES = 10 * 1024 * 1024;
+
+const METADATA_HOSTNAMES = new Set([
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "instance-data",
+  "169.254.169.254",
+]);
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((segment) => Number.parseInt(segment, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false;
+}
+
+function expandIpv6Hextets(rawIp: string): number[] | null {
+  const zoneIdx = rawIp.indexOf("%");
+  const ip = zoneIdx === -1 ? rawIp : rawIp.slice(0, zoneIdx);
+  const dblIdx = ip.indexOf("::");
+  if (dblIdx !== -1 && ip.indexOf("::", dblIdx + 2) !== -1) {
+    return null;
+  }
+
+  const parseGroup = (group: string): number[] | null => {
+    if (!group) return [];
+    const tokens = group.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1 || !isIPv4(tok)) return null;
+        const octets = tok.split(".").map((n) => Number.parseInt(n, 10));
+        out.push(((octets[0]! << 8) | octets[1]!) >>> 0);
+        out.push(((octets[2]! << 8) | octets[3]!) >>> 0);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  if (dblIdx === -1) {
+    const hextets = parseGroup(ip);
+    return hextets && hextets.length === 8 ? hextets : null;
+  }
+
+  const left = parseGroup(ip.slice(0, dblIdx));
+  const right = parseGroup(ip.slice(dblIdx + 2));
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isPrivateOrReservedIpv6(ip: string): boolean {
+  const h = expandIpv6Hextets(ip);
+  if (!h) return true;
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const allZeroPrefix = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0;
+  // :: (unspecified) and ::1 (loopback) and ::/96
+  if (allZeroPrefix) {
+    if ((h6 === 0 && h7 === 0) || (h6 === 0 && h7 === 1)) return true;
+    return true;
+  }
+  // ::ffff:0:0/96 (IPv4-mapped)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    const ipv4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
+    return isPrivateOrReservedIpv4(ipv4);
+  }
+  // 64:ff9b::/96 (NAT64)
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return true;
+  }
+  // 2001::/32 (Teredo) and 2002::/16 (6to4)
+  if ((h0 === 0x2001 && h1 === 0x0000) || h0 === 0x2002) return true;
+  // fc00::/7 (ULA)
+  if ((h0 & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 (link-local) and fec0::/10 (site-local)
+  if ((h0 & 0xffc0) === 0xfe80 || (h0 & 0xffc0) === 0xfec0) return true;
+  // ff00::/8 (multicast)
+  if ((h0 & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+export function validateApiBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error("apiBaseUrl cannot be empty.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid apiBaseUrl: "${rawUrl}"`);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error("Refusing apiBaseUrl with embedded credentials.");
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error("Refusing apiBaseUrl with query string or fragment.");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported protocol "${parsed.protocol}" in apiBaseUrl.`);
+  }
+
+  const rawHost = parsed.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+  if (!rawHost) {
+    throw new Error("apiBaseUrl is missing a hostname.");
+  }
+  if (METADATA_HOSTNAMES.has(rawHost)) {
+    throw new Error(`Refusing metadata/internal hostname in apiBaseUrl: "${rawHost}".`);
+  }
+
+  const isProd = process.env.NODE_ENV === "production";
+  const isDevLocalHost = rawHost === "localhost" || rawHost === "127.0.0.1" || rawHost === "::1";
+
+  if (parsed.protocol === "http:") {
+    if (isProd) {
+      throw new Error("Refusing insecure http:// apiBaseUrl in production; https:// is required.");
+    }
+    if (!isDevLocalHost) {
+      throw new Error(
+        `Refusing non-local http:// apiBaseUrl ("${rawHost}"); use https:// or http://localhost / http://127.0.0.1 in development.`,
+      );
+    }
+  } else {
+    if (isProd && isDevLocalHost) {
+      throw new Error(`Refusing local/loopback apiBaseUrl ("${rawHost}") in production.`);
+    }
+    if (!isDevLocalHost) {
+      const ipKind = isIP(rawHost);
+      if (ipKind === 4 && isPrivateOrReservedIpv4(rawHost)) {
+        throw new Error(`Refusing private or reserved IPv4 address in apiBaseUrl: "${rawHost}".`);
+      }
+      if (ipKind === 6 && isPrivateOrReservedIpv6(rawHost)) {
+        throw new Error(`Refusing private or reserved IPv6 address in apiBaseUrl: "${rawHost}".`);
+      }
+      if (
+        ipKind === 0 &&
+        (!rawHost.includes(".") || rawHost.endsWith(".local") || rawHost.endsWith(".internal"))
+      ) {
+        throw new Error(`Refusing internal or single-label hostname in apiBaseUrl: "${rawHost}".`);
+      }
+    }
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath}`;
+}
 
 const CODE_FILE_EXTENSIONS = new Set([
   ".ts",
@@ -191,47 +376,191 @@ export function inferMimeType(filePath: string): string {
   return "application/octet-stream";
 }
 
-export async function collectLocalSourceFiles(
-  targetDir: string,
-  options: { maxFiles?: number; maxFileBytes?: number } = {},
-): Promise<SourceFileSnapshot[]> {
-  const maxFiles = options.maxFiles ?? 120;
-  const maxFileBytes = options.maxFileBytes ?? 250_000;
-  const root = path.resolve(targetDir);
-  const collected: SourceFileSnapshot[] = [];
+export interface ResolveSafeWorkspacePathOptions {
+  expectedType?: "file" | "dir" | "any";
+  maxBytes?: number;
+}
 
-  async function walk(currentDir: string): Promise<void> {
-    if (collected.length >= maxFiles) return;
-    const entries = await readdir(currentDir, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+export async function resolveSafeWorkspacePath(
+  targetPath: string,
+  workspaceRoot: string = process.cwd(),
+  options: ResolveSafeWorkspacePathOptions = {},
+): Promise<string> {
+  if (
+    typeof targetPath !== "string" ||
+    targetPath.trim().length === 0 ||
+    targetPath.includes("\0")
+  ) {
+    throw new Error("Invalid file or directory path.");
+  }
+  if (
+    typeof workspaceRoot !== "string" ||
+    workspaceRoot.trim().length === 0 ||
+    workspaceRoot.includes("\0")
+  ) {
+    throw new Error("Invalid workspaceRoot.");
+  }
 
-    for (const entry of entries) {
-      if (collected.length >= maxFiles) break;
-      if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name) || entry.name.startsWith(".")) {
-          continue;
-        }
-        await walk(path.join(currentDir, entry.name));
-      } else if (entry.isFile()) {
-        const ext = path.extname(entry.name).toLowerCase();
-        if (!CODE_FILE_EXTENSIONS.has(ext)) continue;
-        const fullPath = path.join(currentDir, entry.name);
-        const info = await stat(fullPath);
-        if (info.size <= 0 || info.size > maxFileBytes) continue;
-        const content = await readFile(fullPath, "utf8");
-        const relPath = path.relative(root, fullPath).split(path.sep).join("/");
-        collected.push({ path: relPath, content });
+  const resolvedRootInput = path.resolve(workspaceRoot);
+  const rootLstat = await lstat(resolvedRootInput);
+  if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    throw new Error(`Workspace root must be a regular directory: "${workspaceRoot}".`);
+  }
+  const realRoot = await realpath(resolvedRootInput);
+
+  const candidatePath = path.resolve(resolvedRootInput, targetPath);
+  const normInputRoot =
+    process.platform === "win32" ? resolvedRootInput.toLowerCase() : resolvedRootInput;
+  const normCandidate = process.platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+  const lexicalRel = path.relative(normInputRoot, normCandidate);
+  if (lexicalRel.startsWith("..") || path.isAbsolute(lexicalRel)) {
+    throw new Error(`Access denied: path "${targetPath}" escapes workspace root.`);
+  }
+
+  if (lexicalRel.length > 0) {
+    const rawRel = path.relative(resolvedRootInput, candidatePath);
+    const segments = rawRel.split(path.sep).filter(Boolean);
+    let cursor = resolvedRootInput;
+    for (const seg of segments) {
+      cursor = path.join(cursor, seg);
+      const segStat = await lstat(cursor);
+      if (segStat.isSymbolicLink()) {
+        throw new Error(`Access denied: symbolic links are not permitted ("${cursor}").`);
       }
     }
   }
 
-  await walk(root);
+  const targetStat = await lstat(candidatePath);
+  if (targetStat.isSymbolicLink()) {
+    throw new Error(`Access denied: symbolic links are not permitted ("${targetPath}").`);
+  }
+
+  const expectedType = options.expectedType ?? "any";
+  if (expectedType === "file" && !targetStat.isFile()) {
+    throw new Error(`Access denied: expected a regular file at "${targetPath}".`);
+  }
+  if (expectedType === "dir" && !targetStat.isDirectory()) {
+    throw new Error(`Access denied: expected a directory at "${targetPath}".`);
+  }
+  if (expectedType === "any" && !targetStat.isFile() && !targetStat.isDirectory()) {
+    throw new Error(`Access denied: unsupported filesystem entry type at "${targetPath}".`);
+  }
+
+  if (options.maxBytes !== undefined && targetStat.isFile() && targetStat.size > options.maxBytes) {
+    throw new Error(
+      `Access denied: file "${targetPath}" (${targetStat.size} bytes) exceeds size cap (${options.maxBytes} bytes).`,
+    );
+  }
+
+  const realTarget = await realpath(candidatePath);
+  const normRealRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+  const normRealTarget = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+  const realRel = path.relative(normRealRoot, normRealTarget);
+  if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    throw new Error(`Access denied: resolved path "${targetPath}" escapes workspace root.`);
+  }
+
+  return realTarget;
+}
+
+async function readFileBounded(safePath: string, maxBytes: number): Promise<Buffer> {
+  const fh = await open(safePath, "r");
+  try {
+    const info = await fh.stat();
+    if (!info.isFile()) {
+      throw new Error(`Access denied: "${safePath}" is not a regular file.`);
+    }
+    if (info.size > maxBytes) {
+      throw new Error(
+        `Access denied: file "${safePath}" (${info.size} bytes) exceeds size cap (${maxBytes} bytes).`,
+      );
+    }
+    return await fh.readFile();
+  } finally {
+    await fh.close();
+  }
+}
+
+export async function collectLocalSourceFiles(
+  targetDir: string,
+  options: {
+    maxFiles?: number;
+    maxFileBytes?: number;
+    maxTotalBytes?: number;
+    workspaceRoot?: string;
+  } = {},
+): Promise<SourceFileSnapshot[]> {
+  const maxFiles = options.maxFiles ?? 120;
+  const maxFileBytes = options.maxFileBytes ?? 250_000;
+  const maxTotalBytes = options.maxTotalBytes ?? MAX_SOURCE_TOTAL_BYTES;
+  const workspaceRoot = options.workspaceRoot ?? process.cwd();
+  const safeRoot = await resolveSafeWorkspacePath(targetDir, workspaceRoot, {
+    expectedType: "dir",
+  });
+  const collected: SourceFileSnapshot[] = [];
+  let totalBytes = 0;
+
+  async function walk(currentDir: string): Promise<void> {
+    if (collected.length >= maxFiles || totalBytes >= maxTotalBytes) return;
+    const entries = await readdir(currentDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (collected.length >= maxFiles || totalBytes >= maxTotalBytes) break;
+      if (entry.name.startsWith(".") || IGNORED_DIRS.has(entry.name)) {
+        continue;
+      }
+
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(
+          `Access denied: symbolic links are not permitted in workspace ("${fullPath}").`,
+        );
+      }
+
+      if (entry.isDirectory()) {
+        const safeSubDir = await resolveSafeWorkspacePath(fullPath, safeRoot, {
+          expectedType: "dir",
+        });
+        await walk(safeSubDir);
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!CODE_FILE_EXTENSIONS.has(ext)) continue;
+        const safeFile = await resolveSafeWorkspacePath(fullPath, safeRoot, {
+          expectedType: "file",
+          maxBytes: maxFileBytes,
+        });
+        const info = await lstat(safeFile);
+        if (info.size <= 0) continue;
+        if (totalBytes + info.size > maxTotalBytes) {
+          throw new Error(
+            `Access denied: collected workspace sources exceed total size cap (${maxTotalBytes} bytes).`,
+          );
+        }
+        const buf = await readFileBounded(safeFile, maxFileBytes);
+        totalBytes += buf.byteLength;
+        const relPath = path.relative(safeRoot, safeFile).split(path.sep).join("/");
+        collected.push({ path: relPath, content: buf.toString("utf8") });
+      }
+    }
+  }
+
+  await walk(safeRoot);
   return collected;
 }
 
-export async function readLocalManifest(manifestPath: string): Promise<ForkPlayManifest> {
-  const raw = await readFile(manifestPath, "utf8");
-  const json = JSON.parse(raw) as unknown;
+export async function readLocalManifest(
+  manifestPath: string,
+  options: { workspaceRoot?: string; maxBytes?: number } = {},
+): Promise<ForkPlayManifest> {
+  const workspaceRoot = options.workspaceRoot ?? process.cwd();
+  const maxBytes = options.maxBytes ?? MAX_MANIFEST_BYTES;
+  const safePath = await resolveSafeWorkspacePath(manifestPath, workspaceRoot, {
+    expectedType: "file",
+    maxBytes,
+  });
+  const bytes = await readFileBounded(safePath, maxBytes);
+  const json = JSON.parse(bytes.toString("utf8")) as unknown;
   return ForkPlayManifestSchema.parse(json);
 }
 
@@ -259,7 +588,7 @@ export class ForkPlayApiClient {
   constructor(options: ForkPlayClientOptions = {}) {
     const rawBase =
       options.apiBaseUrl?.trim() || process.env.FORKPLAY_API_URL?.trim() || DEFAULT_API_BASE_URL;
-    this.apiBaseUrl = rawBase.replace(/\/+$/, "");
+    this.apiBaseUrl = validateApiBaseUrl(rawBase);
     this.token = options.token?.trim() || process.env.FORKPLAY_TOKEN?.trim() || null;
     this.fetchFn = options.fetchFn ?? fetch;
   }
@@ -318,14 +647,29 @@ export class ForkPlayApiClient {
       headers.set("cookie", cookieHeader);
     }
 
-    const url = endpoint.startsWith("http")
-      ? endpoint
-      : `${this.apiBaseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(endpoint) || endpoint.startsWith("//")) {
+      throw new Error(
+        `Refusing external or absolute URL endpoint in ForkPlayApiClient: ${endpoint}`,
+      );
+    }
+
+    const url = `${this.apiBaseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
+    if (new URL(url).origin !== new URL(this.apiBaseUrl).origin) {
+      throw new Error(`Resolved request URL origin escaped apiBaseUrl: ${url}`);
+    }
 
     const res = await this.fetchFn(url, {
       ...init,
       headers,
+      redirect: "error",
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new ForkPlayHttpError(
+        res.status,
+        "REDIRECT_BLOCKED",
+        `Refusing HTTP redirect (${res.status}) calling ${endpoint}`,
+      );
+    }
     this.captureSetCookies(res);
 
     const text = await res.text();
@@ -362,34 +706,97 @@ export class ForkPlayApiClient {
     privateKey: Hex,
     options: { domain?: string; uri?: string; chainId?: number } = {},
   ): Promise<{ token: string; walletAddress: string }> {
-    let chainId = options.chainId;
-    let domain = options.domain;
-    let uri = options.uri;
+    const baseUrl = new URL(this.apiBaseUrl);
+    const domain = baseUrl.host;
+    const uri = baseUrl.origin;
 
-    if (!chainId || !domain || !uri) {
+    if (options.domain !== undefined && options.domain !== domain) {
+      throw new Error(
+        `SIWE domain mismatch: "${options.domain}" does not match apiBaseUrl host "${domain}".`,
+      );
+    }
+    if (options.uri !== undefined) {
+      let parsedOptUri: URL;
       try {
-        const health = await this.requestJson<{
-          chain?: { chainId?: number };
-          branding?: { domain?: string };
-        }>("/api/health");
-        chainId = chainId ?? health.chain?.chainId ?? 31337;
-        const defaultDomain =
-          typeof health.branding?.domain === "string" && health.branding.domain.length > 0
-            ? health.branding.domain
-            : "localhost:3000";
-        domain = domain ?? defaultDomain;
-        uri = uri ?? `http://${domain}`;
+        parsedOptUri = new URL(options.uri);
       } catch {
-        chainId = chainId ?? 31337;
-        domain = domain ?? "localhost:3000";
-        uri = uri ?? "http://localhost:3000";
+        throw new Error(`Invalid SIWE uri option: "${options.uri}".`);
+      }
+      if (parsedOptUri.origin !== uri) {
+        throw new Error(
+          `SIWE uri mismatch: "${options.uri}" does not match apiBaseUrl origin "${uri}".`,
+        );
       }
     }
 
-    const nonceRes = await this.requestJson<{ nonce: string; issuedAt: string }>(
+    const envChainIdRaw = process.env.FORKPLAY_CHAIN_ID?.trim();
+    let expectedEnvChainId: number | undefined;
+    if (envChainIdRaw && envChainIdRaw.length > 0) {
+      if (!/^\d+$/.test(envChainIdRaw)) {
+        throw new Error(`Invalid FORKPLAY_CHAIN_ID environment variable: "${envChainIdRaw}".`);
+      }
+      const parsedEnvChainId = Number(envChainIdRaw);
+      if (!Number.isSafeInteger(parsedEnvChainId) || parsedEnvChainId <= 0) {
+        throw new Error(`Invalid FORKPLAY_CHAIN_ID environment variable: "${envChainIdRaw}".`);
+      }
+      expectedEnvChainId = parsedEnvChainId;
+    }
+
+    let chainId = options.chainId ?? expectedEnvChainId;
+    if (chainId === undefined) {
+      try {
+        const health = await this.requestJson<{
+          chain?: { chainId?: unknown };
+        }>("/api/health");
+        if (health.chain?.chainId !== undefined) {
+          if (
+            typeof health.chain.chainId !== "number" ||
+            !Number.isInteger(health.chain.chainId) ||
+            !Number.isSafeInteger(health.chain.chainId) ||
+            health.chain.chainId <= 0
+          ) {
+            throw new Error(
+              `Invalid chainId returned by /api/health: ${String(health.chain.chainId)}`,
+            );
+          }
+          chainId = health.chain.chainId;
+        } else {
+          chainId = 31337;
+        }
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          err.message.startsWith("Invalid chainId returned by /api/health")
+        ) {
+          throw err;
+        }
+        chainId = 31337;
+      }
+    }
+
+    if (
+      typeof chainId !== "number" ||
+      !Number.isInteger(chainId) ||
+      !Number.isSafeInteger(chainId) ||
+      chainId <= 0
+    ) {
+      throw new Error(`Invalid SIWE chainId: ${String(chainId)}.`);
+    }
+
+    if (expectedEnvChainId !== undefined && chainId !== expectedEnvChainId) {
+      throw new Error(
+        `SIWE chainId (${chainId}) does not match configured FORKPLAY_CHAIN_ID (${expectedEnvChainId}).`,
+      );
+    }
+
+    const nonceRes = await this.requestJson<{ nonce: unknown; issuedAt?: string }>(
       "/api/auth/siwe/nonce",
       { method: "POST" },
     );
+
+    if (typeof nonceRes.nonce !== "string" || !SIWE_NONCE_REGEX.test(nonceRes.nonce)) {
+      throw new Error("Invalid SIWE nonce received from server.");
+    }
 
     const account = privateKeyToAccount(privateKey);
     const message = [
@@ -492,12 +899,20 @@ export class ForkPlayApiClient {
     purpose: UploadPurpose;
     projectSlug?: string;
     mimeType?: string;
+    workspaceRoot?: string;
   }): Promise<{ asset: UploadedAssetSummary; sha256: string }> {
-    const absPath = path.resolve(params.filePath);
-    const bytes = await readFile(absPath);
+    const safePath = await resolveSafeWorkspacePath(
+      params.filePath,
+      params.workspaceRoot ?? process.cwd(),
+      {
+        expectedType: "file",
+        maxBytes: MAX_UPLOAD_BYTES,
+      },
+    );
+    const bytes = await readFileBounded(safePath, MAX_UPLOAD_BYTES);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
-    const filename = path.basename(absPath);
-    const mimeType = params.mimeType ?? inferMimeType(absPath);
+    const filename = path.basename(safePath);
+    const mimeType = params.mimeType ?? inferMimeType(safePath);
 
     if (bytes.byteLength <= 9 * 1024 * 1024) {
       const payload = DirectUploadJsonRequestSchema.parse({
@@ -530,7 +945,15 @@ export class ForkPlayApiClient {
       method: "POST",
       headers,
       body: form,
+      redirect: "error",
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new ForkPlayHttpError(
+        res.status,
+        "REDIRECT_BLOCKED",
+        `Refusing HTTP redirect (${res.status}) during upload`,
+      );
+    }
     this.captureSetCookies(res);
     const text = await res.text();
     const parsed = text
@@ -554,9 +977,13 @@ export async function runLocalWinnowingCheck(params: {
   targetDir: string;
   parentSlug?: string;
   apiClient: ForkPlayApiClient;
+  workspaceRoot?: string;
 }): Promise<LocalWinnowingCheckOutcome> {
-  const absDir = path.resolve(params.targetDir);
-  const files = await collectLocalSourceFiles(absDir);
+  const workspaceRoot = params.workspaceRoot ?? process.cwd();
+  const absDir = await resolveSafeWorkspacePath(params.targetDir, workspaceRoot, {
+    expectedType: "dir",
+  });
+  const files = await collectLocalSourceFiles(absDir, { workspaceRoot });
   const localFingerprint = fingerprintCodebase(files);
 
   let manifest: ForkPlayManifest | null = null;
@@ -565,7 +992,7 @@ export async function runLocalWinnowingCheck(params: {
 
   if (existsSync(manifestPath)) {
     try {
-      manifest = await readLocalManifest(manifestPath);
+      manifest = await readLocalManifest(manifestPath, { workspaceRoot });
     } catch (err) {
       manifestError = err instanceof Error ? err.message : "Invalid forkplay.json";
     }

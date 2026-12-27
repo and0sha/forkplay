@@ -28,27 +28,47 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
       }),
     ).toThrow(/Unsafe production environment/);
 
+    expect(() =>
+      loadEnv({
+        NODE_ENV: "production",
+        CHAIN_ID: "8453",
+        DEPLOYER_PRIVATE_KEY: `0x${"1".repeat(64)}`,
+        ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`,
+        SESSION_SECRET: "a-very-secure-random-production-session-secret-64chars",
+        GITHUB_WEBHOOK_SECRET: "prod-github-webhook-hmac-secret",
+        GITHUB_TOKEN: "",
+        ENABLE_DEV_AUTH: "false",
+        ENABLE_WEBHOOK_SIMULATOR: "false",
+      }),
+    ).toThrow(/GITHUB_TOKEN/);
+
     const prodEnv = loadEnv({
       NODE_ENV: "production",
       CHAIN_ID: "8453",
       DEPLOYER_PRIVATE_KEY: `0x${"1".repeat(64)}`,
       ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`,
+      REGISTRAR_PRIVATE_KEY: `0x${"3".repeat(64)}`,
+      LOCKER_PRIVATE_KEY: `0x${"4".repeat(64)}`,
       SESSION_SECRET: "a-very-secure-random-production-session-secret-64chars",
       GITHUB_WEBHOOK_SECRET: "prod-github-webhook-hmac-secret",
+      GITHUB_TOKEN: "ghp_prod_token_1234567890",
       ENABLE_DEV_AUTH: "false",
       ENABLE_WEBHOOK_SIMULATOR: "false",
       INDEXER_CONFIRMATIONS: "1",
     });
     expect(prodEnv.INDEXER_CONFIRMATIONS).toBe(3);
+    expect(prodEnv.REGISTRAR_PRIVATE_KEY).toBe(`0x${"3".repeat(64)}`);
+    expect(prodEnv.LOCKER_PRIVATE_KEY).toBe(`0x${"4".repeat(64)}`);
   });
 
-  it("MockStripeAdapter enforces PENDING -> CONFIRMED binding, blocks forged IDs, and prevents replay", async () => {
+  it("MockStripeAdapter enforces PENDING -> CONFIRMED binding, buyerId/curatorRefId, blocks forged IDs, and prevents replay", async () => {
     const projectId = randomUUID();
+    const buyerId = randomUUID();
     const session = await defaultPaymentAdapter.createCheckoutSession({
       kind: "DONATION",
       projectId,
       amountUsdc: "25.000000",
-      buyerId: randomUUID(),
+      buyerId,
     });
     expect(session.status).toBe("PENDING");
     expect(session.fiatAmountMinor).toBe(2500);
@@ -57,6 +77,7 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
     const pendingCheck = await defaultPaymentAdapter.verifyPayment(session.externalPaymentId, {
       kind: "DONATION",
       projectId,
+      buyerId,
       amountUsdc: "25.000000",
     });
     expect(pendingCheck.confirmed).toBe(false);
@@ -71,19 +92,29 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
     );
     expect(completed.confirmed).toBe(true);
 
-    // Wrong project/amount binding must fail
+    // Wrong project/amount/buyer binding must fail
     const wrongBinding = await defaultPaymentAdapter.verifyPayment(session.externalPaymentId, {
       kind: "DONATION",
       projectId: randomUUID(),
+      buyerId,
       amountUsdc: "25.000000",
     });
     expect(wrongBinding.confirmed).toBe(false);
+
+    const wrongBuyer = await defaultPaymentAdapter.verifyPayment(session.externalPaymentId, {
+      kind: "DONATION",
+      projectId,
+      buyerId: randomUUID(),
+      amountUsdc: "25.000000",
+    });
+    expect(wrongBuyer.confirmed).toBe(false);
 
     // Correct binding succeeds on a fresh adapter instance (proves PostgreSQL persistence)
     const freshAdapter = new MockStripeAdapter();
     const verified = await freshAdapter.verifyPayment(session.externalPaymentId, {
       kind: "DONATION",
       projectId,
+      buyerId,
       amountUsdc: "25.000000",
     });
     expect(verified.confirmed).toBe(true);
@@ -96,16 +127,21 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
     const afterConsume = await freshAdapter.verifyPayment(session.externalPaymentId);
     expect(afterConsume.confirmed).toBe(false);
 
+    const buyerId2 = randomUUID();
     const session2 = await defaultPaymentAdapter.createCheckoutSession({
       kind: "DONATION",
       projectId,
       amountUsdc: "10.000000",
-      buyerId: randomUUID(),
+      buyerId: buyerId2,
     });
     await defaultPaymentAdapter.completeCheckoutSession(session2.externalPaymentId);
     const refunded = await defaultPaymentAdapter.refund(session2.externalPaymentId);
     expect(refunded.refunded).toBe(true);
-    const afterRefund = await defaultPaymentAdapter.verifyPayment(session2.externalPaymentId);
+    const afterRefund = await defaultPaymentAdapter.verifyPayment(session2.externalPaymentId, {
+      kind: "DONATION",
+      projectId,
+      buyerId: buyerId2,
+    });
     expect(afterRefund.confirmed).toBe(false);
   });
 

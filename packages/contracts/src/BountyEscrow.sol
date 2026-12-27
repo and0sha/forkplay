@@ -179,6 +179,7 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     ) external nonReentrant whenNotPaused {
         if (bountyId == bytes32(0)) revert InvalidBountyId();
         if (creator == address(0)) revert ZeroAddress();
+        if (msg.sender != creator) revert Unauthorized();
         if (bounties[bountyId].creator != address(0)) revert BountyAlreadyExists();
         if (deadline <= block.timestamp) revert InvalidDeadline();
         if (block.timestamp > sigExpiry) revert SignatureExpired();

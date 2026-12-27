@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { inflateRawSync } from "node:zlib";
@@ -386,17 +386,144 @@ export async function readSandboxBundleBuffer(bundleStorageKey: string): Promise
   }
 }
 
-export function injectForkPlayBridge(html: string, slug: string, sdkVersion = "2.0"): string {
-  if (html.includes("__forkplay_bridge_injected__")) {
-    return html;
+const SANDBOX_PREVIEW_TTL_SECONDS = 300;
+const SANDBOX_PREVIEW_PREFIX = "sbxp";
+
+export interface SandboxPreviewTokenPayload {
+  projectId: string;
+  slug: string;
+  sub: string;
+  exp: number;
+}
+
+export function createSandboxPreviewToken(params: {
+  projectId: string;
+  slug: string;
+  userId: string;
+  ttlSeconds?: number;
+}): string {
+  const exp = Math.floor(Date.now() / 1000) + (params.ttlSeconds ?? SANDBOX_PREVIEW_TTL_SECONDS);
+  const payload: SandboxPreviewTokenPayload = {
+    projectId: params.projectId,
+    slug: params.slug,
+    sub: params.userId,
+    exp,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = createHmac("sha256", env.SESSION_SECRET)
+    .update(`${SANDBOX_PREVIEW_PREFIX}:${encoded}`)
+    .digest("base64url");
+  return `${SANDBOX_PREVIEW_PREFIX}.${encoded}.${sig}`;
+}
+
+export function verifySandboxPreviewToken(
+  token: string,
+  expectedProjectId: string,
+  expectedSlug: string,
+): SandboxPreviewTokenPayload | null {
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== SANDBOX_PREVIEW_PREFIX) {
+    return null;
   }
+  const [, encoded, providedSig] = parts;
+  if (!encoded || !providedSig) {
+    return null;
+  }
+
+  const expectedSig = createHmac("sha256", env.SESSION_SECRET)
+    .update(`${SANDBOX_PREVIEW_PREFIX}:${encoded}`)
+    .digest("base64url");
+  const providedBuf = Buffer.from(providedSig, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8"),
+    ) as SandboxPreviewTokenPayload;
+    if (
+      !parsed ||
+      parsed.projectId !== expectedProjectId ||
+      parsed.slug !== expectedSlug ||
+      typeof parsed.sub !== "string" ||
+      !parsed.sub ||
+      typeof parsed.exp !== "number" ||
+      parsed.exp <= Math.floor(Date.now() / 1000)
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function appendPreviewTokenToHtmlAssets(html: string, previewToken: string): string {
+  const encodedToken = encodeURIComponent(previewToken);
+  return html.replace(
+    /((?:src|href|data)\s*=\s*["'])(?:\.\/)?(assets\/[^"'?#]+)(\?[^"']*)?(["'])/gi,
+    (_full, prefix: string, assetPath: string, query: string | undefined, quote: string) => {
+      const q = query ?? "";
+      if (q.includes("previewToken=")) {
+        return `${prefix}${assetPath}${q}${quote}`;
+      }
+      const sep = q ? "&" : "?";
+      return `${prefix}${assetPath}${q}${sep}previewToken=${encodedToken}${quote}`;
+    },
+  );
+}
+
+export function injectForkPlayBridge(
+  html: string,
+  slug: string,
+  sdkVersion = "2.0",
+  previewToken?: string,
+): string {
+  const preparedHtml = previewToken ? appendPreviewTokenToHtmlAssets(html, previewToken) : html;
+  if (preparedHtml.includes("__forkplay_bridge_injected__")) {
+    return preparedHtml;
+  }
+
+  const previewForwarderSnippet = previewToken
+    ? `
+  (function(){
+    var pt = ${JSON.stringify(previewToken)};
+    var encPt = encodeURIComponent(pt);
+    function attachToken(u){
+      if (typeof u !== "string") return u;
+      var trimmed = u.trim();
+      var prefixMatch = /^(?:\\.\\/)?assets\\//.test(trimmed) || trimmed.indexOf("/api/sandbox/" + encodeURIComponent(slug) + "/assets/") === 0;
+      if (!prefixMatch || trimmed.indexOf("previewToken=") !== -1) return u;
+      return trimmed + (trimmed.indexOf("?") === -1 ? "?" : "&") + "previewToken=" + encPt;
+    }
+    if (typeof window.fetch === "function") {
+      var origFetch = window.fetch.bind(window);
+      window.fetch = function(input, init){
+        if (typeof input === "string") {
+          return origFetch(attachToken(input), init);
+        }
+        return origFetch(input, init);
+      };
+    }
+    if (typeof window.XMLHttpRequest === "function" && window.XMLHttpRequest.prototype && window.XMLHttpRequest.prototype.open) {
+      var origOpen = window.XMLHttpRequest.prototype.open;
+      window.XMLHttpRequest.prototype.open = function(method, url){
+        var args = Array.prototype.slice.call(arguments);
+        if (typeof url === "string") args[1] = attachToken(url);
+        return origOpen.apply(this, args);
+      };
+    }
+  })();`
+    : "";
 
   const bridgeScript = `<script data-forkplay-sdk="${sdkVersion}">
 /* __forkplay_bridge_injected__ */
 (function(){
   if (window.ForkPlay) return;
   var slug = ${JSON.stringify(slug)};
-  var version = ${JSON.stringify(sdkVersion)};
+  var version = ${JSON.stringify(sdkVersion)};${previewForwarderSnippet}
   var reqSeq = 0;
   var pending = Object.create(null);
   var pendingCount = 0;
@@ -588,7 +715,7 @@ export function injectForkPlayBridge(html: string, slug: string, sdkVersion = "2
 })();
 </script>`;
 
-  const maskedHtml = html.replace(
+  const maskedHtml = preparedHtml.replace(
     /<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>|<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*$/gi,
     (match) => " ".repeat(match.length),
   );
@@ -596,16 +723,16 @@ export function injectForkPlayBridge(html: string, slug: string, sdkVersion = "2
   const headCloseMatch = /<\/head>/i.exec(maskedHtml);
   if (headCloseMatch) {
     const idx = headCloseMatch.index;
-    return `${html.slice(0, idx)}${bridgeScript}\n${html.slice(idx)}`;
+    return `${preparedHtml.slice(0, idx)}${bridgeScript}\n${preparedHtml.slice(idx)}`;
   }
 
   const bodyOpenMatch = /<body[^>]*>/i.exec(maskedHtml);
   if (bodyOpenMatch) {
     const endIdx = bodyOpenMatch.index + bodyOpenMatch[0].length;
-    return `${html.slice(0, endIdx)}\n${bridgeScript}${html.slice(endIdx)}`;
+    return `${preparedHtml.slice(0, endIdx)}\n${bridgeScript}${preparedHtml.slice(endIdx)}`;
   }
 
-  return `${bridgeScript}\n${html}`;
+  return `${bridgeScript}\n${preparedHtml}`;
 }
 
 function tryExtractOrigin(rawUrl: string | undefined): string | null {
@@ -623,6 +750,7 @@ export function buildSandboxCspHeader(params: {
   slug: string;
   runtimeType: SandboxRuntimeType;
   requestOrigin?: string;
+  allowPointerLock?: boolean;
 }): string {
   const webOrigins = new Set<string>();
   const apiOrigins = new Set<string>();
@@ -656,8 +784,12 @@ export function buildSandboxCspHeader(params: {
   const pyodideToken = pyodideOrigin ? ` ${pyodideOrigin}` : "";
   const connectSrc = pyodideOrigin ? pyodideOrigin : "'none'";
   const frameAncestors = ["'self'", ...Array.from(webOrigins)].join(" ");
+  const sandboxDirective = params.allowPointerLock
+    ? "sandbox allow-scripts allow-pointer-lock"
+    : "sandbox allow-scripts";
 
   return [
+    sandboxDirective,
     `default-src ${assetBases} blob: data:`,
     `script-src ${assetBases} 'unsafe-inline' 'wasm-unsafe-eval' blob:${pyodideToken}`,
     `style-src ${assetBases} 'unsafe-inline'`,

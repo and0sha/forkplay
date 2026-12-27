@@ -43,7 +43,7 @@ contract VaultDAGHandler is Test {
 
     function subscribe(uint160 patronSeed, uint256 amountSeed, uint64 durationSeed) external {
         address patron = address(uint160(bound(patronSeed, 600, 610)));
-        uint256 amount = bound(amountSeed, 1, 10_000e6);
+        uint256 amount = bound(amountSeed, vault.MIN_SUBSCRIPTION_AMOUNT(), 10_000e6);
         uint64 duration = uint64(bound(durationSeed, 1 days, 365 days));
 
         usdc.mint(patron, amount);
@@ -85,6 +85,9 @@ contract PatronageVaultTest is Test {
     PatronageVault internal vault;
     ListingAndCurationStake internal stakeContract;
 
+    uint256 internal quotePk = 0xCAFE;
+    address internal quoteSigner;
+
     address internal creatorA = makeAddr("creatorA");
     address internal creatorB = makeAddr("creatorB");
     address internal curator = makeAddr("curator");
@@ -106,6 +109,9 @@ contract PatronageVaultTest is Test {
 
         dag.registerProject(GAME_A, creatorA, bytes32(0), 0, 1500);
         dag.registerProject(FORK_B, creatorB, GAME_A, 3750, 1500);
+
+        quoteSigner = vm.addr(quotePk);
+        vault.setQuoteSigner(quoteSigner);
 
         usdc.mint(patron, 1_000e6);
         usdc.mint(curator, 100e6);
@@ -209,6 +215,207 @@ contract PatronageVaultTest is Test {
         );
         vault.donate(FORK_B, 10e6, curator, 201);
         vm.stopPrank();
+    }
+
+    function _signTierQuote(
+        uint256 signerPk,
+        bytes32 projectId,
+        uint256 tierId,
+        uint256 minAmount,
+        uint64 durationSeconds,
+        uint256 sigExpiry,
+        uint256 nonce
+    ) internal view returns (bytes memory) {
+        bytes32 structHash = keccak256(
+            abi.encode(
+                vault.TIER_QUOTE_TYPEHASH(),
+                projectId,
+                tierId,
+                minAmount,
+                durationSeconds,
+                sigExpiry,
+                nonce
+            )
+        );
+        bytes32 digest = keccak256(
+            abi.encodePacked("\x19\x01", vault.domainSeparator(), structHash)
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerPk, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function test_Crit03_RejectsMicroUsdcAndExcessiveBillingPeriodAndEnforcesTierConfigs() public {
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 100e6);
+
+        // 1 micro-USDC rejected with valid billing period
+        vm.expectRevert(
+            abi.encodeWithSelector(PatronageVault.AmountBelowMinimum.selector, 1, 1e6)
+        );
+        vault.subscribe(FORK_B, 1, 1, 30 days, address(0), 0);
+
+        // 3650 days (and 365 days + 1) rejected as InvalidDuration
+        vm.expectRevert(PatronageVault.InvalidDuration.selector);
+        vault.subscribe(FORK_B, 1, 10e6, 3650 days, address(0), 0);
+
+        vm.expectRevert(PatronageVault.InvalidDuration.selector);
+        vault.subscribe(FORK_B, 1, 10e6, 365 days + 1, address(0), 0);
+        vm.stopPrank();
+
+        // Unauthorized caller cannot configure tier
+        vm.prank(patron);
+        vm.expectRevert(PatronageVault.Unauthorized.selector);
+        vault.setTierConfig(FORK_B, 3, 15e6, 30 days, true);
+
+        // Project payout creator configures active tier 3 (15 USDC / 30 days)
+        vm.prank(creatorB);
+        vault.setTierConfig(FORK_B, 3, 15e6, 30 days, true);
+
+        vm.startPrank(patron);
+        // Underpaying configured tier reverts
+        vm.expectRevert(
+            abi.encodeWithSelector(PatronageVault.AmountBelowMinimum.selector, 10e6, 15e6)
+        );
+        vault.subscribe(FORK_B, 3, 10e6, 30 days, address(0), 0);
+
+        // Duration mismatch reverts
+        vm.expectRevert(
+            abi.encodeWithSelector(PatronageVault.TierDurationMismatch.selector, 60 days, 30 days)
+        );
+        vault.subscribe(FORK_B, 3, 15e6, 60 days, address(0), 0);
+
+        // Exact tier config succeeds
+        vault.subscribe(FORK_B, 3, 15e6, 30 days, address(0), 0);
+        assertEq(vault.subscriptionTier(FORK_B, patron), 3);
+        vm.stopPrank();
+
+        // Deactivate tier 3 while keeping minAmount > 0 -> TierInactive
+        vm.prank(creatorB);
+        vault.setTierConfig(FORK_B, 3, 15e6, 30 days, false);
+
+        vm.prank(patron);
+        vm.expectRevert(PatronageVault.TierInactive.selector);
+        vault.subscribe(FORK_B, 3, 15e6, 30 days, address(0), 0);
+    }
+
+    function test_Crit03_SubscribeWithSigVerificationAndReplayProtection() public {
+        uint256 sigExpiry = block.timestamp + 1 hours;
+        uint256 nonce = 777;
+        uint256 minAmount = 12e6;
+        uint64 duration = 30 days;
+
+        bytes memory validSig = _signTierQuote(
+            quotePk,
+            FORK_B,
+            4,
+            minAmount,
+            duration,
+            sigExpiry,
+            nonce
+        );
+        bytes memory badSig = _signTierQuote(
+            0xBAD,
+            FORK_B,
+            4,
+            minAmount,
+            duration,
+            sigExpiry,
+            nonce
+        );
+
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 100e6);
+
+        // Wrong signer reverts
+        vm.expectRevert(PatronageVault.InvalidQuoteSignature.selector);
+        vault.subscribeWithSig(
+            FORK_B,
+            4,
+            12e6,
+            minAmount,
+            duration,
+            address(0),
+            0,
+            sigExpiry,
+            nonce,
+            badSig
+        );
+
+        // Underpaying quote minAmount reverts
+        vm.expectRevert(
+            abi.encodeWithSelector(PatronageVault.AmountBelowMinimum.selector, 5e6, minAmount)
+        );
+        vault.subscribeWithSig(
+            FORK_B,
+            4,
+            5e6,
+            minAmount,
+            duration,
+            address(0),
+            0,
+            sigExpiry,
+            nonce,
+            validSig
+        );
+
+        // Valid quote succeeds (even when paying >= minAmount)
+        vault.subscribeWithSig(
+            FORK_B,
+            4,
+            15e6,
+            minAmount,
+            duration,
+            curator,
+            200,
+            sigExpiry,
+            nonce,
+            validSig
+        );
+        assertEq(vault.subscriptionTier(FORK_B, patron), 4);
+        assertEq(vault.totalFundedUsdc(FORK_B), 15e6);
+
+        // Replaying same nonce reverts
+        vm.expectRevert(abi.encodeWithSelector(PatronageVault.NonceAlreadyUsed.selector, nonce));
+        vault.subscribeWithSig(
+            FORK_B,
+            4,
+            15e6,
+            minAmount,
+            duration,
+            address(0),
+            0,
+            sigExpiry,
+            nonce,
+            validSig
+        );
+        vm.stopPrank();
+
+        // Expired signature reverts
+        uint256 expiredAt = 100;
+        vm.warp(expiredAt + 1);
+        bytes memory expiredSig = _signTierQuote(
+            quotePk,
+            FORK_B,
+            4,
+            minAmount,
+            duration,
+            expiredAt,
+            nonce + 1
+        );
+        vm.prank(patron);
+        vm.expectRevert(PatronageVault.SignatureExpired.selector);
+        vault.subscribeWithSig(
+            FORK_B,
+            4,
+            12e6,
+            minAmount,
+            duration,
+            address(0),
+            0,
+            expiredAt,
+            nonce + 1,
+            expiredSig
+        );
     }
 }
 

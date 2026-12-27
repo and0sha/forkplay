@@ -24,13 +24,10 @@ export interface InstalledNativeGame {
 
 export interface InstallNativeGamePayload {
   slug: string;
-  assetId?: string | null;
+  assetId: string;
   version?: string | null;
   runtime: NativeRuntime;
   archiveType: NativeArchiveType;
-  downloadUrl?: string | null;
-  expectedSha256?: string | null;
-  trustTier?: string | null;
   entrypoint: string;
   args?: string[];
 }
@@ -68,6 +65,11 @@ interface WindowWithTauri {
   __TAURI__?: TauriGlobal;
   __TAURI_INTERNALS__?: {
     invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    transformCallback?: <T>(callback?: (response: T) => void, once?: boolean) => number;
+    unregisterCallback?: (id: number) => void;
+  };
+  __TAURI_EVENT_PLUGIN_INTERNALS__?: {
+    unregisterListener?: (event: string, eventId: number) => void;
   };
 }
 
@@ -147,27 +149,70 @@ export async function getActiveSessions(): Promise<DesktopActiveSession[]> {
   return tauriInvoke<DesktopActiveSession[]>("get_active_sessions");
 }
 
+async function tauriListen<T>(
+  event: string,
+  handler: (ev: { payload: T }) => void,
+): Promise<() => void> {
+  const w = window as unknown as WindowWithTauri;
+  if (w.__TAURI__?.event?.listen) {
+    const unlisten = await w.__TAURI__.event.listen<T>(event, handler);
+    return typeof unlisten === "function" ? unlisten : () => undefined;
+  }
+
+  const internals = w.__TAURI_INTERNALS__;
+  if (!internals?.invoke || !internals.transformCallback) {
+    return () => undefined;
+  }
+
+  const callbackId = internals.transformCallback((ev: { payload: T }) => {
+    handler(ev);
+  });
+  const eventId = await internals.invoke<number>("plugin:event|listen", {
+    event,
+    target: { kind: "Any" },
+    handler: callbackId,
+  });
+
+  return () => {
+    try {
+      w.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener?.(event, eventId);
+    } catch {
+      // Ignore cleanup error
+    }
+    void internals
+      .invoke?.("plugin:event|unlisten", {
+        event,
+        eventId,
+      })
+      .catch(() => undefined);
+    try {
+      internals.unregisterCallback?.(callbackId);
+    } catch {
+      // Ignore cleanup error
+    }
+  };
+}
+
 export async function subscribeDesktopEvents(handlers: {
   onPlaytimeUpdate?: (payload: PlaytimeUpdatePayload) => void;
   onGameExited?: (payload: GameExitedPayload) => void;
 }): Promise<() => void> {
   if (typeof window === "undefined") return () => undefined;
-  const w = window as unknown as WindowWithTauri;
-  const listen = w.__TAURI__?.event?.listen;
-  if (!listen) return () => undefined;
 
   const unlisteners: Array<() => void> = [];
   if (handlers.onPlaytimeUpdate) {
-    const u1 = await listen<PlaytimeUpdatePayload>("forkplay://playtime-update", (ev) => {
-      handlers.onPlaytimeUpdate?.(ev.payload);
-    });
-    if (typeof u1 === "function") unlisteners.push(u1);
+    unlisteners.push(
+      await tauriListen<PlaytimeUpdatePayload>("forkplay://playtime-update", (ev) => {
+        handlers.onPlaytimeUpdate?.(ev.payload);
+      }),
+    );
   }
   if (handlers.onGameExited) {
-    const u2 = await listen<GameExitedPayload>("forkplay://game-exited", (ev) => {
-      handlers.onGameExited?.(ev.payload);
-    });
-    if (typeof u2 === "function") unlisteners.push(u2);
+    unlisteners.push(
+      await tauriListen<GameExitedPayload>("forkplay://game-exited", (ev) => {
+        handlers.onGameExited?.(ev.payload);
+      }),
+    );
   }
 
   return () => {

@@ -671,4 +671,49 @@ contract EdgeCaseProbesTest is Test {
         vm.expectRevert(abi.encodeWithSelector(RevenueSplitDAG.MaxDepthExceeded.selector, 10));
         dag.attachUpstreamSplit(idB, pPrev, 2000);
     }
+
+    function test_Crit10_Ownable2StepGovernanceTransferAcrossAllContracts() public {
+        address govTimelock = makeAddr("govTimelock");
+
+        dag.transferOwnership(govTimelock);
+        vault.transferOwnership(govTimelock);
+        escrow.transferOwnership(govTimelock);
+        stakeContract.transferOwnership(govTimelock);
+
+        // Before acceptance, old owner remains owner and pendingOwner is govTimelock
+        assertEq(dag.owner(), address(this));
+        assertEq(dag.pendingOwner(), govTimelock);
+        assertEq(vault.pendingOwner(), govTimelock);
+        assertEq(escrow.pendingOwner(), govTimelock);
+        assertEq(stakeContract.pendingOwner(), govTimelock);
+
+        // Stranger cannot accept ownership
+        vm.startPrank(attacker);
+        vm.expectRevert();
+        dag.acceptOwnership();
+        vm.stopPrank();
+
+        // Governance timelock accepts ownership on all 4 contracts
+        vm.startPrank(govTimelock);
+        dag.acceptOwnership();
+        vault.acceptOwnership();
+        escrow.acceptOwnership();
+        stakeContract.acceptOwnership();
+        vm.stopPrank();
+
+        assertEq(dag.owner(), govTimelock);
+        assertEq(vault.owner(), govTimelock);
+        assertEq(escrow.owner(), govTimelock);
+        assertEq(stakeContract.owner(), govTimelock);
+
+        // Previous deployer/owner can no longer call onlyOwner functions
+        vm.expectRevert();
+        dag.setArbitrationTimelock(48 hours);
+        vm.expectRevert();
+        vault.setQuoteSigner(attacker);
+        vm.expectRevert();
+        escrow.setOracleSigner(attacker);
+        vm.expectRevert();
+        stakeContract.setAuthorizedLocker(attacker, true);
+    }
 }

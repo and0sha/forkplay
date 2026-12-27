@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
@@ -17,10 +17,13 @@ import {
 import type { Hex } from "viem";
 import {
   collectLocalSourceFiles,
+  DEFAULT_API_BASE_URL,
   ForkPlayApiClient,
   readLocalManifest,
+  resolveSafeWorkspacePath,
   runLocalWinnowingCheck,
   signAndOptionallySubmitBountyPr,
+  validateApiBaseUrl,
 } from "./client.js";
 
 const PRIVATE_KEY_REGEX = /^0x[a-fA-F0-9]{64}$/;
@@ -63,8 +66,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           enum: ["OPEN", "PENDING_SETTLEMENT", "CLAIMED", "REFUNDABLE", "CANCELLED", "EXPIRED"],
           description: "Optional bounty status filter",
         },
-        apiBaseUrl: { type: "string", description: "Optional ForkPlay API base URL" },
       },
+      additionalProperties: false,
     },
   },
   {
@@ -76,8 +79,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       required: ["slug"],
       properties: {
         slug: { type: "string", description: "Project slug (e.g. coral-drift)" },
-        apiBaseUrl: { type: "string", description: "Optional ForkPlay API base URL" },
       },
+      additionalProperties: false,
     },
   },
   {
@@ -93,8 +96,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: "string",
           description: "Declared upstream parent project slug (if creating a fork)",
         },
-        apiBaseUrl: { type: "string", description: "Optional ForkPlay API base URL" },
       },
+      additionalProperties: false,
     },
   },
   {
@@ -116,8 +119,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           default: false,
           description: "When true, authenticates via SIWE and submits the PR claim to ForkPlay API",
         },
-        apiBaseUrl: { type: "string", description: "Optional ForkPlay API base URL" },
       },
+      additionalProperties: false,
     },
   },
   {
@@ -152,8 +155,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: "string",
           description: "Optional 0x-prefixed hex key (falls back to FORKPLAY_PRIVATE_KEY)",
         },
-        apiBaseUrl: { type: "string", description: "Optional ForkPlay API base URL" },
       },
+      additionalProperties: false,
     },
   },
   {
@@ -181,92 +184,103 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: "string",
           description: "Optional 0x-prefixed hex key for SIWE authentication",
         },
-        apiBaseUrl: { type: "string", description: "Optional ForkPlay API base URL" },
       },
+      additionalProperties: false,
     },
   },
 ];
 
-const ListBountiesArgsSchema = z.object({
-  projectSlug: SlugSchema.optional(),
-  status: BountyStatusSchema.optional(),
-  apiBaseUrl: z.string().url().optional(),
-});
+const ListBountiesArgsSchema = z
+  .object({
+    projectSlug: SlugSchema.optional(),
+    status: BountyStatusSchema.optional(),
+  })
+  .strict();
 
-const GetProjectContextArgsSchema = z.object({
-  slug: SlugSchema,
-  apiBaseUrl: z.string().url().optional(),
-});
+const GetProjectContextArgsSchema = z
+  .object({
+    slug: SlugSchema,
+  })
+  .strict();
 
-const CheckProvenanceArgsSchema = z.object({
-  targetDir: z.string().min(1),
-  parentSlug: SlugSchema.optional(),
-  apiBaseUrl: z.string().url().optional(),
-});
+const CheckProvenanceArgsSchema = z
+  .object({
+    targetDir: z.string().min(1),
+    parentSlug: SlugSchema.optional(),
+  })
+  .strict();
 
-const SignBountyPrArgsSchema = z.object({
-  bountyId: z.string().uuid(),
-  prNumber: z.coerce.number().int().positive(),
-  privateKey: z.string().regex(PRIVATE_KEY_REGEX, "Invalid 0x-prefixed 32-byte private key"),
-  prUrl: SafeHttpUrlSchema.optional(),
-  aiAgentAssisted: z.boolean().optional().default(true),
-  coAuthorsJson: CoAuthorSplitsSchema.optional().default([]),
-  submit: z.boolean().optional().default(false),
-  apiBaseUrl: z.string().url().optional(),
-});
+const SignBountyPrArgsSchema = z
+  .object({
+    bountyId: z.string().uuid(),
+    prNumber: z.coerce.number().int().positive(),
+    privateKey: z.string().regex(PRIVATE_KEY_REGEX, "Invalid 0x-prefixed 32-byte private key"),
+    prUrl: SafeHttpUrlSchema.optional(),
+    aiAgentAssisted: z.boolean().optional().default(true),
+    coAuthorsJson: CoAuthorSplitsSchema.optional().default([]),
+    submit: z.boolean().optional().default(false),
+  })
+  .strict();
 
-const RegisterForkArgsSchema = z.object({
-  parentSlug: SlugSchema,
-  manifestPath: z.string().min(1).optional(),
-  targetDir: z.string().min(1).optional(),
-  slug: SlugSchema.optional(),
-  title: z.string().min(2).max(160).optional(),
-  description: z.string().min(10).max(10_000).optional(),
-  engine: z.string().min(1).max(80).optional(),
-  language: z.string().min(1).max(80).optional(),
-  githubOwner: GitHubIdentifierSchema,
-  githubRepo: GitHubIdentifierSchema,
-  forkType: ForkTypeSchema.optional(),
-  upstreamBps: z.coerce.number().int().min(0).max(5000).optional(),
-  defaultMinUpstreamBps: z.coerce.number().int().min(0).max(5000).optional(),
-  privateKey: z
-    .string()
-    .regex(PRIVATE_KEY_REGEX, "Invalid 0x-prefixed 32-byte private key")
-    .optional(),
-  apiBaseUrl: z.string().url().optional(),
-});
+const RegisterForkArgsSchema = z
+  .object({
+    parentSlug: SlugSchema,
+    manifestPath: z.string().min(1).optional(),
+    targetDir: z.string().min(1).optional(),
+    slug: SlugSchema.optional(),
+    title: z.string().min(2).max(160).optional(),
+    description: z.string().min(10).max(10_000).optional(),
+    engine: z.string().min(1).max(80).optional(),
+    language: z.string().min(1).max(80).optional(),
+    githubOwner: GitHubIdentifierSchema,
+    githubRepo: GitHubIdentifierSchema,
+    forkType: ForkTypeSchema.optional(),
+    upstreamBps: z.coerce.number().int().min(0).max(5000).optional(),
+    defaultMinUpstreamBps: z.coerce.number().int().min(0).max(5000).optional(),
+    privateKey: z
+      .string()
+      .regex(PRIVATE_KEY_REGEX, "Invalid 0x-prefixed 32-byte private key")
+      .optional(),
+  })
+  .strict();
 
-const ScanUploadFileArgsSchema = z.object({
-  filePath: z.string().min(1),
-  purpose: UploadPurposeSchema,
-  projectSlug: SlugSchema.optional(),
-  privateKey: z
-    .string()
-    .regex(PRIVATE_KEY_REGEX, "Invalid 0x-prefixed 32-byte private key")
-    .optional(),
-  apiBaseUrl: z.string().url().optional(),
-});
+const ScanUploadFileArgsSchema = z
+  .object({
+    filePath: z.string().min(1),
+    purpose: UploadPurposeSchema,
+    projectSlug: SlugSchema.optional(),
+    privateKey: z
+      .string()
+      .regex(PRIVATE_KEY_REGEX, "Invalid 0x-prefixed 32-byte private key")
+      .optional(),
+  })
+  .strict();
 
 export interface ForkPlayMcpServerOptions {
   apiBaseUrl?: string;
   token?: string;
   fetchFn?: typeof fetch;
+  workspaceRoot?: string;
 }
 
 export class ForkPlayMcpServer {
-  private readonly defaultApiBaseUrl?: string;
+  private readonly defaultApiBaseUrl: string;
   private readonly defaultToken?: string;
   private readonly fetchFn?: typeof fetch;
+  private readonly workspaceRoot: string;
 
   constructor(options: ForkPlayMcpServerOptions = {}) {
-    this.defaultApiBaseUrl = options.apiBaseUrl;
+    const rawBase =
+      options.apiBaseUrl?.trim() || process.env.FORKPLAY_API_URL?.trim() || DEFAULT_API_BASE_URL;
+    this.defaultApiBaseUrl = validateApiBaseUrl(rawBase);
     this.defaultToken = options.token;
     this.fetchFn = options.fetchFn;
+    this.workspaceRoot = path.resolve(options.workspaceRoot ?? process.cwd());
   }
 
-  private getClient(overrideBaseUrl?: string): ForkPlayApiClient {
+  private getClient(): ForkPlayApiClient {
     return new ForkPlayApiClient({
-      apiBaseUrl: overrideBaseUrl ?? this.defaultApiBaseUrl,
+      apiBaseUrl: this.defaultApiBaseUrl,
       token: this.defaultToken,
       fetchFn: this.fetchFn,
     });
@@ -278,7 +292,7 @@ export class ForkPlayMcpServer {
     switch (name) {
       case "list_bounties": {
         const parsed = ListBountiesArgsSchema.parse(args);
-        const client = this.getClient(parsed.apiBaseUrl);
+        const client = this.getClient();
         return client.listBounties({
           projectSlug: parsed.projectSlug,
           status: parsed.status,
@@ -287,23 +301,24 @@ export class ForkPlayMcpServer {
 
       case "get_project_context": {
         const parsed = GetProjectContextArgsSchema.parse(args);
-        const client = this.getClient(parsed.apiBaseUrl);
+        const client = this.getClient();
         return client.getProjectContext(parsed.slug);
       }
 
       case "check_provenance_winnowing": {
         const parsed = CheckProvenanceArgsSchema.parse(args);
-        const client = this.getClient(parsed.apiBaseUrl);
+        const client = this.getClient();
         return runLocalWinnowingCheck({
           targetDir: parsed.targetDir,
           parentSlug: parsed.parentSlug,
           apiClient: client,
+          workspaceRoot: this.workspaceRoot,
         });
       }
 
       case "sign_bounty_pr": {
         const parsed = SignBountyPrArgsSchema.parse(args);
-        const client = this.getClient(parsed.apiBaseUrl);
+        const client = this.getClient();
         return signAndOptionallySubmitBountyPr({
           bountyId: parsed.bountyId,
           prNumber: parsed.prNumber,
@@ -318,19 +333,41 @@ export class ForkPlayMcpServer {
 
       case "register_fork": {
         const parsed = RegisterForkArgsSchema.parse(args);
-        const client = this.getClient(parsed.apiBaseUrl);
+        const client = this.getClient();
         const parentContext = await client.getProjectContext(parsed.parentSlug);
         const parentMinBps = parentContext.project.defaultMinUpstreamBps;
 
         let manifest: ForkPlayManifest | null = null;
-        const candidateManifestPath =
-          parsed.manifestPath ??
-          (parsed.targetDir
-            ? path.join(path.resolve(parsed.targetDir), "forkplay.json")
-            : undefined);
-
-        if (candidateManifestPath && existsSync(candidateManifestPath)) {
-          manifest = await readLocalManifest(candidateManifestPath);
+        if (parsed.manifestPath) {
+          manifest = await readLocalManifest(parsed.manifestPath, {
+            workspaceRoot: this.workspaceRoot,
+          });
+        } else if (parsed.targetDir) {
+          const safeTargetDir = await resolveSafeWorkspacePath(
+            parsed.targetDir,
+            this.workspaceRoot,
+            { expectedType: "dir" },
+          );
+          const candidateManifestPath = path.join(safeTargetDir, "forkplay.json");
+          let hasManifest = false;
+          try {
+            const manifestStat = await lstat(candidateManifestPath);
+            if (manifestStat.isSymbolicLink()) {
+              throw new Error(
+                `Access denied: symbolic links are not permitted ("${candidateManifestPath}").`,
+              );
+            }
+            hasManifest = manifestStat.isFile();
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+              throw err;
+            }
+          }
+          if (hasManifest) {
+            manifest = await readLocalManifest(candidateManifestPath, {
+              workspaceRoot: this.workspaceRoot,
+            });
+          }
         }
 
         const forkSlug = parsed.slug ?? manifest?.slug;
@@ -386,7 +423,7 @@ export class ForkPlayMcpServer {
         }
 
         const files = parsed.targetDir
-          ? await collectLocalSourceFiles(parsed.targetDir)
+          ? await collectLocalSourceFiles(parsed.targetDir, { workspaceRoot: this.workspaceRoot })
           : undefined;
 
         return client.registerFork(parsed.parentSlug, {
@@ -408,7 +445,7 @@ export class ForkPlayMcpServer {
 
       case "scan_upload_file": {
         const parsed = ScanUploadFileArgsSchema.parse(args);
-        const client = this.getClient(parsed.apiBaseUrl);
+        const client = this.getClient();
         const privateKey = (parsed.privateKey ?? process.env.FORKPLAY_PRIVATE_KEY?.trim()) as
           Hex | undefined;
         if (privateKey) {
@@ -418,6 +455,7 @@ export class ForkPlayMcpServer {
           filePath: parsed.filePath,
           purpose: parsed.purpose,
           projectSlug: parsed.projectSlug,
+          workspaceRoot: this.workspaceRoot,
         });
       }
 

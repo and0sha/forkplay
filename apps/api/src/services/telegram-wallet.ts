@@ -7,7 +7,7 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from "node:crypto";
-import { and, desc, eq, gt, ilike, inArray, lt, ne, or } from "drizzle-orm";
+import { and, desc, eq, gt, ilike, inArray, lt, ne, or, sql as drizzleSql } from "drizzle-orm";
 import { Address, beginCell, Cell, contractAddress, loadStateInit, toNano } from "@ton/core";
 import {
   ApiErrorCode,
@@ -15,6 +15,7 @@ import {
   isValidTonAddress,
   mockUsdcAbi,
   parseUsdcToBaseUnits,
+  ZERO_ADDRESS,
   type ConfirmCryptoTransferRequest,
   type CreateCryptoTransferRequest,
   type CryptoTransferItem,
@@ -25,20 +26,25 @@ import {
 } from "@forkplay/shared";
 import { env } from "../config/env.js";
 import {
+  checkoutSessions,
   creatorProfiles,
   cryptoTransfers,
+  curationEntries,
   db,
   processedWebhookDeliveries,
   projects,
+  splitConfigs,
+  splitLedgerEntries,
   subscriptions,
   tonProofNonces,
   userInteractions,
   users,
 } from "../db/index.js";
+import { getProjectPayoutAddress } from "../routes/helpers.js";
 import { getAllowedSiweDomains, toUserSummary } from "./auth/session.js";
 import { contractAddresses, recordIndexedEventTx, verifyTxEvent } from "./blockchain/client.js";
 import { dispatchNotification } from "./notifications/dispatcher.js";
-import { defaultPaymentAdapter } from "./payments/adapter.js";
+import { recordSplitLedgerEntries } from "./payments/adapter.js";
 import { AppError } from "../utils/errors.js";
 
 const TON_PROOF_NONCE_TTL_MS = 10 * 60 * 1000;
@@ -1051,6 +1057,7 @@ export async function createCryptoTransfer(
     recipientUser?.telegramUsername ??
     null;
 
+  const transferId = randomUUID();
   let senderAddress: string | null = null;
   let recipientAddress: string | null = null;
   let tonConnectTx: TonConnectTransactionPayload | null = null;
@@ -1219,7 +1226,7 @@ export async function createCryptoTransfer(
       amount: input.amount,
       currency: input.asset as "TON" | "USDT",
       description: input.memo?.trim() || `ForkPlay P2P transfer (${input.asset})`,
-      externalId: `fp_${randomUUID().slice(0, 16)}`,
+      externalId: transferId,
       telegramUserId: sender.telegramUserId,
     });
     externalOrderId = order.externalOrderId;
@@ -1230,6 +1237,7 @@ export async function createCryptoTransfer(
   const [inserted] = await db
     .insert(cryptoTransfers)
     .values({
+      id: transferId,
       senderId: sender.id,
       recipientUserId: recipientUser?.id ?? null,
       projectId: projectRow?.id ?? null,
@@ -1693,15 +1701,16 @@ export async function confirmCryptoTransfer(
     }
   } else {
     // TELEGRAM_WALLET_PAY
+    // Ignore body.externalOrderId and body.txHash; use strictly transfer.externalOrderId
+    if (!transfer.externalOrderId) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Missing Wallet Pay externalOrderId on transfer",
+      );
+    }
+    const orderId = transfer.externalOrderId;
     if (env.TELEGRAM_WALLET_PAY_API_KEY.trim()) {
-      const orderId = body.externalOrderId ?? transfer.externalOrderId;
-      if (!orderId) {
-        throw new AppError(
-          400,
-          ApiErrorCode.VALIDATION_ERROR,
-          "Missing Wallet Pay externalOrderId",
-        );
-      }
       const res = await fetch(
         `https://pay.wallet.tg/wpay/store-api/v1/order/preview?id=${encodeURIComponent(orderId)}`,
         {
@@ -1712,25 +1721,93 @@ export async function confirmCryptoTransfer(
       if (!res.ok) {
         throw new AppError(400, ApiErrorCode.CHAIN_TX_INVALID, "Unable to verify Wallet Pay order");
       }
-      const json = (await res.json()) as { data?: { status?: string } };
-      if (json.data?.status !== "PAID") {
+      const json = (await res.json()) as {
+        data?: {
+          id?: string | number;
+          status?: string;
+          externalId?: string;
+          amount?: { currencyCode?: string; amount?: string | number };
+        };
+      };
+      const data = json.data;
+      if (data?.status !== "PAID") {
         throw new AppError(
           402,
           ApiErrorCode.PAYMENT_REQUIRED,
-          `Wallet Pay order is ${json.data?.status ?? "UNPAID"}, not PAID`,
+          `Wallet Pay order is ${data?.status ?? "UNPAID"}, not PAID`,
         );
       }
-      resolvedTxHash = resolvedTxHash ?? `wpay_${orderId}`;
+      if (String(data?.id ?? "") !== String(transfer.externalOrderId)) {
+        throw new AppError(
+          400,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "Wallet Pay order id does not match transfer externalOrderId",
+        );
+      }
+      if (data?.externalId !== transfer.id) {
+        throw new AppError(
+          400,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "Wallet Pay externalId does not match transfer id",
+        );
+      }
+      const currencyCode = data?.amount?.currencyCode?.trim().toUpperCase();
+      if (currencyCode !== transfer.asset) {
+        throw new AppError(
+          400,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          `Wallet Pay currency (${currencyCode ?? "unknown"}) does not match transfer asset (${transfer.asset})`,
+        );
+      }
+      const paidAmountRaw = data?.amount?.amount !== undefined ? String(data.amount.amount) : "0";
+      const paidBaseUnits = parseDecimalToBaseUnits(paidAmountRaw, 9);
+      const expectedBaseUnits = parseDecimalToBaseUnits(transfer.amount, 9);
+      if (paidBaseUnits < expectedBaseUnits) {
+        throw new AppError(
+          400,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          `Wallet Pay paid amount (${paidAmountRaw}) is below transfer amount (${transfer.amount})`,
+        );
+      }
+      resolvedTxHash = `wpay_${transfer.externalOrderId}`;
+      indexedEventInfo = {
+        chainId: TON_CHAIN_SENTINEL_ID,
+        contractAddress: "TELEGRAM_WALLET_PAY",
+        eventName: "WalletPayOrderPaid",
+        txHash: resolvedTxHash,
+        logIndex: 0,
+        blockNumber: 0,
+        payloadJson: {
+          transferId: transfer.id,
+          externalOrderId: transfer.externalOrderId,
+          asset: transfer.asset,
+          amount: transfer.amount,
+        },
+      };
     } else if (isDevSandbox) {
-      if (!body.demoConfirm && !body.externalOrderId && !resolvedTxHash) {
+      if (!body.demoConfirm) {
         throw new AppError(
           400,
           ApiErrorCode.VALIDATION_ERROR,
-          "Provide demoConfirm=true or externalOrderId in local sandbox mode",
+          "Provide demoConfirm=true in local sandbox mode",
         );
       }
-      resolvedTxHash =
-        resolvedTxHash ?? `wpay_dev_${transfer.externalOrderId ?? randomBytes(8).toString("hex")}`;
+      resolvedTxHash = `wpay_${transfer.externalOrderId}`;
+      indexedEventInfo = {
+        chainId: TON_CHAIN_SENTINEL_ID,
+        contractAddress: "TELEGRAM_WALLET_PAY",
+        eventName: "WalletPayOrderPaid",
+        txHash: resolvedTxHash,
+        logIndex: 0,
+        blockNumber: 0,
+        payloadJson: {
+          transferId: transfer.id,
+          externalOrderId: transfer.externalOrderId,
+          asset: transfer.asset,
+          amount: transfer.amount,
+          demo: true,
+        },
+      };
     } else {
       throw new AppError(
         501,
@@ -1743,19 +1820,25 @@ export async function confirmCryptoTransfer(
   let updatedRow: typeof cryptoTransfers.$inferSelect | null = null;
   try {
     updatedRow = await db.transaction(async (tx) => {
+      const [lockedTransfer] = await tx
+        .select()
+        .from(cryptoTransfers)
+        .where(eq(cryptoTransfers.id, transfer.id))
+        .for("update");
+
+      if (!lockedTransfer) {
+        throw new AppError(404, ApiErrorCode.NOT_FOUND, "Transfer not found");
+      }
+      if (lockedTransfer.status === "CONFIRMED") {
+        return lockedTransfer;
+      }
+      if (lockedTransfer.status !== "PENDING") {
+        throw new AppError(409, ApiErrorCode.CONFLICT, "Transfer is no longer PENDING");
+      }
+
       if (indexedEventInfo) {
         const dedup = await recordIndexedEventTx(tx, indexedEventInfo);
         if (!dedup.inserted) {
-          const [alreadyConfirmedThis] = await tx
-            .select()
-            .from(cryptoTransfers)
-            .where(
-              and(eq(cryptoTransfers.id, transfer.id), eq(cryptoTransfers.status, "CONFIRMED")),
-            )
-            .limit(1);
-          if (alreadyConfirmedThis) {
-            return alreadyConfirmedThis;
-          }
           throw new AppError(
             409,
             ApiErrorCode.CONFLICT,
@@ -1764,26 +1847,60 @@ export async function confirmCryptoTransfer(
         }
       }
 
+      const existingMeta =
+        lockedTransfer.metadataJson && typeof lockedTransfer.metadataJson === "object"
+          ? lockedTransfer.metadataJson
+          : {};
+      const nextMetadata =
+        lockedTransfer.rail === "TELEGRAM_WALLET_PAY"
+          ? {
+              ...existingMeta,
+              custodialEscrow: true,
+              settledToPlatformTreasury: true,
+              payableToRecipientUserId: lockedTransfer.recipientUserId,
+            }
+          : existingMeta;
+
       const [updated] = await tx
         .update(cryptoTransfers)
         .set({
           status: "CONFIRMED",
           txHash: resolvedTxHash,
+          metadataJson: nextMetadata,
           confirmedAt: new Date(),
         })
-        .where(and(eq(cryptoTransfers.id, transfer.id), eq(cryptoTransfers.status, "PENDING")))
+        .where(
+          and(eq(cryptoTransfers.id, lockedTransfer.id), eq(cryptoTransfers.status, "PENDING")),
+        )
         .returning();
 
       if (!updated) {
-        const [reloaded] = await tx
-          .select()
-          .from(cryptoTransfers)
-          .where(eq(cryptoTransfers.id, transfer.id))
-          .limit(1);
-        if (reloaded?.status === "CONFIRMED") {
-          return reloaded;
-        }
         throw new AppError(409, ApiErrorCode.CONFLICT, "Transfer is no longer PENDING");
+      }
+
+      if (updated.rail === "TELEGRAM_WALLET_PAY" && updated.projectId) {
+        let recipientLedgerAddress = (env.PROTOCOL_TREASURY_ADDRESS || ZERO_ADDRESS).toLowerCase();
+        if (updated.recipientUserId) {
+          const [recipUser] = await tx
+            .select({ walletAddress: users.walletAddress })
+            .from(users)
+            .where(eq(users.id, updated.recipientUserId))
+            .limit(1);
+          if (recipUser?.walletAddress) {
+            recipientLedgerAddress = recipUser.walletAddress.toLowerCase();
+          }
+        }
+        await tx.insert(splitLedgerEntries).values({
+          paymentType: "CUSTODIAL_TRANSFER",
+          paymentId: updated.id,
+          projectId: updated.projectId,
+          recipientAddress: recipientLedgerAddress,
+          recipientUserId: updated.recipientUserId,
+          role: "CREATOR",
+          amountUsdc: updated.amount,
+          paymentRail: "TELEGRAM_TRIBUTE",
+          txHash: resolvedTxHash ? resolvedTxHash.slice(0, 66) : null,
+        });
       }
 
       return updated;
@@ -1918,27 +2035,63 @@ export async function handleWalletPayWebhook(params: {
       const orderId = record.payload.id ? String(record.payload.id) : null;
       if (!orderId) continue;
 
-      const [transfer] = await db
-        .select()
-        .from(cryptoTransfers)
-        .where(eq(cryptoTransfers.externalOrderId, orderId))
-        .limit(1);
+      const confirmed = await db.transaction(async (tx) => {
+        const [transfer] = await tx
+          .select()
+          .from(cryptoTransfers)
+          .where(eq(cryptoTransfers.externalOrderId, orderId))
+          .for("update");
 
-      if (transfer && transfer.status === "PENDING") {
-        const [updated] = await db
+        if (!transfer || transfer.status !== "PENDING") {
+          return null;
+        }
+
+        const canonicalTxHash = `wpay_${orderId}`;
+        const dedup = await recordIndexedEventTx(tx, {
+          chainId: TON_CHAIN_SENTINEL_ID,
+          contractAddress: "TELEGRAM_WALLET_PAY",
+          eventName: "WalletPayOrderPaid",
+          txHash: canonicalTxHash,
+          logIndex: 0,
+          blockNumber: 0,
+          payloadJson: {
+            transferId: transfer.id,
+            externalOrderId: orderId,
+            asset: transfer.asset,
+            amount: transfer.amount,
+          },
+        });
+        if (!dedup.inserted) {
+          return null;
+        }
+
+        const existingMeta =
+          transfer.metadataJson && typeof transfer.metadataJson === "object"
+            ? transfer.metadataJson
+            : {};
+
+        const [updated] = await tx
           .update(cryptoTransfers)
           .set({
             status: "CONFIRMED",
-            txHash: `wpay_${orderId}`,
+            txHash: canonicalTxHash,
+            metadataJson: {
+              ...existingMeta,
+              custodialEscrow: true,
+              settledToPlatformTreasury: true,
+              payableToRecipientUserId: transfer.recipientUserId,
+            },
             confirmedAt: new Date(),
           })
           .where(and(eq(cryptoTransfers.id, transfer.id), eq(cryptoTransfers.status, "PENDING")))
           .returning();
 
-        if (updated) {
-          lastConfirmedId = updated.id;
-          await emitTransferConfirmedSideEffects(updated);
-        }
+        return updated ?? null;
+      });
+
+      if (confirmed) {
+        lastConfirmedId = confirmed.id;
+        await emitTransferConfirmedSideEffects(confirmed);
       }
     }
   }
@@ -2013,23 +2166,14 @@ export async function handleTributeWebhook(params: {
   }
 
   const payload = event.payload ?? {};
-  const rawKey =
+  const externalId =
     payload.external_id ??
     payload.payment_id ??
-    `${eventName}:${payload.subscription_id ?? payload.donation_request_id ?? ""}:${payload.period_id ?? ""}:${event.created_at ?? event.sent_at ?? createHash("sha256").update(params.rawBody).digest("hex").slice(0, 16)}`;
+    `${payload.subscription_id ?? payload.donation_request_id ?? ""}:${payload.period_id ?? ""}:${event.created_at ?? event.sent_at ?? createHash("sha256").update(params.rawBody).digest("hex").slice(0, 16)}`;
 
-  const inserted = await db
-    .insert(processedWebhookDeliveries)
-    .values({
-      deliveryId: `tribute:${String(rawKey).slice(0, 180)}`,
-      eventName,
-    })
-    .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
-    .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
-
-  if (inserted.length === 0) {
-    return { ok: true, duplicate: true, eventName };
-  }
+  const deliveryId = createHash("sha256")
+    .update(`tribute:${eventName}:${String(externalId)}`)
+    .digest("hex");
 
   const externalRef =
     typeof payload.external_id === "string"
@@ -2038,118 +2182,294 @@ export async function handleTributeWebhook(params: {
         ? payload.payment_id.trim()
         : null;
 
-  let completedSessionId: string | undefined;
-  let confirmedTransferId: string | undefined;
-  let updatedSubscriptionId: string | undefined;
+  return db.transaction(async (tx) => {
+    const inserted = await tx
+      .insert(processedWebhookDeliveries)
+      .values({
+        deliveryId,
+        eventName,
+      })
+      .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
+      .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
 
-  if (
-    eventName === "new_donation" ||
-    eventName === "recurrent_donation" ||
-    eventName === "new_subscription" ||
-    eventName === "renewed_subscription"
-  ) {
-    if (externalRef && externalRef.startsWith("tribute_")) {
-      try {
-        await defaultPaymentAdapter.completeCheckoutSession(externalRef);
-        completedSessionId = externalRef;
-      } catch {
-        // Not an active in-memory checkout session; fall through to DB lookup
-      }
-
-      const [pendingTransfer] = await db
-        .select()
-        .from(cryptoTransfers)
-        .where(eq(cryptoTransfers.externalOrderId, externalRef))
-        .limit(1);
-
-      if (pendingTransfer && pendingTransfer.status === "PENDING") {
-        const [updated] = await db
-          .update(cryptoTransfers)
-          .set({
-            status: "CONFIRMED",
-            txHash: `tribute_${externalRef}`,
-            confirmedAt: new Date(),
-          })
-          .where(
-            and(eq(cryptoTransfers.id, pendingTransfer.id), eq(cryptoTransfers.status, "PENDING")),
-          )
-          .returning();
-
-        if (updated) {
-          confirmedTransferId = updated.id;
-          await emitTransferConfirmedSideEffects(updated);
-        }
-      }
+    if (inserted.length === 0) {
+      return { ok: true, duplicate: true, eventName };
     }
 
+    let completedSessionId: string | undefined;
+    let confirmedTransferId: string | undefined;
+    let updatedSubscriptionId: string | undefined;
+    let confirmedTransferRow: typeof cryptoTransfers.$inferSelect | null = null;
+
     if (
-      (eventName === "new_subscription" || eventName === "renewed_subscription") &&
-      payload.subscription_id !== undefined
+      eventName === "new_donation" ||
+      eventName === "recurrent_donation" ||
+      eventName === "new_subscription" ||
+      eventName === "renewed_subscription"
     ) {
+      const paidCurrency =
+        typeof payload.currency === "string" ? payload.currency.trim().toUpperCase() : "";
+      const paidAmount =
+        payload.amount !== undefined && payload.amount !== null ? Number(payload.amount) : NaN;
+
+      if (externalRef && externalRef.startsWith("tribute_")) {
+        const [sessionRow] = await tx
+          .select()
+          .from(checkoutSessions)
+          .where(eq(checkoutSessions.externalPaymentId, externalRef))
+          .limit(1);
+
+        if (sessionRow) {
+          const isSubEvent =
+            eventName === "new_subscription" || eventName === "renewed_subscription";
+          const isDonEvent = eventName === "new_donation" || eventName === "recurrent_donation";
+
+          if (
+            (sessionRow.kind === "SUBSCRIPTION" && !isSubEvent) ||
+            (sessionRow.kind === "DONATION" && !isDonEvent)
+          ) {
+            throw new AppError(
+              400,
+              ApiErrorCode.VALIDATION_ERROR,
+              `Tribute event "${eventName}" does not match checkout session kind "${sessionRow.kind}"`,
+            );
+          }
+          if (!paidCurrency || paidCurrency !== sessionRow.fiatCurrency.toUpperCase()) {
+            throw new AppError(
+              400,
+              ApiErrorCode.VALIDATION_ERROR,
+              `Tribute currency (${paidCurrency || "missing"}) does not match expected ${sessionRow.fiatCurrency}`,
+            );
+          }
+          if (!Number.isFinite(paidAmount) || paidAmount < sessionRow.fiatAmountMinor) {
+            throw new AppError(
+              402,
+              ApiErrorCode.PAYMENT_REQUIRED,
+              `Tribute payment amount (${String(payload.amount)}) is below expected ${sessionRow.fiatAmountMinor}`,
+            );
+          }
+          if (sessionRow.refunded) {
+            throw new AppError(
+              409,
+              ApiErrorCode.CONFLICT,
+              `Checkout session "${externalRef}" has been refunded`,
+            );
+          }
+          await tx
+            .update(checkoutSessions)
+            .set({ status: "CONFIRMED", updatedAt: new Date() })
+            .where(eq(checkoutSessions.id, sessionRow.id));
+          completedSessionId = externalRef;
+        }
+
+        const [pendingTransfer] = await tx
+          .select()
+          .from(cryptoTransfers)
+          .where(eq(cryptoTransfers.externalOrderId, externalRef))
+          .for("update");
+
+        if (pendingTransfer && pendingTransfer.status === "PENDING") {
+          if (eventName !== "new_donation" && eventName !== "recurrent_donation") {
+            throw new AppError(
+              400,
+              ApiErrorCode.VALIDATION_ERROR,
+              `Tribute event "${eventName}" cannot confirm a P2P donation transfer`,
+            );
+          }
+          const expectedMinor = Math.round(Number(pendingTransfer.amount) * 100);
+          if (!paidCurrency || (paidCurrency !== "USD" && paidCurrency !== pendingTransfer.asset)) {
+            throw new AppError(
+              400,
+              ApiErrorCode.VALIDATION_ERROR,
+              `Tribute transfer currency (${paidCurrency || "missing"}) is invalid`,
+            );
+          }
+          if (!Number.isFinite(paidAmount) || paidAmount < expectedMinor) {
+            throw new AppError(
+              402,
+              ApiErrorCode.PAYMENT_REQUIRED,
+              `Tribute transfer amount (${String(payload.amount)}) is below expected ${expectedMinor}`,
+            );
+          }
+
+          const [updated] = await tx
+            .update(cryptoTransfers)
+            .set({
+              status: "CONFIRMED",
+              txHash: `tribute_${externalRef}`,
+              confirmedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(cryptoTransfers.id, pendingTransfer.id),
+                eq(cryptoTransfers.status, "PENDING"),
+              ),
+            )
+            .returning();
+
+          if (updated) {
+            confirmedTransferId = updated.id;
+            confirmedTransferRow = updated;
+          }
+        }
+      }
+
+      if (
+        (eventName === "new_subscription" || eventName === "renewed_subscription") &&
+        payload.subscription_id !== undefined
+      ) {
+        const subExtId = String(payload.subscription_id);
+        const [existingSub] = await tx
+          .select()
+          .from(subscriptions)
+          .where(eq(subscriptions.externalSubscriptionId, subExtId))
+          .for("update");
+
+        if (existingSub) {
+          const expectedMinor = Math.round(Number(existingSub.amountUsdc) * 100);
+          if (!paidCurrency || paidCurrency !== "USD") {
+            throw new AppError(
+              400,
+              ApiErrorCode.VALIDATION_ERROR,
+              `Tribute subscription currency (${paidCurrency || "missing"}) does not match USD`,
+            );
+          }
+          if (!Number.isFinite(paidAmount) || paidAmount < expectedMinor) {
+            throw new AppError(
+              402,
+              ApiErrorCode.PAYMENT_REQUIRED,
+              `Tribute subscription amount (${String(payload.amount)}) is below expected ${expectedMinor}`,
+            );
+          }
+
+          const parsedExpiry = payload.expires_at ? new Date(payload.expires_at) : null;
+          const nextExpiry =
+            parsedExpiry && Number.isFinite(parsedExpiry.getTime())
+              ? parsedExpiry
+              : new Date(
+                  Math.max(Date.now(), existingSub.expiresAt.getTime()) + 30 * 24 * 60 * 60 * 1000,
+                );
+          const [updatedSub] = await tx
+            .update(subscriptions)
+            .set({
+              status: "ACTIVE",
+              expiresAt: nextExpiry,
+              updatedAt: new Date(),
+            })
+            .where(eq(subscriptions.id, existingSub.id))
+            .returning();
+
+          if (updatedSub) {
+            updatedSubscriptionId = updatedSub.id;
+
+            if (eventName === "renewed_subscription") {
+              const renewalAmountUsdc = (paidAmount / 100).toFixed(6);
+              await tx
+                .update(projects)
+                .set({
+                  totalRaisedUsdc: drizzleSql`${projects.totalRaisedUsdc} + ${renewalAmountUsdc}::numeric`,
+                  updatedAt: new Date(),
+                })
+                .where(eq(projects.id, existingSub.projectId));
+
+              const [projRow] = await tx
+                .select({ creatorId: projects.creatorId })
+                .from(projects)
+                .where(eq(projects.id, existingSub.projectId))
+                .limit(1);
+
+              const [cfg] = await tx
+                .select({ id: splitConfigs.id })
+                .from(splitConfigs)
+                .where(eq(splitConfigs.projectId, existingSub.projectId))
+                .limit(1);
+
+              const payoutAddr = projRow
+                ? await getProjectPayoutAddress(existingSub.projectId, projRow.creatorId, tx)
+                : ZERO_ADDRESS;
+
+              let curatorAddress: string | null = null;
+              let curatorBps = 0;
+              if (existingSub.curatorRefId) {
+                const [curUser] = await tx
+                  .select({ walletAddress: users.walletAddress })
+                  .from(users)
+                  .where(eq(users.id, existingSub.curatorRefId))
+                  .limit(1);
+                const [curEntry] = await tx
+                  .select({ curatorSplitBps: curationEntries.curatorSplitBps })
+                  .from(curationEntries)
+                  .where(
+                    and(
+                      eq(curationEntries.projectId, existingSub.projectId),
+                      eq(curationEntries.curatorId, existingSub.curatorRefId),
+                      eq(curationEntries.status, "ACTIVE"),
+                    ),
+                  )
+                  .limit(1);
+                if (curUser?.walletAddress && curEntry && curEntry.curatorSplitBps > 0) {
+                  curatorAddress = curUser.walletAddress;
+                  curatorBps = Math.min(200, curEntry.curatorSplitBps);
+                }
+              }
+
+              await recordSplitLedgerEntries(tx, {
+                paymentType: "SUBSCRIPTION",
+                paymentId: updatedSub.id,
+                projectId: existingSub.projectId,
+                splitConfigId: cfg?.id ?? null,
+                fallbackRecipientAddress: payoutAddr,
+                amountUsdc: renewalAmountUsdc,
+                paymentRail: existingSub.paymentRail,
+                curatorAddress,
+                curatorUserId: existingSub.curatorRefId,
+                curatorBps,
+                txHash: null,
+              });
+            }
+          }
+        }
+      }
+
+      if (confirmedTransferRow) {
+        await emitTransferConfirmedSideEffects(confirmedTransferRow);
+      }
+
+      return {
+        ok: true,
+        eventName,
+        ...(completedSessionId ? { completedSessionId } : {}),
+        ...(confirmedTransferId ? { transferId: confirmedTransferId } : {}),
+        ...(updatedSubscriptionId ? { subscriptionId: updatedSubscriptionId } : {}),
+        ...(!completedSessionId && !confirmedTransferId && !updatedSubscriptionId
+          ? { ignored: true }
+          : {}),
+      };
+    }
+
+    if (eventName === "cancelled_subscription" && payload.subscription_id !== undefined) {
       const subExtId = String(payload.subscription_id);
-      const [existingSub] = await db
+      const [existingSub] = await tx
         .select()
         .from(subscriptions)
         .where(eq(subscriptions.externalSubscriptionId, subExtId))
         .limit(1);
 
       if (existingSub) {
-        const parsedExpiry = payload.expires_at ? new Date(payload.expires_at) : null;
-        const nextExpiry =
-          parsedExpiry && Number.isFinite(parsedExpiry.getTime())
-            ? parsedExpiry
-            : new Date(
-                Math.max(Date.now(), existingSub.expiresAt.getTime()) + 30 * 24 * 60 * 60 * 1000,
-              );
-        const [updatedSub] = await db
+        const [updatedSub] = await tx
           .update(subscriptions)
           .set({
-            status: "ACTIVE",
-            expiresAt: nextExpiry,
+            status: "CANCELLED",
             updatedAt: new Date(),
           })
           .where(eq(subscriptions.id, existingSub.id))
           .returning();
         if (updatedSub) {
-          updatedSubscriptionId = updatedSub.id;
+          return { ok: true, eventName, subscriptionId: updatedSub.id };
         }
       }
     }
 
-    return {
-      ok: true,
-      eventName,
-      ...(completedSessionId ? { completedSessionId } : {}),
-      ...(confirmedTransferId ? { transferId: confirmedTransferId } : {}),
-      ...(updatedSubscriptionId ? { subscriptionId: updatedSubscriptionId } : {}),
-      ...(!completedSessionId && !confirmedTransferId && !updatedSubscriptionId
-        ? { ignored: true }
-        : {}),
-    };
-  }
-
-  if (eventName === "cancelled_subscription" && payload.subscription_id !== undefined) {
-    const subExtId = String(payload.subscription_id);
-    const [existingSub] = await db
-      .select()
-      .from(subscriptions)
-      .where(eq(subscriptions.externalSubscriptionId, subExtId))
-      .limit(1);
-
-    if (existingSub) {
-      const [updatedSub] = await db
-        .update(subscriptions)
-        .set({
-          status: "CANCELLED",
-          updatedAt: new Date(),
-        })
-        .where(eq(subscriptions.id, existingSub.id))
-        .returning();
-      if (updatedSub) {
-        return { ok: true, eventName, subscriptionId: updatedSub.id };
-      }
-    }
-  }
-
-  return { ok: true, eventName, ignored: true };
+    return { ok: true, eventName, ignored: true };
+  });
 }

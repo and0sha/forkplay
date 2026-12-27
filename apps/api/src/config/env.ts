@@ -37,6 +37,14 @@ const OptionalAddressSchema = z
     message: "Expected empty string or valid 0x Ethereum address",
   });
 
+const OptionalPrivateKeySchema = z
+  .string()
+  .trim()
+  .default("")
+  .refine((val) => val === "" || /^0x[a-fA-F0-9]{64}$/.test(val), {
+    message: "Expected empty string or 32-byte 0x-prefixed hex private key",
+  });
+
 const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   APP_NAME: z.string().min(1).default("ForkPlay"),
@@ -71,6 +79,8 @@ const EnvSchema = z.object({
     .regex(/^0x[a-fA-F0-9]{64}$/)
     .optional()
     .default(ANVIL_DEFAULT_KEY_0),
+  REGISTRAR_PRIVATE_KEY: OptionalPrivateKeySchema,
+  LOCKER_PRIVATE_KEY: OptionalPrivateKeySchema,
 
   SESSION_SECRET: z.string().min(16).default(DEFAULT_DEV_SESSION_SECRET),
 
@@ -159,6 +169,21 @@ export function validateProductionEnv(parsed: z.infer<typeof EnvSchema>): void {
   }
   if (parsed.ORACLE_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
     errors.push("ORACLE_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (
+    parsed.REGISTRAR_PRIVATE_KEY &&
+    parsed.REGISTRAR_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0
+  ) {
+    errors.push("REGISTRAR_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (
+    parsed.LOCKER_PRIVATE_KEY &&
+    parsed.LOCKER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0
+  ) {
+    errors.push("LOCKER_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (!parsed.GITHUB_TOKEN || parsed.GITHUB_TOKEN.trim().length === 0) {
+    errors.push("GITHUB_TOKEN must be set to a non-empty token in production");
   }
   if (parsed.SESSION_SECRET === DEFAULT_DEV_SESSION_SECRET || parsed.SESSION_SECRET.length < 32) {
     errors.push(

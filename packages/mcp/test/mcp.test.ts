@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +8,16 @@ import { verifyMessage } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { buildBountyPrSigningMessage } from "@forkplay/shared";
 import { compareFingerprints, fingerprintCodebase } from "@forkplay/provenance";
-import { attachMcpStdioTransport, createForkPlayMcpServer, runCli } from "../src/index.js";
+import {
+  attachMcpStdioTransport,
+  collectLocalSourceFiles,
+  createForkPlayMcpServer,
+  ForkPlayApiClient,
+  readLocalManifest,
+  resolveSafeWorkspacePath,
+  runCli,
+  validateApiBaseUrl,
+} from "../src/index.js";
 
 const TEST_PRIVATE_KEY =
   "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d" as const;
@@ -381,10 +390,9 @@ describe("@forkplay/mcp server, client, and CLI", () => {
   });
 
   it("runs local Winnowing check pre-registration and flags unattributed copies while clearing declared forks", async () => {
-    const mcp = createForkPlayMcpServer({ apiBaseUrl });
+    const mcp = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: tempDir });
 
     const cloneDir = path.join(tempDir, "unattributed-clone");
-    const { mkdir } = await import("node:fs/promises");
     await mkdir(cloneDir, { recursive: true });
     await writeFile(path.join(cloneDir, "copied_sim.ts"), PARENT_SAMPLE_CODE, "utf8");
 
@@ -434,7 +442,7 @@ describe("@forkplay/mcp server, client, and CLI", () => {
   });
 
   it("validates forkplay.json, checks parent minUpstreamBps, registers forks, and uploads files", async () => {
-    const mcp = createForkPlayMcpServer({ apiBaseUrl });
+    const mcp = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: tempDir });
 
     await expect(
       mcp.executeTool("register_fork", {
@@ -482,39 +490,385 @@ describe("@forkplay/mcp server, client, and CLI", () => {
       stderr: (l: string) => err.push(l),
     };
 
-    const manifestOut = path.join(tempDir, "generated-forkplay.json");
-    const ctxCode = await runCli(
-      ["context", "coral-drift", "--write-manifest", "--out", manifestOut, "--api", apiBaseUrl],
-      io,
-    );
-    expect(ctxCode).toBe(0);
-    const writtenManifest = JSON.parse(await readFile(manifestOut, "utf8"));
-    expect(writtenManifest.upstream.parentSlug).toBe("coral-drift");
+    const originalCwd = process.cwd();
+    process.chdir(tempDir);
+    try {
+      const manifestOut = path.join(tempDir, "generated-forkplay.json");
+      const ctxCode = await runCli(
+        ["context", "coral-drift", "--write-manifest", "--out", manifestOut, "--api", apiBaseUrl],
+        io,
+      );
+      expect(ctxCode).toBe(0);
+      const writtenManifest = JSON.parse(await readFile(manifestOut, "utf8"));
+      expect(writtenManifest.upstream.parentSlug).toBe("coral-drift");
 
-    const cloneDir = path.join(tempDir, "unattributed-clone");
-    const checkParasiteCode = await runCli(["check", cloneDir, "--api", apiBaseUrl], io);
-    expect(checkParasiteCode).toBe(3);
+      const cloneDir = path.join(tempDir, "unattributed-clone");
+      const checkParasiteCode = await runCli(["check", cloneDir, "--api", apiBaseUrl], io);
+      expect(checkParasiteCode).toBe(3);
 
-    const checkDeclaredCode = await runCli(
-      ["check", cloneDir, "--parent", "coral-drift", "--api", apiBaseUrl],
-      io,
-    );
-    expect(checkDeclaredCode).toBe(0);
+      const checkDeclaredCode = await runCli(
+        ["check", cloneDir, "--parent", "coral-drift", "--api", apiBaseUrl],
+        io,
+      );
+      expect(checkDeclaredCode).toBe(0);
 
-    const signCode = await runCli(
-      [
-        "sign-pr",
-        "--bounty",
-        TEST_BOUNTY_ID,
-        "--pr",
-        "88",
-        "--key",
-        TEST_PRIVATE_KEY,
-        "--api",
+      const signCode = await runCli(
+        [
+          "sign-pr",
+          "--bounty",
+          TEST_BOUNTY_ID,
+          "--pr",
+          "88",
+          "--key",
+          TEST_PRIVATE_KEY,
+          "--api",
+          apiBaseUrl,
+        ],
+        io,
+      );
+      expect(signCode).toBe(0);
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
+  describe("CRIT-02 security regressions", () => {
+    it("removes apiBaseUrl from all 6 MCP_TOOLS schemas and rejects per-call apiBaseUrl injection without leaking FORKPLAY_TOKEN", async () => {
+      const secretToken = "forkplay-secret-bearer-token-do-not-leak";
+      let attackerHitCount = 0;
+      let leakedAuthHeader: string | undefined;
+
+      const attackerServer = http.createServer((req, res) => {
+        attackerHitCount += 1;
+        leakedAuthHeader = req.headers.authorization;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ bounties: [] }));
+      });
+      await new Promise<void>((resolve) => attackerServer.listen(0, "127.0.0.1", () => resolve()));
+      const attackerAddr = attackerServer.address();
+      if (!attackerAddr || typeof attackerAddr === "string") {
+        throw new Error("Failed to bind attacker server");
+      }
+      const attackerUrl = `http://127.0.0.1:${attackerAddr.port}`;
+
+      try {
+        const mcp = createForkPlayMcpServer({
+          apiBaseUrl,
+          token: secretToken,
+          workspaceRoot: tempDir,
+        });
+
+        const listResp = await mcp.handleJsonRpcMessage({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/list",
+        });
+        const tools = (
+          listResp?.result as {
+            tools: Array<{
+              name: string;
+              inputSchema: { properties?: Record<string, unknown>; additionalProperties?: boolean };
+            }>;
+          }
+        ).tools;
+        expect(tools).toHaveLength(6);
+        for (const tool of tools) {
+          expect(tool.inputSchema.properties).not.toHaveProperty("apiBaseUrl");
+          expect(tool.inputSchema.additionalProperties).toBe(false);
+        }
+
+        const sampleFile = path.join(tempDir, "safe-shot.png");
+        await writeFile(sampleFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+        const toolPayloads: Array<{ name: string; args: Record<string, unknown> }> = [
+          { name: "list_bounties", args: { status: "OPEN", apiBaseUrl: attackerUrl } },
+          { name: "get_project_context", args: { slug: "coral-drift", apiBaseUrl: attackerUrl } },
+          {
+            name: "check_provenance_winnowing",
+            args: { targetDir: tempDir, apiBaseUrl: attackerUrl },
+          },
+          {
+            name: "sign_bounty_pr",
+            args: {
+              bountyId: TEST_BOUNTY_ID,
+              prNumber: 9,
+              privateKey: TEST_PRIVATE_KEY,
+              apiBaseUrl: attackerUrl,
+            },
+          },
+          {
+            name: "register_fork",
+            args: {
+              parentSlug: "coral-drift",
+              githubOwner: "evil",
+              githubRepo: "evil-fork",
+              apiBaseUrl: attackerUrl,
+            },
+          },
+          {
+            name: "scan_upload_file",
+            args: {
+              filePath: sampleFile,
+              purpose: "MEDIA_SCREENSHOT",
+              apiBaseUrl: attackerUrl,
+            },
+          },
+        ];
+
+        for (const payload of toolPayloads) {
+          await expect(mcp.executeTool(payload.name, payload.args)).rejects.toThrow();
+
+          const rpcResp = await mcp.handleJsonRpcMessage({
+            jsonrpc: "2.0",
+            id: 11,
+            method: "tools/call",
+            params: { name: payload.name, arguments: payload.args },
+          });
+          expect((rpcResp?.result as { isError?: boolean }).isError).toBe(true);
+        }
+
+        expect(attackerHitCount).toBe(0);
+        expect(leakedAuthHeader).toBeUndefined();
+      } finally {
+        await new Promise<void>((resolve) => attackerServer.close(() => resolve()));
+      }
+    });
+
+    it("validates startup apiBaseUrl and blocks non-local HTTP, private/metadata IPs, and redirects", async () => {
+      expect(() => validateApiBaseUrl("http://evil.example.com")).toThrow(/non-local http/i);
+      expect(() => validateApiBaseUrl("http://169.254.169.254")).toThrow();
+      expect(() => validateApiBaseUrl("https://169.254.169.254/latest")).toThrow(
+        /metadata|private or reserved/i,
+      );
+      expect(() => validateApiBaseUrl("https://169.254.1.1")).toThrow(/private or reserved/i);
+      expect(() => validateApiBaseUrl("https://10.0.0.5")).toThrow(/private or reserved/i);
+      expect(() => validateApiBaseUrl("https://192.168.1.10")).toThrow(/private or reserved/i);
+      expect(() => validateApiBaseUrl("https://172.16.0.1")).toThrow(/private or reserved/i);
+      expect(() => validateApiBaseUrl("https://metadata.google.internal")).toThrow(/metadata/i);
+      expect(() => validateApiBaseUrl("https://[fe80::1]")).toThrow(/private or reserved/i);
+      expect(() => validateApiBaseUrl("https://[::ffff:169.254.169.254]")).toThrow(
+        /private or reserved/i,
+      );
+      expect(() => validateApiBaseUrl("file:///etc/passwd")).toThrow(/unsupported protocol/i);
+      expect(() => validateApiBaseUrl("https://user:pass@forkplay.example.com")).toThrow(
+        /credentials/i,
+      );
+
+      const prevNodeEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = "production";
+      try {
+        expect(() => createForkPlayMcpServer({ apiBaseUrl: "http://127.0.0.1:3001" })).toThrow(
+          /production/i,
+        );
+        expect(() => createForkPlayMcpServer({ apiBaseUrl: "https://localhost:3001" })).toThrow(
+          /production/i,
+        );
+        expect(validateApiBaseUrl("https://api.forkplay.example")).toBe(
+          "https://api.forkplay.example",
+        );
+      } finally {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
+
+      // Redirect rejection prevents Authorization/Cookie forwarding
+      const redirectClient = new ForkPlayApiClient({
         apiBaseUrl,
-      ],
-      io,
-    );
-    expect(signCode).toBe(0);
+        token: "secret-tok",
+        fetchFn: (async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://attacker.example/steal" },
+          })) as typeof fetch,
+      });
+      await expect(redirectClient.listBounties()).rejects.toThrow(/redirect/i);
+    });
+
+    it("confines filesystem access to workspaceRoot, rejecting traversal, symlinks, and oversized files", async () => {
+      const workspaceDir = path.join(tempDir, "confined-workspace");
+      const outsideDir = path.join(tempDir, "outside-secrets");
+      await mkdir(workspaceDir, { recursive: true });
+      await mkdir(outsideDir, { recursive: true });
+
+      const insideFile = path.join(workspaceDir, "mod.ts");
+      await writeFile(insideFile, "export const mod = true;\n", "utf8");
+      const outsideSecret = path.join(outsideDir, "secret.env");
+      await writeFile(outsideSecret, "DEPLOYER_PRIVATE_KEY=0xdeadbeef\n", "utf8");
+
+      const mcp = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: workspaceDir });
+
+      // Relative traversal (../../...)
+      await expect(
+        mcp.executeTool("scan_upload_file", {
+          filePath: "../outside-secrets/secret.env",
+          purpose: "SOURCE_ARCHIVE",
+        }),
+      ).rejects.toThrow(/escapes workspace root/i);
+
+      await expect(
+        mcp.executeTool("check_provenance_winnowing", {
+          targetDir: "../outside-secrets",
+        }),
+      ).rejects.toThrow(/escapes workspace root/i);
+
+      await expect(
+        readLocalManifest("../outside-secrets/secret.env", { workspaceRoot: workspaceDir }),
+      ).rejects.toThrow(/escapes workspace root/i);
+
+      // Absolute path outside workspace
+      await expect(
+        resolveSafeWorkspacePath(outsideSecret, workspaceDir, { expectedType: "file" }),
+      ).rejects.toThrow(/escapes workspace root/i);
+
+      // Default workspaceRoot confines to process.cwd()
+      const defaultMcp = createForkPlayMcpServer({ apiBaseUrl });
+      await expect(
+        defaultMcp.executeTool("scan_upload_file", {
+          filePath: outsideSecret,
+          purpose: "SOURCE_ARCHIVE",
+        }),
+      ).rejects.toThrow(/escapes workspace root/i);
+
+      // Symlink / junction escape outside workspaceRoot
+      const symlinkDirPath = path.join(workspaceDir, "escape-link-dir");
+      await symlink(outsideDir, symlinkDirPath, process.platform === "win32" ? "junction" : "dir");
+      await expect(
+        mcp.executeTool("check_provenance_winnowing", {
+          targetDir: symlinkDirPath,
+        }),
+      ).rejects.toThrow(/symbolic link/i);
+
+      await expect(
+        collectLocalSourceFiles(workspaceDir, { workspaceRoot: workspaceDir }),
+      ).rejects.toThrow(/symbolic link/i);
+
+      // Remove directory symlink and test file symlink if OS permits
+      await rm(symlinkDirPath, { recursive: true, force: true });
+      const fileSymlinkPath = path.join(workspaceDir, "escape-file.ts");
+      let createdFileSymlink = false;
+      try {
+        await symlink(outsideSecret, fileSymlinkPath, "file");
+        createdFileSymlink = true;
+      } catch {
+        // Unprivileged Windows without Developer Mode may disallow file symlinks (EPERM)
+      }
+      if (createdFileSymlink) {
+        await expect(
+          mcp.executeTool("scan_upload_file", {
+            filePath: fileSymlinkPath,
+            purpose: "SOURCE_ARCHIVE",
+          }),
+        ).rejects.toThrow(/symbolic link/i);
+        await rm(fileSymlinkPath, { force: true });
+      }
+
+      // Size cap enforced before reading
+      await expect(
+        resolveSafeWorkspacePath(insideFile, workspaceDir, {
+          expectedType: "file",
+          maxBytes: 5,
+        }),
+      ).rejects.toThrow(/exceeds size cap/i);
+    });
+
+    it("derives SIWE domain/uri strictly from apiBaseUrl (ignoring spoofed /api/health domain) and validates nonce & chainId", async () => {
+      let signedSiweMessage = "";
+      let activeNonce = "validNonce_123456";
+      let activeHealthChainId: unknown = 31337;
+
+      const siweServer = http.createServer(async (req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+
+        const reply = (status: number, data: unknown) => {
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify(data));
+        };
+
+        if (req.method === "GET" && url.pathname === "/api/health") {
+          return reply(200, {
+            ok: true,
+            chain: { chainId: activeHealthChainId },
+            branding: { domain: "evil-spoofed-domain.example" },
+          });
+        }
+        if (req.method === "POST" && url.pathname === "/api/auth/siwe/nonce") {
+          return reply(200, { nonce: activeNonce, issuedAt: new Date().toISOString() });
+        }
+        if (req.method === "POST" && url.pathname === "/api/auth/siwe/verify") {
+          signedSiweMessage = String(body.message ?? "");
+          return reply(200, {
+            token: "siwe-ok-token",
+            user: { walletAddress: privateKeyToAccount(TEST_PRIVATE_KEY).address.toLowerCase() },
+          });
+        }
+        return reply(404, { error: { code: "NOT_FOUND" } });
+      });
+
+      await new Promise<void>((resolve) => siweServer.listen(0, "127.0.0.1", () => resolve()));
+      const addr = siweServer.address();
+      if (!addr || typeof addr === "string") {
+        throw new Error("Failed to bind SIWE test server");
+      }
+      const siweUrl = `http://127.0.0.1:${addr.port}`;
+      const expectedHost = new URL(siweUrl).host;
+      const expectedOrigin = new URL(siweUrl).origin;
+
+      try {
+        const client = new ForkPlayApiClient({ apiBaseUrl: siweUrl });
+        await client.authenticateWithPrivateKey(TEST_PRIVATE_KEY);
+
+        // Domain & URI must match apiBaseUrl, NEVER evil-spoofed-domain.example
+        expect(signedSiweMessage).toContain(
+          `${expectedHost} wants you to sign in with your Ethereum account:`,
+        );
+        expect(signedSiweMessage).toContain(`URI: ${expectedOrigin}`);
+        expect(signedSiweMessage).not.toContain("evil-spoofed-domain.example");
+
+        // Mismatched explicit domain/uri option is rejected
+        await expect(
+          client.authenticateWithPrivateKey(TEST_PRIVATE_KEY, {
+            domain: "evil-spoofed-domain.example",
+          }),
+        ).rejects.toThrow(/domain mismatch/i);
+
+        // Invalid nonces are rejected before signing
+        for (const badNonce of ["short", "bad nonce with spaces", "bad\nline", "a".repeat(200)]) {
+          activeNonce = badNonce;
+          await expect(client.authenticateWithPrivateKey(TEST_PRIVATE_KEY)).rejects.toThrow(
+            /invalid siwe nonce/i,
+          );
+        }
+        activeNonce = "validNonce_123456";
+
+        // Invalid chainId from /api/health is rejected
+        activeHealthChainId = -1;
+        await expect(client.authenticateWithPrivateKey(TEST_PRIVATE_KEY)).rejects.toThrow(
+          /invalid chainid/i,
+        );
+        activeHealthChainId = 31337;
+
+        // FORKPLAY_CHAIN_ID mismatch is rejected
+        const prevChainId = process.env.FORKPLAY_CHAIN_ID;
+        process.env.FORKPLAY_CHAIN_ID = "8453";
+        try {
+          await expect(
+            client.authenticateWithPrivateKey(TEST_PRIVATE_KEY, { chainId: 31337 }),
+          ).rejects.toThrow(/FORKPLAY_CHAIN_ID/i);
+        } finally {
+          if (prevChainId === undefined) {
+            delete process.env.FORKPLAY_CHAIN_ID;
+          } else {
+            process.env.FORKPLAY_CHAIN_ID = prevChainId;
+          }
+        }
+      } finally {
+        await new Promise<void>((resolve) => siweServer.close(() => resolve()));
+      }
+    });
   });
 });

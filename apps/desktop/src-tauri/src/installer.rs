@@ -15,20 +15,31 @@ const FORBIDDEN_SCRIPT_EXTENSIONS: &[&str] =
     &[".bat", ".cmd", ".ps1", ".vbs", ".sh", ".js", ".hta"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstallGameRequest {
     pub slug: String,
+    #[serde(default)]
     pub asset_id: Option<String>,
     pub version: Option<String>,
     pub runtime: NativeRuntime,
     #[serde(default = "default_archive_type")]
     pub archive_type: ArchiveType,
-    pub download_url: Option<String>,
-    pub expected_sha256: Option<String>,
-    pub trust_tier: Option<String>,
     pub entrypoint: String,
     #[serde(default)]
     pub args: Vec<String>,
+}
+
+pub fn validate_mandatory_asset_id(asset_id: Option<&str>) -> Result<Uuid, DesktopError> {
+    let raw = asset_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DesktopError::InvalidArgument(
+                "assetId is mandatory for native game installation".to_string(),
+            )
+        })?;
+    Uuid::parse_str(raw)
+        .map_err(|_| DesktopError::InvalidArgument(format!("assetId '{raw}' must be a valid UUID")))
 }
 
 fn default_archive_type() -> ArchiveType {
@@ -395,6 +406,7 @@ pub async fn install_native_game(
     auth_token: Option<&str>,
 ) -> Result<InstallReceipt, DesktopError> {
     validate_slug(&request.slug)?;
+    let parsed_asset_id = validate_mandatory_asset_id(request.asset_id.as_deref())?;
     let entrypoint_rel = validate_entrypoint_for_runtime(&request.entrypoint, request.runtime)?;
     let clean_args = validate_cli_args(&request.args)?;
 
@@ -402,55 +414,37 @@ pub async fn install_native_game(
         .map_err(|e| DesktopError::UnsafeUrl(format!("Invalid apiBaseUrl: {e}")))?;
     let client = build_ssrf_safe_client(&api_base)?;
 
-    let (resolved_url_str, resolved_sha_opt, resolved_version, resolved_trust) =
-        if let Some(asset_id) = request.asset_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            let access_url = api_base
-                .join(&format!("/api/releases/{}/access", asset_id.trim()))
-                .map_err(|e| DesktopError::UnsafeUrl(e.to_string()))?;
-            let mut req_builder = client.get(access_url);
-            if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
-                req_builder = req_builder.bearer_auth(token.trim());
-            }
-            let resp = req_builder.send().await?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if status.as_u16() == 403 {
-                    return Err(DesktopError::ProjectBlocked(body));
-                }
-                return Err(DesktopError::NetworkError(format!(
-                    "Release access endpoint returned {status}: {body}"
-                )));
-            }
-            let access: ReleaseAccessResponse = resp.json().await?;
-            if access.project_slug != request.slug {
-                return Err(DesktopError::InvalidArgument(format!(
-                    "Asset belongs to '{}' rather than '{}'",
-                    access.project_slug, request.slug
-                )));
-            }
-            (
-                access.url,
-                access.sha256,
-                request.version.unwrap_or(access.version_tag),
-                Some(access.trust_tier),
-            )
-        } else {
-            let url_str = request.download_url.clone().ok_or_else(|| {
-                DesktopError::InvalidArgument(
-                    "Either assetId or downloadUrl must be provided".to_string(),
-                )
-            })?;
-            (
-                url_str,
-                request.expected_sha256.clone(),
-                request
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| "v0.1.0".to_string()),
-                request.trust_tier.clone(),
-            )
-        };
+    let canonical_asset_id = parsed_asset_id.hyphenated().to_string();
+    let access_url = api_base
+        .join(&format!("/api/releases/{canonical_asset_id}/access"))
+        .map_err(|e| DesktopError::UnsafeUrl(e.to_string()))?;
+    let mut req_builder = client.get(access_url);
+    if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
+        req_builder = req_builder.bearer_auth(token.trim());
+    }
+    let resp = req_builder.send().await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 403 {
+            return Err(DesktopError::ProjectBlocked(body));
+        }
+        return Err(DesktopError::NetworkError(format!(
+            "Release access endpoint returned {status}: {body}"
+        )));
+    }
+    let access: ReleaseAccessResponse = resp.json().await?;
+    if access.project_slug != request.slug {
+        return Err(DesktopError::InvalidArgument(format!(
+            "Asset belongs to '{}' rather than '{}'",
+            access.project_slug, request.slug
+        )));
+    }
+
+    let resolved_url_str = access.url;
+    let resolved_sha_opt = access.sha256;
+    let resolved_version = access.version_tag;
+    let resolved_trust = Some(access.trust_tier);
 
     if matches!(resolved_trust.as_deref(), Some("BLOCKED")) {
         return Err(DesktopError::ProjectBlocked(
@@ -561,7 +555,7 @@ pub async fn install_native_game(
 
     let receipt = InstallReceipt {
         slug: request.slug.clone(),
-        asset_id: request.asset_id.clone(),
+        asset_id: Some(canonical_asset_id),
         version: resolved_version,
         runtime: request.runtime,
         archive_type: request.archive_type,
@@ -827,6 +821,13 @@ mod tests {
             build_test_zip(&[("squirrel_world/main.py", b"print('squirrel')\n")]);
         let zip_bytes_clone = zip_bytes.clone();
         let zip_sha_clone = zip_sha.clone();
+        let zip_sha_ssrf = zip_sha.clone();
+
+        const VALID_ASSET_ID: &str = "11111111-1111-4111-8111-111111111111";
+        const BAD_HASH_ASSET_ID: &str = "22222222-2222-4222-8222-222222222222";
+        const BLOCKED_ASSET_ID: &str = "33333333-3333-4333-8333-333333333333";
+        const MISSING_SHA_ASSET_ID: &str = "44444444-4444-4444-8444-444444444444";
+        const SSRF_ASSET_ID: &str = "55555555-5555-4555-8555-555555555555";
 
         let app =
             Router::new()
@@ -840,12 +841,12 @@ mod tests {
                     }),
                 )
                 .route(
-                    "/api/releases/valid-asset/access",
+                    "/api/releases/11111111-1111-4111-8111-111111111111/access",
                     get(move || {
                         let sha = zip_sha_clone.clone();
                         async move {
                             Json(serde_json::json!({
-                                "assetId": "valid-asset",
+                                "assetId": VALID_ASSET_ID,
                                 "projectSlug": "eyes-of-a-squirrel",
                                 "versionTag": "v0.9.0",
                                 "title": "Native",
@@ -859,10 +860,26 @@ mod tests {
                     }),
                 )
                 .route(
-                    "/api/releases/blocked-asset/access",
+                    "/api/releases/22222222-2222-4222-8222-222222222222/access",
                     get(|| async {
                         Json(serde_json::json!({
-                            "assetId": "blocked-asset",
+                            "assetId": BAD_HASH_ASSET_ID,
+                            "projectSlug": "bad-hash-game",
+                            "versionTag": "v1.0.0",
+                            "title": "BadHash",
+                            "kind": "BUILD_BINARY",
+                            "url": "/api/projects/eyes-of-a-squirrel/native-bundle",
+                            "sha256": "f".repeat(64),
+                            "trustTier": "TRUSTED_OFFICIAL",
+                            "unlockStatus": "PUBLIC_FORKABLE"
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/releases/33333333-3333-4333-8333-333333333333/access",
+                    get(|| async {
+                        Json(serde_json::json!({
+                            "assetId": BLOCKED_ASSET_ID,
                             "projectSlug": "eyes-of-a-squirrel",
                             "versionTag": "v0.9.0",
                             "title": "Blocked",
@@ -872,6 +889,41 @@ mod tests {
                             "trustTier": "BLOCKED",
                             "unlockStatus": "PUBLIC_FORKABLE"
                         }))
+                    }),
+                )
+                .route(
+                    "/api/releases/44444444-4444-4444-8444-444444444444/access",
+                    get(|| async {
+                        Json(serde_json::json!({
+                            "assetId": MISSING_SHA_ASSET_ID,
+                            "projectSlug": "no-sha",
+                            "versionTag": "v1.0.0",
+                            "title": "NoSha",
+                            "kind": "BUILD_BINARY",
+                            "url": "/api/missing-sha",
+                            "sha256": null,
+                            "trustTier": "TRUSTED_OFFICIAL",
+                            "unlockStatus": "PUBLIC_FORKABLE"
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/releases/55555555-5555-4555-8555-555555555555/access",
+                    get(move || {
+                        let sha = zip_sha_ssrf.clone();
+                        async move {
+                            Json(serde_json::json!({
+                                "assetId": SSRF_ASSET_ID,
+                                "projectSlug": "ssrf-redirect",
+                                "versionTag": "v1.0.0",
+                                "title": "SsrfRedirect",
+                                "kind": "BUILD_BINARY",
+                                "url": "/api/redirect-ssrf",
+                                "sha256": sha,
+                                "trustTier": "TRUSTED_OFFICIAL",
+                                "unlockStatus": "PUBLIC_FORKABLE"
+                            }))
+                        }
                     }),
                 )
                 .route(
@@ -901,13 +953,10 @@ mod tests {
         let receipt = install_native_game(
             InstallGameRequest {
                 slug: "eyes-of-a-squirrel".to_string(),
-                asset_id: Some("valid-asset".to_string()),
+                asset_id: Some(VALID_ASSET_ID.to_string()),
                 version: None,
                 runtime: NativeRuntime::Python,
                 archive_type: ArchiveType::Zip,
-                download_url: None,
-                expected_sha256: None,
-                trust_tier: None,
                 entrypoint: "squirrel_world/main.py".to_string(),
                 args: vec!["--headless-check".to_string()],
             },
@@ -918,22 +967,19 @@ mod tests {
         .await
         .expect("valid install succeeds");
         assert_eq!(receipt.sha256, zip_sha);
+        assert_eq!(receipt.asset_id.as_deref(), Some(VALID_ASSET_ID));
         assert!(install_root
             .join("eyes-of-a-squirrel/install_receipt.json")
             .is_file());
 
         // 2. SHA-256 mismatch deletes .part and fails closed
-        let bad_sha = "f".repeat(64);
         let mismatch_err = install_native_game(
             InstallGameRequest {
                 slug: "bad-hash-game".to_string(),
-                asset_id: None,
+                asset_id: Some(BAD_HASH_ASSET_ID.to_string()),
                 version: Some("v1".to_string()),
                 runtime: NativeRuntime::Python,
                 archive_type: ArchiveType::Zip,
-                download_url: Some("/api/projects/eyes-of-a-squirrel/native-bundle".to_string()),
-                expected_sha256: Some(bad_sha),
-                trust_tier: None,
                 entrypoint: "squirrel_world/main.py".to_string(),
                 args: vec![],
             },
@@ -958,13 +1004,10 @@ mod tests {
         let blocked_err = install_native_game(
             InstallGameRequest {
                 slug: "eyes-of-a-squirrel".to_string(),
-                asset_id: Some("blocked-asset".to_string()),
+                asset_id: Some(BLOCKED_ASSET_ID.to_string()),
                 version: None,
                 runtime: NativeRuntime::Python,
                 archive_type: ArchiveType::Zip,
-                download_url: None,
-                expected_sha256: None,
-                trust_tier: None,
                 entrypoint: "squirrel_world/main.py".to_string(),
                 args: vec![],
             },
@@ -980,13 +1023,10 @@ mod tests {
         let missing_sha_err = install_native_game(
             InstallGameRequest {
                 slug: "no-sha".to_string(),
-                asset_id: None,
+                asset_id: Some(MISSING_SHA_ASSET_ID.to_string()),
                 version: Some("v1".to_string()),
                 runtime: NativeRuntime::Python,
                 archive_type: ArchiveType::Zip,
-                download_url: Some("/api/missing-sha".to_string()),
-                expected_sha256: Some("".to_string()),
-                trust_tier: None,
                 entrypoint: "squirrel_world/main.py".to_string(),
                 args: vec![],
             },
@@ -995,20 +1035,17 @@ mod tests {
             None,
         )
         .await
-        .expect_err("empty sha256 must fail");
+        .expect_err("missing sha256 must fail");
         assert_eq!(missing_sha_err.code(), "INVALID_ARGUMENT");
 
         // 5. SSRF redirect to link-local metadata IP blocked
         let ssrf_err = install_native_game(
             InstallGameRequest {
                 slug: "ssrf-redirect".to_string(),
-                asset_id: None,
+                asset_id: Some(SSRF_ASSET_ID.to_string()),
                 version: Some("v1".to_string()),
                 runtime: NativeRuntime::Python,
                 archive_type: ArchiveType::Zip,
-                download_url: Some("/api/redirect-ssrf".to_string()),
-                expected_sha256: Some(zip_sha),
-                trust_tier: None,
                 entrypoint: "squirrel_world/main.py".to_string(),
                 args: vec![],
             },
@@ -1021,5 +1058,68 @@ mod tests {
         assert_eq!(ssrf_err.code(), "NETWORK_ERROR");
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_non_uuid_asset_id_and_client_download_url_fields() {
+        let tmp = tempdir().expect("tempdir");
+        let install_root = tmp.path().join("games");
+
+        // Missing asset_id must fail before any network request
+        let missing_err = install_native_game(
+            InstallGameRequest {
+                slug: "eyes-of-a-squirrel".to_string(),
+                asset_id: None,
+                version: None,
+                runtime: NativeRuntime::Python,
+                archive_type: ArchiveType::Zip,
+                entrypoint: "squirrel_world/main.py".to_string(),
+                args: vec![],
+            },
+            "http://127.0.0.1:1",
+            &install_root,
+            None,
+        )
+        .await
+        .expect_err("missing assetId must be rejected");
+        assert_eq!(missing_err.code(), "INVALID_ARGUMENT");
+
+        // Non-UUID / path traversal asset_id must fail
+        for bad_id in ["valid-asset", "../health", "12345", ""] {
+            let bad_err = install_native_game(
+                InstallGameRequest {
+                    slug: "eyes-of-a-squirrel".to_string(),
+                    asset_id: Some(bad_id.to_string()),
+                    version: None,
+                    runtime: NativeRuntime::Python,
+                    archive_type: ArchiveType::Zip,
+                    entrypoint: "squirrel_world/main.py".to_string(),
+                    args: vec![],
+                },
+                "http://127.0.0.1:1",
+                &install_root,
+                None,
+            )
+            .await
+            .expect_err("non-UUID assetId must be rejected");
+            assert_eq!(bad_err.code(), "INVALID_ARGUMENT");
+        }
+
+        // Arbitrary client-supplied downloadUrl / expectedSha256 / trustTier cannot be deserialized
+        let forged_json = serde_json::json!({
+            "slug": "eyes-of-a-squirrel",
+            "assetId": "11111111-1111-4111-8111-111111111111",
+            "runtime": "PYTHON",
+            "archiveType": "zip",
+            "downloadUrl": "https://evil.example/payload.zip",
+            "expectedSha256": "a".repeat(64),
+            "trustTier": "TRUSTED_OFFICIAL",
+            "entrypoint": "squirrel_world/main.py",
+            "args": []
+        });
+        assert!(
+            serde_json::from_value::<InstallGameRequest>(forged_json).is_err(),
+            "Client-supplied downloadUrl/expectedSha256/trustTier must be rejected"
+        );
     }
 }
