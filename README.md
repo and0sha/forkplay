@@ -1,15 +1,16 @@
 # ForkPlay
 
-> **Open-source creator patronage, interactive GitHub fork & AI-agent modding graphs, on-chain hierarchical revenue splits, time-delayed open source, and crowdfunded Issue-to-PR bounties for indie games.**
+> **Open-source indie game platform for the agentic era: browser & native Rust desktop cartridge launcher, GitHub fork & AI-agent modding graphs (`@forkplay/mcp`), on-chain hierarchical revenue splits, Cloud Saves & WebRTC lobbies, multimodal neural discovery (`pgvector`), and Sankey royalty analytics.**
 
-[![CI](https://img.shields.io/badge/CI-lint%20%7C%20typecheck%20%7C%20forge%20%7C%20e2e-emerald)](#ci--verification)
+[![CI](https://img.shields.io/badge/CI-lint%20%7C%20typecheck%20%7C%20forge%20%7C%20cargo%20%7C%20e2e-emerald)](#ci--verification-commands)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Solidity](https://img.shields.io/badge/Solidity-%5E0.8.24-363636)](#smart-contracts)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.7+-3178C6)](#tech-stack)
+[![Solidity](https://img.shields.io/badge/Solidity-%5E0.8.24-363636)](#core-features)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.7+-3178C6)](#repository-layout)
+[![Rust + Tauri v2](https://img.shields.io/badge/Rust-Tauri%20v2-orange)](#rust-desktop-app-tauri-v2)
 
-ForkPlay is an open-source alternative to closed storefronts and rigid funding platforms, purpose-built for the **agentic era of game development**. Any creator can publish a game built on **any engine or from scratch** (Rust/wgpu, C++/SDL2, Godot, Unity, Unreal, WebGPU/JS), accept **USDC** and **fiat-adapter** patronage, let players crowdfund **Issue-to-PR bounties**, and allow developers and AI coding agents to fork, mod, and share revenue automatically up the fork DAG via pull-pattern smart contracts.
+ForkPlay is an open-source alternative to closed storefronts and rigid patronage platforms, designed from the ground up for creators, modders, and AI coding agents. Any author can publish a game built on **any engine or from scratch** (Rust/wgpu, C++/SDL2, Python, Godot, Unity, Unreal, Three.js/WebGL/WebGPU), run playable cartridges in a hardened browser sandbox or native **Rust (Tauri v2)** desktop shell, accept **USDC / Telegram `@wallet` / Tribute / Fiat-adapter** patronage, crowdfund **Issue-to-PR bounties**, and split revenue automatically up the fork DAG via pull-pattern smart contracts.
 
-> **Configurable Branding:** The platform name, tagline, and domain are driven by environment variables (`APP_NAME`, `NEXT_PUBLIC_APP_NAME`, `NEXT_PUBLIC_APP_TAGLINE`, `NEXT_PUBLIC_APP_DOMAIN`) via `@forkplay/shared/config`—so self-hosted communities can rebrand their instance cleanly without touching core code.
+> **Configurable Branding & Localization:** Platform name, tagline, and domain are driven by environment variables (`APP_NAME`, `NEXT_PUBLIC_APP_NAME`, `NEXT_PUBLIC_APP_TAGLINE`, `NEXT_PUBLIC_APP_DOMAIN`) via `@forkplay/shared`. The tactile Cartridge Deck UI ships with built-in **`EN / RU / JA`** switching.
 
 ---
 
@@ -18,7 +19,10 @@ ForkPlay is an open-source alternative to closed storefronts and rigid funding p
 - [Core Features](#core-features)
 - [Architecture Overview](#architecture-overview)
 - [Quick Start (Docker Compose)](#quick-start-docker-compose)
-- [Native Local Development (No Docker App Build Required)](#native-local-development)
+- [Native Local Development](#native-local-development)
+- [Rust Desktop App (Tauri v2)](#rust-desktop-app-tauri-v2)
+- [AI Agent CLI & MCP Server (`@forkplay/mcp`)](#ai-agent-cli--mcp-server-forkplaymcp)
+- [Multimodal Neural Embeddings (`pgvector`)](#multimodal-neural-embeddings-pgvector)
 - [Seeded Demo World](#seeded-demo-world)
 - [Repository Layout](#repository-layout)
 - [CI & Verification Commands](#ci--verification-commands)
@@ -29,68 +33,82 @@ ForkPlay is an open-source alternative to closed storefronts and rigid funding p
 ## Core Features
 
 1. **Creator Patronage (USDC + Telegram `@wallet` / Tribute + Fiat-Ready Adapter)**
-   - Multi-tier subscriptions and one-time donations via **USDC** (`PatronageVault.sol` on EVM L2 / Base Sepolia / local Anvil) with `wagmi` + `viem`, **Telegram Tribute (`@tribute`)** with `trbt-signature` HMAC webhooks, and a clean `PaymentProviderAdapter` (`MockStripeAdapter`) for card checkout parity.
+   - Multi-tier subscriptions and donations via **USDC** (`PatronageVault.sol` on EVM L2 / Base Sepolia / local Anvil) with `wagmi` + `viem`, **Telegram Tribute (`@tribute`)** with `trbt-signature` HMAC webhooks, and a PostgreSQL-persisted `PaymentProviderAdapter` (`checkout_sessions` with atomic `consumePayment()`).
    - Direct P2P crypto transfers on `/wallet` via **Telegram `@wallet`** (TON Connect 2.0 `ton_proof` Ed25519 + TON / USDT Jetton `0xf8a7ea5` + Wallet Pay), **Tribute**, and **EVM USDC**.
    - Pre-checkout **Revenue Split Breakdown** showing exact cents/USDC routed to the active creator, upstream ancestors, and referring curator.
-   - **Safe Distribution Hygiene:** Allowlist-based `TrustTier` badges (`TRUSTED_OFFICIAL`, `COMMUNITY_VERIFIED`, `UNVERIFIED_WARNING`, `BLOCKED`), SSRF URL validation, mandatory SHA-256 checksums for binaries, and automatic card freezing (`FROZEN`) on verified malware reports.
+   - **Safe Distribution & Storage Pipeline:** Allowlist-based `TrustTier` badges (`TRUSTED_OFFICIAL`, `COMMUNITY_VERIFIED`, `UNVERIFIED_WARNING`, `BLOCKED`), SSRF URL validation, mandatory SHA-256 checksums, automatic card freezing (`FROZEN`) on verified malware reports, plus pluggable **Local Disk / S3 / Cloudflare R2** upload storage backed by `MalwareScanner` (SHA-256, ZIP-bomb & SVG-XSS heuristics, optional ClamAV & VirusTotal).
 
-2. **Interactive Fork, Mod & AI-Agent Hub**
+2. **Browser Play Sandbox, Media Gallery & Game SDK v2.0**
+   - Instant **`Play`** modal running web builds inside a strict `<iframe sandbox="allow-scripts allow-pointer-lock">` with CSP enforcement, safe ZIP extraction, and a `window.ForkPlay` v2.0 `postMessage` RPC bridge.
+   - **Cloud Saves & Parent-Fork Migration:** Versioned player save slots stored in PostgreSQL with 1-click import of upstream saves when moving from a root game to a fork.
+   - **Ghost Replays:** Shareable speedrun / score replay recordings scoped to either `local` project or full fork `lineage`.
+   - **WebRTC & WebSocket Multiplayer Relay:** Built-in rooms and matchmaking (`HYBRID`, `WEBRTC_MESH`, `WS_RELAY`) supporting cross-fork sessions (`Allow Forks`), optional room passwords, Origin CSWSH validation, 4-hour HMAC `joinToken` auth, and `32 KB` / `64 msg/s` traffic limits.
+   - **Media Gallery:** Screenshot, GIF, and video carousel per cartridge alongside 30-second visibility-gated Playtime Telemetry heartbeats.
+
+3. **Full Rust Desktop Platform (`apps/desktop` — Tauri v2)**
+   - Native **Rust + Tauri v2** desktop shell (`forkplay-desktop`) that loads the full ForkPlay platform UI when online and falls back to an offline **Native Deck** launcher (`EN / RU / JA`) for locally installed games.
+   - **1-Click Native Installs & Integrity:** Downloads native builds (Python, Rust, C++, Godot, etc.), enforces **fail-closed SHA-256 verification** on archive & entrypoint, and blocks zip-slip, symlinks, and SSRF URLs.
+   - **Isolated Launch & Telemetry:** Runs games with `env_clear()`, enforces Win32 `JobObject` process-tree cleanup on stop/exit, and streams 30-second verified playtime heartbeats via `/api/auth/desktop-token`.
+
+4. **Interactive Fork, Mod & AI-Agent Hub (`@forkplay/mcp` + AI Fork-Diff)**
    - Visual `@xyflow/react` **Fork & Royalty DAG** (`Game A -> Fork B -> Fork C`) displaying split basis points (`bps`), verified GitHub lineage badges, and real playtime.
-   - **Agent Context Pack:** Auto-generated manifest (`forkplay.json`), open bounty summary, royalty inheritance rules, and 1-click copyable system prompt & CLI workflow for AI coding agents.
+   - **Agent Context Pack & `@forkplay/mcp`:** Auto-generated `forkplay.json` manifest, standalone **MCP stdio server** and `forkplay` CLI for listing bounties, exporting context, running local Winnowing clone checks, and EIP-191 signing PRs/forks.
+   - **AI Fork-Diff:** Cached structured Before/After diff summaries highlighting mechanics, assets, and code changes between parent and child cartridges.
    - **Real-Time Creator Notifications:** In-app, HMAC-signed Webhook, Telegram, and Email adapters triggered by GitHub webhooks (`fork`, `pull_request`, `check_suite`) or the local webhook simulator.
 
-3. **On-Chain Hierarchical Revenue Split DAG (`RevenueSplitDAG.sol`)**
+5. **On-Chain Hierarchical Revenue Split DAG (`RevenueSplitDAG.sol`)**
    - Flattened split tables precomputed at registration (`MAX_DEPTH = 8`, `sum(bps) == 10000`) with `O(depth)` gas and **zero dust loss**.
    - **Pull-pattern withdrawals:** Patronage payments credit `claimable[account][token]` balances on `RevenueSplitDAG` (and bounty settlements credit `claimable[account]` on `BountyEscrow`); recipients call `withdraw` protected by `ReentrancyGuard` and `SafeERC20`.
    - Enforces creator-defined `minUpstreamBps` and optional **1–2% curator referral splits** (`MAX_CURATOR_BPS = 200`).
 
-4. **Time-Delayed Open Source ("Live Development" Patronage)**
-   - Creators gate dev builds, private GitHub branches (automated collaborator sync via Octokit + manual fallback queue), and roadmap feature voting to active patrons.
-   - Releases unlock automatically into `PUBLIC_FORKABLE` upon reaching a **time deadline** or **USDC funding goal**, monitored by background workers (`BullMQ` on Redis or built-in in-process fallback).
+6. **Creator Analytics (Sankey Revenue Graph & Retention Cohorts)**
+   - Interactive SVG **Revenue Flow Sankey** diagram visualizing exact `bigint` micro-USDC streams from Direct USDC, downstream **Fork Royalties** (recursive `fork_edges` traversal), and **Curator Pools** into creator payouts.
+   - **Retention Cohorts (`D1 / D7 / D30`):** Cohort curves and breakdown tables computed from verified playtime sessions.
 
-5. **Issue-to-PR Crowdfunded Bounties (`BountyEscrow.sol`)**
-   - Players and patrons pool USDC onto specific GitHub Issues (`owner/repo#number`) with deadline-enforced refunds and cancellation support.
-   - Developers and AI agents claim competing PRs via **EIP-191 wallet ownership signatures** (`AI-Agent Assisted` badge + co-author split support).
-   - Verified merged PR webhooks trigger EIP-712 `ClaimApproval` signatures from the oracle signer to release escrowed USDC directly to the winning author and co-authors.
+7. **Time-Delayed Open Source & Issue-to-PR Bounties (`BountyEscrow.sol`)**
+   - Gate dev builds, private GitHub branches (Octokit collaborator sync + manual fallback queue), and patron roadmap voting behind **time deadlines** or **USDC funding goals** that automatically unlock into `PUBLIC_FORKABLE`.
+   - Crowdfund USDC pools onto GitHub Issues (`owner/repo#number`) with deadline refunds, competing EIP-191 PR claims (`AI-Agent Assisted` badge + co-author splits), and automated EIP-712 `ClaimApproval` payouts on PR merge.
 
-6. **Anti-Parasite Provenance Detection**
-   - Combines GitHub Fork Graph verification with a local **Winnowing (`k=25, w=16`) + 64-bit SimHash + Jaccard similarity** engine (`@forkplay/provenance`).
-   - Flags unattributed clones (`SUSPECTED_PARASITE`), notifies original creators, depresses discovery visibility, and routes disputes through a moderation queue capable of slashing bonds or attaching missing upstream splits.
-
-7. **Anti-Slop Discovery, Hybrid Recommendations & Bilingual EN/RU Semantic Search**
-   - Discovery ranking prioritizes **verified playtime**, **D1/D7 retention**, **active patrons**, **recent GitHub commits**, and **curator USDC stake**—with heartbeat delta clamping (`[0, 120]s`) and sybil anomaly scoring.
-   - **4-Channel Recommendations (`For You`):** Combines semantic taste embeddings, fork-lineage affinity, collaborative filtering, and anti-slop discovery via Reciprocal Rank Fusion (RRF) + Maximal Marginal Relevance (MMR) diversity.
-   - **Abstract Similarity Search (`SEMANTIC`):** Bilingual English & Russian concept + lexical + HyDE query expansion search (`GET/POST /api/search/semantic`) and lineage-aware similar projects (`GET /api/projects/:slug/similar`).
-   - Publishing to `PUBLIC` discovery requires either an on-chain **Listing Bond** (`ListingAndCurationStake.sol`) or a **Vouch** from a verified creator/curator.
+8. **Multimodal Neural Discovery (`pgvector`), Anti-Parasite Provenance & Social Layer**
+   - **Real Multimodal Neural Embeddings:** Persistent Python CUDA/CPU worker running **`BAAI/bge-m3`** (1024-D multilingual `EN / RU / JA` text) and **`google/siglip-base-patch16-384`** (768-D, `CLIPModel` fallback) for visual screenshot search & cross-modal matching, plus an optional **Gemini Embeddings** REST adapter (`gemini-embedding-001` / `gemini-embedding-2-preview`) over `pgvector` HNSW indexes.
+   - **4-Channel `For You` Recommendations:** Fuses neural taste embeddings, fork-lineage affinity, collaborative filtering, and anti-slop playtime scores via RRF + MMR diversity.
+   - **Anti-Parasite Provenance & Anti-Slop Gates:** Local **Winnowing (`k=25, w=16`) + 64-bit SimHash + Jaccard** clone detector (`@forkplay/provenance`), dispute arbitration queue, and on-chain **Listing Bond / Vouch** publishing gate (`ListingAndCurationStake.sol`).
+   - **Community Social Layer:** Creator **Devlogs** (`PUBLIC` + server-masked `PATRON_ONLY`), **playtime-gated Reviews**, and fork-inheritable **Leaderboards & Achievements** (`scope=local` / `scope=lineage`).
 
 ---
 
 ## Architecture Overview
 
 ```text
-+-----------------------------------------------------------------------------+
-|                        Next.js App Router (apps/web :3000)                  |
-|   Discovery | Project Hub | Forks & Agents DAG | Bounties | Curations       |
-|   wagmi + viem | @xyflow/react | Tailwind + shadcn/ui | /api/* proxy        |
-+--------------------------------------+--------------------------------------+
-                                       | HTTP + Session Cookies (SameSite=Lax)
-                                       v
-+-----------------------------------------------------------------------------+
-|                        Fastify API & Workers (apps/api :3001)               |
-|   SIWE / GitHub OAuth / Dev Auth  |  Drizzle ORM  |  Fiat & Crypto Adapters |
-|   BullMQ (Redis) / In-Process Scheduler  |  viem Event Indexer  |  Octokit  |
-+----------+-------------------+------------------------+---------------------+
++---------------------------------------------------------------------------------+
+|  Web App (apps/web :3000)                  |  Rust Desktop App (apps/desktop)   |
+|  Next.js 15 · React 19 · Tailwind v4       |  Tauri v2 · WebView2 · Native Deck |
+|  Play Sandbox · Sankey · Cloud Saves       |  1-Click Install · SHA-256 Verify  |
+|  WebRTC Lobby · Visual Search · EN/RU/JA   |  Isolated Launch · Win32 JobObject |
++---------------------+----------------------+-------------------+----------------+
+                      | HTTP / WS / Session Cookies              | Desktop Token & IPC
+                      v                                          v
++---------------------------------------------------------------------------------+
+|                   Fastify 5 API, WS Relay & Workers (apps/api :3001)            |
+|  SIWE · GitHub OAuth · TON Proof · Dev Auth  |  Drizzle ORM (51 Tables)         |
+|  WebRTC/WS Relay · S3/R2 + MalwareScanner    |  viem Indexer · Octokit Webhooks |
++----------+-------------------+------------------------+-------------------------+
            |                   |                        |
            v                   v                        v
-+------------------+  +------------------+   +--------------------------------+
-|  PostgreSQL 16   |  |  Redis 7 (opt.)  |   |   Foundry Anvil / EVM L2 :8545 |
-|  29 Tables       |  |  BullMQ Queues   |   |   MockUSDC · RevenueSplitDAG   |
-|  Indexed Events  |  |  (graceful skip) |   |   PatronageVault · BountyEscrow|
-+------------------+  +------------------+   |   ListingAndCurationStake      |
-                                             +--------------------------------+
++--------------------+  +---------------------+  +--------------------------------+
+| PostgreSQL 16/18   |  | Python Neural Worker|  | Foundry Anvil / EVM L2 (:8545) |
+| pgvector HNSW      |  | BGE-M3 (1024-D)     |  | MockUSDC · RevenueSplitDAG     |
+| 51 Drizzle Tables  |  | SigLIP / CLIP (768) |  | PatronageVault · BountyEscrow  |
+| (+ Redis BullMQ)   |  | (+ Gemini REST opt.)|  | ListingAndCurationStake        |
++--------------------+  +---------------------+  +--------------------------------+
+                                                 ^
+                                                 | MCP stdio / CLI (EIP-191)
+                                          +------+-------------------------+
+                                          | @forkplay/mcp (AI Agent Tools) |
+                                          +--------------------------------+
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for full database schemas, contract invariants, provenance algorithms, and ranking formulas.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for full database schemas, contract invariants, neural embedding pipelines, Game SDK v2.0 protocol, and Rust desktop security model.
 
 ---
 
@@ -107,22 +125,23 @@ Prerequisites: **Docker** and **Docker Compose v2**.
    ```
 
 2. **Start the full stack in one command:**
+
    ```bash
    docker compose up --build
    ```
 
 This automatically:
 
-- Starts `postgres` (port `5432`), `redis` (port `6379`), and `anvil` (port `8545`, chain ID `31337`) with persistent volumes and healthchecks.
-- Runs `contracts-deploy` (read-only contract mount) to deploy all 5 Solidity contracts onto Anvil via `DeployLocal.s.sol`.
-- Applies Drizzle migrations (`db:migrate`), seeds the demo world (`AUTO_SEED=true` when empty), and starts the Fastify API on **http://localhost:3001**.
+- Starts `postgres` (`pgvector/pgvector:pg16`, port `5432`), `redis` (port `6379`), and `anvil` (port `8545`, chain ID `31337`) with persistent volumes and healthchecks.
+- Runs `contracts-deploy` to deploy all 5 Solidity contracts onto Anvil via `DeployLocal.s.sol`.
+- Applies all 7 Drizzle migrations (`0000`–`0006`), seeds the demo world (`AUTO_SEED=true` when empty), and starts the Fastify API on **http://localhost:3001**.
 - Builds and launches the Next.js frontend on **http://localhost:3000** (hydrating contract addresses dynamically from `/api/health`).
 
 ---
 
 ## Native Local Development
 
-For rapid iteration without building app Docker images, you only need **Node.js >= 20**, **pnpm 10.x**, **Foundry** (`forge`, `anvil`, `cast`), and **PostgreSQL 16** (Redis is optional; `apps/api` automatically falls back to an in-process scheduler when Redis is unavailable).
+For local iteration without building app containers, install **Node.js >= 20**, **pnpm 10.x**, **Foundry** (`forge`, `anvil`, `cast`), and **PostgreSQL 16+** (Redis is optional; `apps/api` falls back to an in-process scheduler automatically). For local neural embeddings, also install Python 3.10+ with `torch`, `transformers`, `pillow`, and `numpy`.
 
 ### 1. Install dependencies & start infrastructure
 
@@ -133,7 +152,7 @@ cp .env.example .env
 pnpm install
 pnpm contracts:install
 
-# Start Postgres + Redis + Anvil via Docker (or run native local Postgres & `anvil`)
+# Start pgvector Postgres + Redis + Anvil via Docker (or use local native instances)
 docker compose up -d postgres redis anvil
 ```
 
@@ -145,10 +164,10 @@ $env:PATH = "$env:USERPROFILE\.foundry\bin;$env:PATH"
 pnpm.cmd install
 pnpm.cmd contracts:install
 
-# Option A: Start Postgres, Redis, and Anvil containers
+# Option A: Start containers
 docker compose up -d postgres redis anvil
 
-# Option B: Use native PostgreSQL + native Foundry Anvil in a separate terminal:
+# Option B: Native PostgreSQL + native Foundry Anvil in a separate terminal:
 # anvil.exe --host 127.0.0.1 --port 8545 --chain-id 31337
 ```
 
@@ -174,15 +193,77 @@ pnpm dev
 
 ---
 
+## Rust Desktop App (Tauri v2)
+
+Prerequisites: **Rust >= 1.82** (`cargo`, `rustfmt`, `clippy`) and platform WebView dependencies (Windows WebView2 is built into Windows 10/11).
+
+```bash
+cd apps/desktop/src-tauri
+
+# Run Rust formatting, linter & integration test suite (8 tests)
+cargo fmt --check
+cargo clippy -- -D warnings
+cargo test
+
+# Build & launch the desktop app (connects to http://localhost:3000 & :3001 by default)
+cargo run
+```
+
+Override endpoints with `FORKPLAY_WEB_URL`, `FORKPLAY_API_URL`, and `FORKPLAY_INSTALL_ROOT`. When the web server is offline, the desktop shell opens the built-in **Native Deck** UI to verify SHA-256 hashes and launch installed cartridges directly.
+
+---
+
+## AI Agent CLI & MCP Server (`@forkplay/mcp`)
+
+Build `@forkplay/mcp` (`pnpm build`) and run agent workflows directly from a terminal or connect an MCP-compatible coding agent over stdio:
+
+```bash
+# List open bounties
+pnpm --filter @forkplay/mcp exec forkplay bounties --status OPEN
+
+# Fetch Agent Context Pack and write a split-compliant forkplay.json
+pnpm --filter @forkplay/mcp exec forkplay context coral-drift --write-manifest
+
+# Run local Winnowing/SimHash clone check against a parent before publishing
+pnpm --filter @forkplay/mcp exec forkplay check . --parent coral-drift
+
+# Sign & submit a competing PR claim with EIP-191
+pnpm --filter @forkplay/mcp exec forkplay sign-pr --bounty <id> --pr 42 --ai --submit
+
+# Start the stdio MCP server for AI coding agents
+pnpm --filter @forkplay/mcp exec forkplay mcp --api http://127.0.0.1:3001
+```
+
+See [docs/AGENT_MODDING_PROTOCOL.md](docs/AGENT_MODDING_PROTOCOL.md) for manifest rules and agent integration guidelines.
+
+---
+
+## Multimodal Neural Embeddings (`pgvector`)
+
+In `development` and `production`, `apps/api` defaults to **`EMBEDDING_PROVIDER=neural-local`** and **`VISUAL_EMBEDDING_PROVIDER=neural-local`**, spawning a persistent Python JSON-RPC worker ([neural_embedder.py](apps/api/python/neural_embedder.py)) that auto-detects CUDA GPU or CPU:
+
+- **Text model:** `BAAI/bge-m3` (`1024-D`, multilingual `EN / RU / JA`, fallback `unsloth/bge-small-en-v1.5`)
+- **Vision & cross-modal model:** `google/siglip-base-patch16-384` (`768-D`, fallback `openai/clip-vit-base-patch32`)
+- **Cloud alternative (Gemini):** Set `EMBEDDING_PROVIDER=gemini`, `VISUAL_EMBEDDING_PROVIDER=gemini`, and `GEMINI_API_KEY=<key>` to use `gemini-embedding-001` / `gemini-embedding-2-preview` (`768-D`).
+- **Lightweight deterministic mode (tests / low-RAM hosts):** Set `EMBEDDING_PROVIDER=hybrid-local` and `VISUAL_EMBEDDING_PROVIDER=local-grid`.
+
+Self-test the local PyTorch worker anytime:
+
+```bash
+python apps/api/python/neural_embedder.py --self-test
+```
+
+---
+
 ## Seeded Demo World
 
 When `AUTO_SEED=true` (or via `pnpm db:seed`), ForkPlay provisions a complete end-to-end showcase across PostgreSQL and Anvil:
 
-- **3-Level Royalty Tree (`60% / 25% / 15%`):**
-  - `coral-drift` (**Coral Drift** — sunlit underwater coral reef WebGL/GLSL sandbox, `minUpstreamBps: 1500`)
+- **3-Level Royalty Tree (`60% / 25% / 15%`) with Playable Cartridges & Media Gallery:**
+  - `coral-drift` (**Coral Drift** — sunlit underwater coral reef WebGL/GLSL sandbox, `minUpstreamBps: 1500`, seeded Sankey & retention cohorts)
   - `whale-slam` (**Whale Slam** — cel-shaded anime whale slam-redraw arcade, `MOD` of `coral-drift`, `upstreamBps: 3750`)
   - `juniwick-planets` (**Juniwick Planets** — cozy pastel 3D mini-planet diorama builder, `TOTAL_CONVERSION` of `whale-slam`, `upstreamBps: 4000` → 60% creator / 25% parent / 15% root)
-- **Time-Delayed Open Source + Feature Voting:** `eyes-of-a-squirrel` (**Eyes of a Squirrel** — 2,479 lines of 100% procedural Python across 28 scripts) with gated dev builds, countdown timer, funding goal release, active patron subscription, and roadmap proposals.
+- **Time-Delayed Open Source + Native Desktop Bundle:** `eyes-of-a-squirrel` (**Eyes of a Squirrel** — 2,479 lines of procedural Python across 28 scripts) with gated dev builds, countdown timer, funding goal release, active patron subscription, roadmap voting, and a runnable signed native package (`eyes-of-a-squirrel-native-v0.9.0.zip`) for the Rust desktop launcher.
 - **Crowdfunded Bounty:** `500 MockUSDC` pooled on-chain in `BountyEscrow` across 3 contributors for an issue on `coral-drift`, with 2 competing PRs (one tagged `AI-Agent Assisted`).
 - **Curator Stake (2% Split):** Verified curator list (_"Opus 5.6 Showcase Gems"_) with `50 MockUSDC` staked on `juniwick-planets` earning `200 bps` (2%) on referred payments.
 - **Caught Parasitic Fork:** `coral-reef-rip` uploaded without an upstream split, flagged `SUSPECTED_PARASITE` against `coral-drift` by the Winnowing/SimHash detector, with an open dispute and creator alert.
@@ -194,10 +275,10 @@ When `AUTO_SEED=true` (or via `pnpm db:seed`), ForkPlay provisions a complete en
 ```text
 forkplay/
 ├── .github/workflows/ci.yml              # Lint, typecheck, build, Forge, unit/integration & E2E CI
-├── docker-compose.yml                    # Full local/demo container stack
+├── docker-compose.yml                    # Full local/demo container stack (pgvector + Redis + Anvil)
 ├── Dockerfile.api                        # Multi-stage @forkplay/api image
 ├── Dockerfile.web                        # Multi-stage @forkplay/web image
-├── ARCHITECTURE.md                       # System architecture, DB schema & contract math
+├── ARCHITECTURE.md                       # System architecture, 51-table DB schema & contract math
 ├── CONTRIBUTING.md                       # Development workflow & PR guidelines
 ├── SECURITY.md                           # Threat model & responsible disclosure
 ├── LICENSE                               # MIT License for the ForkPlay platform
@@ -205,13 +286,15 @@ forkplay/
 │   ├── AGENT_MODDING_PROTOCOL.md         # Guide for AI coding agents & modders
 │   └── FORKPLAY_REVENUE_SHARE_LICENSE.md # Source-available revenue-share license template
 ├── packages/
-│   ├── contracts/                        # Solidity ^0.8.24 + Foundry unit/fuzz/invariant tests
-│   ├── shared/                           # Zod schemas, forkplay.json, split math, ABIs & branding
-│   └── provenance/                       # Winnowing/SimHash clone detector, ranking & GitHub adapter
+│   ├── contracts/                        # Solidity ^0.8.24 + Foundry unit/fuzz/invariant tests (35)
+│   ├── shared/                           # Zod schemas, forkplay.json, split math, ABIs & EN/RU/JA i18n
+│   ├── provenance/                       # Winnowing/SimHash clone detector, Fork-Diff, visual & ranking
+│   └── mcp/                              # @forkplay/mcp stdio server & `forkplay` agent CLI
 ├── apps/
-│   ├── api/                              # Fastify REST API, Drizzle ORM, workers & viem indexer
-│   └── web/                              # Next.js App Router, wagmi/viem & React Flow DAG UI
-└── e2e/                                  # Playwright & full-stack integration tests
+│   ├── api/                              # Fastify 5 API, WS Relay, Drizzle (51 tables), Python embedder
+│   ├── web/                              # Next.js 15 App Router, Play Sandbox, Sankey, React Flow DAG
+│   └── desktop/                          # Rust + Tauri v2 native desktop platform & Cartridge Deck shell
+└── e2e/                                  # Playwright full-stack E2E suite (scenarios 1–9 + UI, 28 tests)
 ```
 
 ---
@@ -221,16 +304,21 @@ forkplay/
 Run the full verification suite locally before opening a pull request:
 
 ```bash
-pnpm contracts:test   # Runs `forge test -vvv` in packages/contracts
+pnpm contracts:test   # Runs `forge test -vvv` in packages/contracts (35 unit/fuzz/invariant tests)
 pnpm lint             # ESLint across the monorepo
 pnpm typecheck        # Strict TypeScript checks across all packages/apps
 pnpm format:check     # Prettier formatting check across the workspace
-pnpm test             # Vitest unit & integration tests (requires Postgres)
+pnpm test             # Vitest unit & integration tests (169 tests; requires Postgres)
 pnpm build            # Production build for all packages and Next.js
-pnpm test:e2e         # Full-stack Playwright + Anvil + API + Web E2E suite
+pnpm test:e2e         # Full-stack Playwright + Anvil + API + Web E2E suite (28 tests)
+
+# Rust desktop & Python neural/native checks
+cd apps/desktop/src-tauri && cargo fmt --check && cargo clippy -- -D warnings && cargo test
+python apps/api/python/neural_embedder.py --self-test
+python apps/api/assets/eyes-of-a-squirrel-native/squirrel_world/main.py --headless-check
 ```
 
-On Windows PowerShell 5.1, run `pnpm.cmd <script>` and `npx.cmd ...`.
+On Windows PowerShell 5.1, run `pnpm.cmd <script>`, use `;` instead of `&&`, and pass `$env:RPC_URL = 'http://127.0.0.1:18545'` during `pnpm.cmd test` if a separate live Anvil node is running on port `8545`.
 
 ---
 
