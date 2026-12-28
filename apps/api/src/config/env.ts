@@ -3,9 +3,12 @@ import { resolve } from "node:path";
 import { config as loadDotenv } from "dotenv";
 import { z } from "zod";
 import {
+  type ContractAddresses,
   ETHEREUM_ADDRESS_REGEX,
   getBrandingConfig,
   getChainConfig,
+  isConfiguredContractAddresses,
+  mergeContractAddresses,
   ZERO_ADDRESS,
 } from "@forkplay/shared";
 
@@ -92,8 +95,8 @@ const EnvSchema = z.object({
   STRIPE_SECRET_KEY: z.string().optional().default(""),
   STRIPE_WEBHOOK_SECRET: z.string().optional().default(""),
 
-  ENABLE_DEV_AUTH: BooleanFlagSchema.default(true),
-  ENABLE_WEBHOOK_SIMULATOR: BooleanFlagSchema.default(true),
+  ENABLE_DEV_AUTH: BooleanFlagSchema.default(false),
+  ENABLE_WEBHOOK_SIMULATOR: BooleanFlagSchema.default(false),
   AUTO_SEED: BooleanFlagSchema.default(false),
   DISABLE_WORKERS: BooleanFlagSchema.default(false),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(120),
@@ -159,11 +162,58 @@ export type AppEnv = Omit<
   chain: ReturnType<typeof getChainConfig>;
 };
 
-export function validateProductionEnv(parsed: z.infer<typeof EnvSchema>): void {
+export function readContractAddressOverrides(
+  source: Record<string, string | undefined>,
+): Partial<Omit<ContractAddresses, "chainId">> {
+  const pick = (publicKey: string, serverKey: string): `0x${string}` | undefined => {
+    const candidate = (source[publicKey] ?? source[serverKey])?.trim();
+    if (candidate && ETHEREUM_ADDRESS_REGEX.test(candidate)) {
+      return candidate as `0x${string}`;
+    }
+    return undefined;
+  };
+
+  const out: Partial<Omit<ContractAddresses, "chainId">> = {};
+  const mockUsdc = pick("NEXT_PUBLIC_USDC_ADDRESS", "USDC_ADDRESS");
+  const revenueSplitDag = pick(
+    "NEXT_PUBLIC_REVENUE_SPLIT_DAG_ADDRESS",
+    "REVENUE_SPLIT_DAG_ADDRESS",
+  );
+  const patronageVault = pick("NEXT_PUBLIC_PATRONAGE_VAULT_ADDRESS", "PATRONAGE_VAULT_ADDRESS");
+  const bountyEscrow = pick("NEXT_PUBLIC_BOUNTY_ESCROW_ADDRESS", "BOUNTY_ESCROW_ADDRESS");
+  const listingAndCurationStake = pick(
+    "NEXT_PUBLIC_LISTING_AND_CURATION_STAKE_ADDRESS",
+    "LISTING_AND_CURATION_STAKE_ADDRESS",
+  );
+
+  if (mockUsdc) out.mockUsdc = mockUsdc;
+  if (revenueSplitDag) out.revenueSplitDag = revenueSplitDag;
+  if (patronageVault) out.patronageVault = patronageVault;
+  if (bountyEscrow) out.bountyEscrow = bountyEscrow;
+  if (listingAndCurationStake) out.listingAndCurationStake = listingAndCurationStake;
+  return out;
+}
+
+export function validateProductionEnv(
+  parsed: z.infer<typeof EnvSchema>,
+  source: Record<string, string | undefined> = process.env,
+): void {
   if (parsed.NODE_ENV !== "production") return;
 
   const errors: string[] = [];
 
+  if (parsed.CHAIN_ID === 31337) {
+    errors.push("CHAIN_ID must not use local Anvil chain 31337 in production");
+  }
+  const resolvedContracts = mergeContractAddresses(
+    parsed.CHAIN_ID,
+    readContractAddressOverrides(source),
+  );
+  if (!isConfiguredContractAddresses(resolvedContracts)) {
+    errors.push(
+      `All contract addresses for CHAIN_ID=${parsed.CHAIN_ID} must be configured to non-zero addresses in production`,
+    );
+  }
   if (parsed.DEPLOYER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
     errors.push("DEPLOYER_PRIVATE_KEY must not use the default Anvil #0 key in production");
   }
@@ -210,7 +260,7 @@ export function validateProductionEnv(parsed: z.infer<typeof EnvSchema>): void {
 
 export function loadEnv(source: Record<string, string | undefined> = process.env): AppEnv {
   const parsed = EnvSchema.parse(source);
-  validateProductionEnv(parsed);
+  validateProductionEnv(parsed, source);
 
   if (
     parsed.PROTOCOL_FEE_BPS > 0 &&

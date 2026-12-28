@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Clock, MessageSquare, Star } from "lucide-react";
 import type { ProjectReviewsResponse } from "@forkplay/shared";
 import { translate, type Locale } from "@forkplay/shared/i18n";
+import { withCsrfHeaders } from "@/lib/api";
 import { useAuth } from "@/components/Providers";
 import { playKeyClick } from "@/lib/sfx";
 import { cn, formatPlaytime, formatRelativeDate } from "@/lib/utils";
@@ -15,7 +16,7 @@ export interface ReviewsPanelProps {
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
+  const headers = await withCsrfHeaders(init, url);
   if (init?.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -37,9 +38,9 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
-function formatSecondsBadge(seconds: number): string {
+function formatSecondsBadge(seconds: number, locale: Locale): string {
   if (seconds < 60) return `${seconds}s`;
-  return formatPlaytime(seconds);
+  return formatPlaytime(seconds, locale);
 }
 
 export function ReviewsPanel({ slug, isCreator = false, locale = "en" }: ReviewsPanelProps) {
@@ -47,37 +48,58 @@ export function ReviewsPanel({ slug, isCreator = false, locale = "en" }: Reviews
   const [data, setData] = useState<ProjectReviewsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const [rating, setRating] = useState<number>(5);
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const loadReviews = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetchJson<ProjectReviewsResponse>(
-        `/api/projects/${encodeURIComponent(slug)}/reviews`,
-      );
-      setData(res);
-      if (user) {
-        const mine = res.reviews.find((r) => r.author.id === user.id);
-        if (mine) {
-          setRating(mine.rating);
-          setTitle(mine.title);
-          setBody(mine.body);
+  const loadReviews = useCallback(
+    async (externalSignal?: AbortSignal) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const signal = externalSignal ?? controller.signal;
+
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetchJson<ProjectReviewsResponse>(
+          `/api/projects/${encodeURIComponent(slug)}/reviews`,
+          { signal },
+        );
+        if (signal.aborted) return;
+        setData(res);
+        if (user) {
+          const mine = res.reviews.find((r) => r.author.id === user.id);
+          if (mine) {
+            setRating(mine.rating);
+            setTitle(mine.title);
+            setBody(mine.body);
+          }
+        }
+      } catch (err) {
+        if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to load reviews");
+      } finally {
+        if (!signal.aborted) {
+          setLoading(false);
         }
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load reviews");
-    } finally {
-      setLoading(false);
-    }
-  }, [slug, user]);
+    },
+    [slug, user],
+  );
 
   useEffect(() => {
-    void loadReviews();
+    const controller = new AbortController();
+    void loadReviews(controller.signal);
+    return () => {
+      controller.abort();
+      abortRef.current?.abort();
+    };
   }, [loadReviews]);
 
   async function handleSubmit(e: FormEvent) {
@@ -204,7 +226,7 @@ export function ReviewsPanel({ slug, isCreator = false, locale = "en" }: Reviews
                 ))}
               </div>
               <span className="rounded border border-[#78a68a] bg-[#d4e8da] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#114429]">
-                {formatSecondsBadge(actualSeconds)} verified
+                {formatSecondsBadge(actualSeconds, locale)} verified
               </span>
             </div>
 
@@ -213,6 +235,7 @@ export function ReviewsPanel({ slug, isCreator = false, locale = "en" }: Reviews
               required
               minLength={2}
               maxLength={120}
+              aria-label="Review headline"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="Headline"
@@ -224,6 +247,7 @@ export function ReviewsPanel({ slug, isCreator = false, locale = "en" }: Reviews
               minLength={10}
               maxLength={4000}
               rows={3}
+              aria-label="Review body"
               value={body}
               onChange={(e) => setBody(e.target.value)}
               placeholder="Gameplay, physics, or fork quality..."
@@ -278,7 +302,7 @@ export function ReviewsPanel({ slug, isCreator = false, locale = "en" }: Reviews
 
                 <span className="inline-flex items-center gap-1 rounded border border-[#78a68a] bg-[#d4e8da] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#114429]">
                   <Clock className="h-3 w-3" aria-hidden="true" />
-                  {formatSecondsBadge(rev.verifiedPlaytimeSecondsAtPost)}
+                  {formatSecondsBadge(rev.verifiedPlaytimeSecondsAtPost, locale)}
                 </span>
               </div>
 
@@ -287,7 +311,7 @@ export function ReviewsPanel({ slug, isCreator = false, locale = "en" }: Reviews
               <div className="mt-2 font-mono text-[11px] text-[#4e5258]">
                 {rev.author.displayName}
                 {rev.author.githubLogin ? ` (@${rev.author.githubLogin})` : ""} ·{" "}
-                {formatRelativeDate(rev.createdAt)}
+                {formatRelativeDate(rev.createdAt, locale)}
               </div>
             </li>
           ))}

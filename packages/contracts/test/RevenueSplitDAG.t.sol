@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {MockUSDC} from "../src/MockUSDC.sol";
@@ -93,17 +94,12 @@ contract DAGHandler is Test {
         }
     }
 
-    function registerChild(
-        uint256 parentSeed,
-        uint160 payoutSeed,
-        uint16 upstreamBps,
-        uint16 minUpstreamBps
-    ) external {
+    function registerChild(uint256 parentSeed, uint160 payoutSeed, uint16 upstreamBps, uint16 minUpstreamBps) external {
         bytes32 parentId = projectIds[parentSeed % projectIds.length];
         (bytes32 rootId, uint16 parentMin, uint8 parentDepth) = dag.getEffectiveNode(parentId);
         if (parentDepth >= dag.MAX_DEPTH()) return;
 
-        (, , , , uint16 rootFloor, , ) = dag.nodes(rootId);
+        (,,,, uint16 rootFloor,,) = dag.nodes(rootId);
         uint16 minRequired = parentMin;
         if (parentDepth + 1 >= 2 && rootFloor > 0) {
             uint16 rootPlusDirect = rootFloor + dag.MIN_DIRECT_PARENT_BPS();
@@ -129,7 +125,7 @@ contract DAGHandler is Test {
 
     function rotatePayout(uint256 projectSeed, uint160 newPayoutSeed) external {
         bytes32 projectId = projectIds[projectSeed % projectIds.length];
-        (address currentPayout, , , , , , ) = dag.nodes(projectId);
+        (address currentPayout,,,,,,) = dag.nodes(projectId);
         address nextPayout = address(uint160(bound(newPayoutSeed, 100, 115)));
 
         vm.prank(currentPayout);
@@ -137,20 +133,11 @@ contract DAGHandler is Test {
         _track(nextPayout);
     }
 
-    function route(
-        uint256 projectSeed,
-        uint256 amountSeed,
-        uint160 curatorSeed,
-        uint16 curatorBpsSeed
-    ) external {
+    function route(uint256 projectSeed, uint256 amountSeed, uint160 curatorSeed, uint16 curatorBpsSeed) external {
         bytes32 projectId = projectIds[projectSeed % projectIds.length];
         uint256 amount = bound(amountSeed, 1, 50_000e6);
-        address curator = curatorSeed % 3 == 0
-            ? address(0)
-            : address(uint160(bound(curatorSeed, 200, 205)));
-        uint16 curatorBps = curator == address(0)
-            ? 0
-            : uint16(bound(curatorBpsSeed, 0, dag.MAX_CURATOR_BPS()));
+        address curator = curatorSeed % 3 == 0 ? address(0) : address(uint160(bound(curatorSeed, 200, 205)));
+        uint16 curatorBps = curator == address(0) ? 0 : uint16(bound(curatorBpsSeed, 0, dag.MAX_CURATOR_BPS()));
 
         address payer = address(0xBEEF);
         usdc.mint(payer, amount);
@@ -234,14 +221,7 @@ contract RevenueSplitDAGTest is Test {
     ) internal view returns (bytes memory) {
         bytes32 structHash = keccak256(
             abi.encode(
-                dag.REGISTER_TYPEHASH(),
-                projectId,
-                payout,
-                parentId,
-                upstreamBps,
-                minUpstreamBps,
-                deadline,
-                nonce
+                dag.REGISTER_TYPEHASH(), projectId, payout, parentId, upstreamBps, minUpstreamBps, deadline, nonce
             )
         );
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", dag.domainSeparator(), structHash));
@@ -269,12 +249,8 @@ contract RevenueSplitDAGTest is Test {
         assertEq(splits[2].bps, 1500);
 
         uint256 amount = 100e6;
-        (address[] memory previewRecipients, uint256[] memory previewAmounts) = dag.previewSplit(
-            ID_C,
-            amount,
-            curator,
-            200
-        );
+        (address[] memory previewRecipients, uint256[] memory previewAmounts) =
+            dag.previewSplit(ID_C, amount, curator, 200);
         assertEq(previewRecipients.length, 4);
         assertEq(previewRecipients[0], charlie);
         assertEq(previewAmounts[0], 58_800_000);
@@ -310,9 +286,7 @@ contract RevenueSplitDAGTest is Test {
         dag.registerProject(ID_A, alice, bytes32(0), 0, 1500);
 
         // Attempting to lower minUpstreamBps below parent's 1500 reverts (eliminates 2-hop zeroing)
-        vm.expectRevert(
-            abi.encodeWithSelector(RevenueSplitDAG.InsufficientMinUpstreamBps.selector, 0, 1500)
-        );
+        vm.expectRevert(abi.encodeWithSelector(RevenueSplitDAG.InsufficientMinUpstreamBps.selector, 0, 1500));
         dag.registerProject(ID_B, bob, ID_A, 2000, 0);
 
         // Valid monotonic 5-hop chain where raw multiplicative root share would decay below 1500 bps
@@ -352,28 +326,10 @@ contract RevenueSplitDAGTest is Test {
         dag.registerProject(ID_A, alice, bytes32(0), 0, 1000);
 
         uint256 deadline = block.timestamp + 1 hours;
-        bytes memory sig = _signRegistration(
-            registrarPk,
-            ID_A,
-            alice,
-            bytes32(0),
-            0,
-            1000,
-            deadline,
-            42
-        );
+        bytes memory sig = _signRegistration(registrarPk, ID_A, alice, bytes32(0), 0, 1000, deadline, 42);
 
         // Wrong signer rejected
-        bytes memory badSig = _signRegistration(
-            0xBAD,
-            ID_A,
-            alice,
-            bytes32(0),
-            0,
-            1000,
-            deadline,
-            42
-        );
+        bytes memory badSig = _signRegistration(0xBAD, ID_A, alice, bytes32(0), 0, 1000, deadline, 42);
         vm.prank(alice);
         vm.expectRevert(RevenueSplitDAG.InvalidRegistrarSignature.selector);
         dag.registerProjectWithSig(ID_A, alice, bytes32(0), 0, 1000, deadline, 42, badSig);
@@ -444,10 +400,7 @@ contract RevenueSplitDAGTest is Test {
         dag.scheduleAttachUpstreamSplit(ID_B, ID_A, 2000);
 
         vm.expectRevert(
-            abi.encodeWithSelector(
-                RevenueSplitDAG.TimelockNotElapsed.selector,
-                uint64(block.timestamp + 48 hours)
-            )
+            abi.encodeWithSelector(RevenueSplitDAG.TimelockNotElapsed.selector, uint64(block.timestamp + 48 hours))
         );
         dag.executeAttachUpstreamSplit(ID_B);
 
@@ -461,7 +414,7 @@ contract RevenueSplitDAGTest is Test {
         assertEq(splits[1].recipient, alice);
         assertEq(splits[1].bps, 2000);
 
-        (, bytes32 parentId, bytes32 rootId, , uint16 minUp, uint8 depth, ) = dag.nodes(ID_B);
+        (, bytes32 parentId, bytes32 rootId,, uint16 minUp, uint8 depth,) = dag.nodes(ID_B);
         assertEq(parentId, ID_A);
         assertEq(rootId, ID_A);
         assertEq(minUp, 1500);
@@ -477,7 +430,7 @@ contract RevenueSplitDAGTest is Test {
         assertEq(splitsC[2].recipient, alice);
         assertEq(splitsC[2].bps, 1500);
 
-        (, bytes32 parentC, , , , , ) = dag.nodes(ID_C);
+        (, bytes32 parentC,,,,,) = dag.nodes(ID_C);
         (bytes32 rootC, uint16 minUpC, uint8 depthC) = dag.getEffectiveNode(ID_C);
         assertEq(parentC, ID_B);
         assertEq(rootC, ID_A);
@@ -499,11 +452,7 @@ contract RevenueSplitDAGTest is Test {
         for (uint8 d = 1; d <= 7; ++d) {
             bytes32 nextId = keccak256(abi.encodePacked("deep-attach-", d));
             dag.registerProject(
-                nextId,
-                address(uint160(0x3000 + d)),
-                deepParent,
-                d == 1 ? uint16(1500) : uint16(1600),
-                1500
+                nextId, address(uint160(0x3000 + d)), deepParent, d == 1 ? uint16(1500) : uint16(1600), 1500
             );
             deepParent = nextId;
         }
@@ -550,9 +499,7 @@ contract RevenueSplitDAGTest is Test {
         feeToken.mint(payer, 100e6);
         vm.startPrank(payer);
         feeToken.approve(address(dag), 100e6);
-        vm.expectRevert(
-            abi.encodeWithSelector(RevenueSplitDAG.TokenNotAllowed.selector, address(feeToken))
-        );
+        vm.expectRevert(abi.encodeWithSelector(RevenueSplitDAG.TokenNotAllowed.selector, address(feeToken)));
         dag.routePayment(ID_A, address(feeToken), 10e6, address(0), 0);
         vm.stopPrank();
 
@@ -654,7 +601,7 @@ contract RevenueSplitDAGTest is Test {
         address aliceNew = makeAddr("aliceNew");
         vm.prank(alice);
         dag.updatePayoutAddress(ID_A, aliceNew);
-        (address currentPayout, , , , , , ) = dag.nodes(ID_A);
+        (address currentPayout,,,,,,) = dag.nodes(ID_A);
         assertEq(currentPayout, aliceNew);
 
         // Increasing timelock 0 -> 48h works immediately
@@ -676,12 +623,7 @@ contract RevenueSplitDAGTest is Test {
         assertEq(dag.arbitrationTimelockChangeAt(), expectedReadyAt);
 
         // Executing before timelock elapses reverts
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                RevenueSplitDAG.TimelockChangeNotReady.selector,
-                expectedReadyAt
-            )
-        );
+        vm.expectRevert(abi.encodeWithSelector(RevenueSplitDAG.TimelockChangeNotReady.selector, expectedReadyAt));
         dag.executeArbitrationTimelockReduction();
 
         vm.warp(expectedReadyAt);
@@ -743,9 +685,7 @@ contract RevenueSplitDAGTest is Test {
         dag.registerProject(ID_B, bob, ID_A, 2000, 1500);
 
         // 2-hop fork attempting upstreamBps == rootFloor (1500) would zero out bob -> rejected
-        vm.expectRevert(
-            abi.encodeWithSelector(RevenueSplitDAG.InsufficientUpstreamBps.selector, 1500, 1600)
-        );
+        vm.expectRevert(abi.encodeWithSelector(RevenueSplitDAG.InsufficientUpstreamBps.selector, 1500, 1600));
         dag.registerProject(ID_C, charlie, ID_B, 1500, 1500);
 
         // Registering at rootFloor + MIN_DIRECT_PARENT_BPS (1600) preserves bob >= 100 bps
@@ -760,6 +700,124 @@ contract RevenueSplitDAGTest is Test {
         assertEq(splits[1].bps, 100);
         assertEq(splits[2].recipient, alice);
         assertEq(splits[2].bps, 1500);
+    }
+
+    function test_Low01_DirectAttachClearsStalePendingAttachmentAndPreviewSupportsCurator() public {
+        vm.startPrank(registrar);
+        dag.registerProject(ID_A, alice, bytes32(0), 0, 1500);
+        dag.registerProject(ID_B, bob, bytes32(0), 0, 500);
+        vm.stopPrank();
+
+        // Schedule attachment while timelock > 0
+        dag.setArbitrationTimelock(48 hours);
+        dag.scheduleAttachUpstreamSplit(ID_B, ID_A, 2000);
+        (,,, bool pendingBefore) = dag.pendingAttachments(ID_B);
+        assertTrue(pendingBefore);
+
+        // Reduce timelock to 0 after waiting, then attach directly via attachUpstreamSplit
+        dag.scheduleArbitrationTimelockReduction(0);
+        vm.warp(block.timestamp + 48 hours);
+        dag.executeArbitrationTimelockReduction();
+
+        dag.attachUpstreamSplit(ID_B, ID_A, 2000);
+        (bytes32 pendParent, uint16 pendUp, uint64 pendAt, bool pendingAfter) = dag.pendingAttachments(ID_B);
+        assertFalse(pendingAfter);
+        assertEq(pendParent, bytes32(0));
+        assertEq(pendUp, 0);
+        assertEq(pendAt, 0);
+
+        vm.expectRevert(RevenueSplitDAG.AttachmentNotPending.selector);
+        dag.executeAttachUpstreamSplit(ID_B);
+
+        // Configure stake contract and stake curator on ID_B
+        dag.setStakeContract(address(stakeContract));
+        vm.startPrank(curator);
+        usdc.approve(address(stakeContract), 10e6);
+        stakeContract.stakeCuration(ID_B, keccak256("low01-list"), 10e6);
+        vm.stopPrank();
+
+        // 4-arg previewSplit must succeed even when called by curator (msg.sender == curator)
+        vm.prank(curator);
+        (address[] memory recs4, uint256[] memory amts4) = dag.previewSplit(ID_B, 100e6, curator, 200);
+        assertEq(recs4.length, 3);
+        assertEq(recs4[0], bob);
+        assertEq(amts4[0], 78_400_000);
+        assertEq(recs4[1], alice);
+        assertEq(amts4[1], 19_600_000);
+        assertEq(recs4[2], curator);
+        assertEq(amts4[2], 2_000_000);
+
+        // 5-arg previewSplit with explicit payer succeeds when called by curator
+        vm.prank(curator);
+        (address[] memory recs5, uint256[] memory amts5) = dag.previewSplit(ID_B, 100e6, payer, curator, 200);
+        assertEq(recs5.length, 3);
+        assertEq(amts5[2], 2_000_000);
+
+        // 5-arg previewSplit with payer == address(0) also skips self-referral check
+        vm.prank(curator);
+        (address[] memory recsZero, uint256[] memory amtsZero) = dag.previewSplit(ID_B, 100e6, address(0), curator, 200);
+        assertEq(recsZero.length, 3);
+        assertEq(amtsZero[2], 2_000_000);
+
+        // 5-arg previewSplit with explicit self-referring payer reverts
+        vm.expectRevert(RevenueSplitDAG.SelfReferralNotAllowed.selector);
+        dag.previewSplit(ID_B, 100e6, curator, curator, 200);
+    }
+
+    function test_Low02_SweepExcessRecoversAccidentalTokensWithoutTouchingAccountedBalances() public {
+        vm.prank(registrar);
+        dag.registerProject(ID_A, alice, bytes32(0), 0, 0);
+
+        // Route legitimate 50 USDC payment (accountedBalances[usdc] == 50e6)
+        vm.startPrank(payer);
+        usdc.approve(address(dag), 50e6);
+        dag.routePayment(ID_A, address(usdc), 50e6, address(0), 0);
+        vm.stopPrank();
+        assertEq(dag.accountedBalances(address(usdc)), 50e6);
+
+        // Nothing to sweep initially
+        address recovery = makeAddr("recovery");
+        vm.expectRevert(RevenueSplitDAG.InsufficientExcess.selector);
+        dag.sweepExcess(address(usdc), recovery);
+
+        // Accidentally transfer 12 USDC and 25 units of another ERC-20 directly to DAG
+        MockUSDC strayToken = new MockUSDC();
+        strayToken.mint(address(dag), 25e6);
+        vm.prank(payer);
+        usdc.transfer(address(dag), 12e6);
+
+        // Non-owner cannot sweep
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        dag.sweepExcess(address(usdc), attacker);
+
+        // Zero addresses rejected
+        vm.expectRevert(RevenueSplitDAG.ZeroAddress.selector);
+        dag.sweepExcess(address(usdc), address(0));
+        vm.expectRevert(RevenueSplitDAG.ZeroAddress.selector);
+        dag.sweepExcess(address(0), recovery);
+
+        // Sweep excess USDC leaves accounted 50 USDC intact
+        dag.sweepExcess(address(usdc), recovery);
+        assertEq(usdc.balanceOf(recovery), 12e6);
+        assertEq(usdc.balanceOf(address(dag)), 50e6);
+        assertEq(dag.accountedBalances(address(usdc)), 50e6);
+
+        // Re-sweeping USDC reverts with InsufficientExcess
+        vm.expectRevert(RevenueSplitDAG.InsufficientExcess.selector);
+        dag.sweepExcess(address(usdc), recovery);
+
+        // Sweep non-USDC ERC-20 in full
+        dag.sweepExcess(address(strayToken), recovery);
+        assertEq(strayToken.balanceOf(recovery), 25e6);
+        assertEq(strayToken.balanceOf(address(dag)), 0);
+
+        // Alice can still withdraw her full 50 USDC
+        vm.prank(alice);
+        dag.withdraw(address(usdc));
+        assertEq(usdc.balanceOf(alice), 50e6);
+        assertEq(dag.accountedBalances(address(usdc)), 0);
+        assertEq(usdc.balanceOf(address(dag)), 0);
     }
 }
 
@@ -782,7 +840,7 @@ contract RevenueSplitDAGInvariantTest is Test {
         uint256 pCount = handler.getProjectCount();
         for (uint256 i = 0; i < pCount; ++i) {
             bytes32 pid = handler.projectIds(i);
-            (address payout, , , , , uint8 depth, ) = dag.nodes(pid);
+            (address payout,,,,, uint8 depth,) = dag.nodes(pid);
             assertLe(depth, dag.MAX_DEPTH());
 
             RevenueSplitDAG.SplitEntry[] memory splits = dag.getFlattenedSplits(pid);

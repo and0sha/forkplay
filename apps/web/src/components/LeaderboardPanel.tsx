@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Award, CheckCircle2, GitFork, Lock, Plus, Trophy } from "lucide-react";
 import type {
   AchievementItem,
@@ -9,6 +9,7 @@ import type {
   LeaderboardWithEntries,
 } from "@forkplay/shared";
 import { translate, type Locale } from "@forkplay/shared/i18n";
+import { withCsrfHeaders } from "@/lib/api";
 import { useAuth } from "@/components/Providers";
 import { playKeyClick } from "@/lib/sfx";
 import { cn } from "@/lib/utils";
@@ -20,7 +21,7 @@ export interface LeaderboardPanelProps {
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
+  const headers = await withCsrfHeaders(init, url);
   if (init?.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -48,11 +49,14 @@ export function LeaderboardPanel({
   locale = "en",
 }: LeaderboardPanelProps) {
   const { user } = useAuth();
+  const baseId = useId();
   const [activeTab, setActiveTab] = useState<"scores" | "badges">("scores");
   const [scope, setScope] = useState<"lineage" | "local">("lineage");
 
   const [boards, setBoards] = useState<LeaderboardWithEntries[]>([]);
   const [selectedBoardKey, setSelectedBoardKey] = useState<string>("");
+  const selectedBoardKeyRef = useRef<string>("");
+  const abortRef = useRef<AbortController | null>(null);
   const [scopedEntries, setScopedEntries] = useState<LeaderboardEntry[]>([]);
   const [achievements, setAchievements] = useState<AchievementItem[]>([]);
 
@@ -75,42 +79,68 @@ export function LeaderboardPanel({
 
   const [busy, setBusy] = useState(false);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [lbRes, achRes] = await Promise.all([
-        fetchJson<{ leaderboards: LeaderboardWithEntries[] }>(
-          `/api/projects/${encodeURIComponent(slug)}/leaderboards?scope=${scope}`,
-        ),
-        fetchJson<{ achievements: AchievementItem[] }>(
-          `/api/projects/${encodeURIComponent(slug)}/achievements`,
-        ),
-      ]);
-      const loadedBoards = lbRes.leaderboards ?? [];
-      setBoards(loadedBoards);
-      setAchievements(achRes.achievements ?? []);
+  useEffect(() => {
+    selectedBoardKeyRef.current = selectedBoardKey;
+  }, [selectedBoardKey]);
 
-      if (loadedBoards.length > 0) {
-        const nextKey = loadedBoards.some((b) => b.boardKey === selectedBoardKey)
-          ? selectedBoardKey
-          : loadedBoards[0]!.boardKey;
-        setSelectedBoardKey(nextKey);
-        const activeBoard = loadedBoards.find((b) => b.boardKey === nextKey);
-        setScopedEntries(activeBoard?.entries ?? []);
-      } else {
-        setSelectedBoardKey("");
-        setScopedEntries([]);
+  const loadAll = useCallback(
+    async (externalSignal?: AbortSignal) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const signal = externalSignal ?? controller.signal;
+
+      setLoading(true);
+      setError(null);
+      try {
+        const [lbRes, achRes] = await Promise.all([
+          fetchJson<{ leaderboards: LeaderboardWithEntries[] }>(
+            `/api/projects/${encodeURIComponent(slug)}/leaderboards?scope=${scope}`,
+            { signal },
+          ),
+          fetchJson<{ achievements: AchievementItem[] }>(
+            `/api/projects/${encodeURIComponent(slug)}/achievements`,
+            { signal },
+          ),
+        ]);
+        if (signal.aborted) return;
+        const loadedBoards = lbRes.leaderboards ?? [];
+        setBoards(loadedBoards);
+        setAchievements(achRes.achievements ?? []);
+
+        if (loadedBoards.length > 0) {
+          const currentKey = selectedBoardKeyRef.current;
+          const nextKey = loadedBoards.some((b) => b.boardKey === currentKey)
+            ? currentKey
+            : loadedBoards[0]!.boardKey;
+          setSelectedBoardKey(nextKey);
+          const activeBoard = loadedBoards.find((b) => b.boardKey === nextKey);
+          setScopedEntries(activeBoard?.entries ?? []);
+        } else {
+          setSelectedBoardKey("");
+          setScopedEntries([]);
+        }
+      } catch (err) {
+        if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to load scores & badges");
+      } finally {
+        if (!signal.aborted) {
+          setLoading(false);
+        }
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load scores & badges");
-    } finally {
-      setLoading(false);
-    }
-  }, [slug, scope, selectedBoardKey]);
+    },
+    [slug, scope],
+  );
 
   useEffect(() => {
-    void loadAll();
+    const controller = new AbortController();
+    void loadAll(controller.signal);
+    return () => {
+      controller.abort();
+      abortRef.current?.abort();
+    };
   }, [loadAll, user?.id]);
 
   const activeBoard = boards.find((b) => b.boardKey === selectedBoardKey) ?? boards[0] ?? null;
@@ -203,9 +233,11 @@ export function LeaderboardPanel({
 
         <div className="flex items-center gap-1.5" role="tablist" aria-label="Scores and Badges">
           <button
+            id={`${baseId}-tab-scores`}
             type="button"
             role="tab"
             aria-selected={activeTab === "scores"}
+            aria-controls={`${baseId}-panel-scores`}
             onClick={() => {
               playKeyClick();
               setActiveTab("scores");
@@ -218,9 +250,11 @@ export function LeaderboardPanel({
             {translate(locale, "project.scores")}
           </button>
           <button
+            id={`${baseId}-tab-badges`}
             type="button"
             role="tab"
             aria-selected={activeTab === "badges"}
+            aria-controls={`${baseId}-panel-badges`}
             onClick={() => {
               playKeyClick();
               setActiveTab("badges");
@@ -249,7 +283,12 @@ export function LeaderboardPanel({
           {translate(locale, "common.loading")}
         </p>
       ) : activeTab === "scores" ? (
-        <div className="mt-4 space-y-3">
+        <div
+          id={`${baseId}-panel-scores`}
+          role="tabpanel"
+          aria-labelledby={`${baseId}-tab-scores`}
+          className="mt-4 space-y-3"
+        >
           {/* Board selector + scope switch + creator add button */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -310,6 +349,7 @@ export function LeaderboardPanel({
                 type="text"
                 required
                 pattern="^[a-z0-9-]+$"
+                aria-label="Leaderboard key"
                 value={boardKey}
                 onChange={(e) => setBoardKey(e.target.value)}
                 placeholder="board-key"
@@ -318,6 +358,7 @@ export function LeaderboardPanel({
               <input
                 type="text"
                 required
+                aria-label="Leaderboard title"
                 value={boardTitle}
                 onChange={(e) => setBoardTitle(e.target.value)}
                 placeholder="Title"
@@ -327,12 +368,14 @@ export function LeaderboardPanel({
                 <input
                   type="text"
                   required
+                  aria-label="Score unit"
                   value={boardUnit}
                   onChange={(e) => setBoardUnit(e.target.value)}
                   placeholder="m"
                   className="hw-input min-h-8 w-16 px-2 font-mono text-xs"
                 />
                 <select
+                  aria-label="Sort direction"
                   value={boardDirection}
                   onChange={(e) => setBoardDirection(e.target.value as LeaderboardSortDirection)}
                   className="hw-input min-h-8 flex-1 px-2 font-mono text-xs"
@@ -410,7 +453,12 @@ export function LeaderboardPanel({
           )}
         </div>
       ) : (
-        <div className="mt-4 space-y-3">
+        <div
+          id={`${baseId}-panel-badges`}
+          role="tabpanel"
+          aria-labelledby={`${baseId}-tab-badges`}
+          className="mt-4 space-y-3"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="hw-lcd flex items-center gap-3 px-3 py-1.5 font-mono text-xs font-bold text-[#112418]">
               <span>
@@ -444,6 +492,7 @@ export function LeaderboardPanel({
                   type="text"
                   required
                   pattern="^[a-z0-9_-]+$"
+                  aria-label="Achievement code"
                   value={achCode}
                   onChange={(e) => setAchCode(e.target.value)}
                   placeholder="badge-code"
@@ -452,6 +501,7 @@ export function LeaderboardPanel({
                 <input
                   type="text"
                   required
+                  aria-label="Achievement title"
                   value={achTitle}
                   onChange={(e) => setAchTitle(e.target.value)}
                   placeholder="Title"
@@ -461,6 +511,7 @@ export function LeaderboardPanel({
                   type="number"
                   min={1}
                   max={500}
+                  aria-label="Achievement points"
                   value={achPoints}
                   onChange={(e) => setAchPoints(e.target.value)}
                   placeholder="Points"
@@ -472,6 +523,7 @@ export function LeaderboardPanel({
                   type="text"
                   required
                   minLength={4}
+                  aria-label="Unlock condition"
                   value={achDesc}
                   onChange={(e) => setAchDesc(e.target.value)}
                   placeholder="Unlock condition"

@@ -1,6 +1,5 @@
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import {
@@ -27,6 +26,9 @@ import {
 } from "./client.js";
 
 export const PRIVATE_KEY_REGEX = /^0x[0-9a-fA-F]{64}$/;
+export const MAX_JSONRPC_LINE_BYTES = 1 * 1024 * 1024;
+export const MAX_STDIO_CONCURRENCY = 8;
+const MAX_STDIO_PENDING_LINES = 64;
 
 function getValidatedEnvPrivateKey(required: true): Hex;
 function getValidatedEnvPrivateKey(required: false): Hex | undefined;
@@ -476,10 +478,21 @@ export class ForkPlayMcpServer {
     }
 
     const record = rawMsg as Record<string, unknown>;
+    const hasId = Object.prototype.hasOwnProperty.call(record, "id") && record.id !== undefined;
     const rawId = record.id;
+    if (hasId && typeof rawId !== "string" && typeof rawId !== "number" && rawId !== null) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: "Invalid Request: invalid id type",
+        },
+      };
+    }
     const id: string | number | null =
       typeof rawId === "string" || typeof rawId === "number" || rawId === null ? rawId : null;
-    const isNotification = rawId === undefined;
+    const isNotification = !hasId;
 
     if (
       (record.jsonrpc !== undefined && record.jsonrpc !== "2.0") ||
@@ -498,7 +511,7 @@ export class ForkPlayMcpServer {
 
     const msg: JsonRpcRequest = {
       jsonrpc: "2.0",
-      ...(rawId !== undefined ? { id } : {}),
+      ...(hasId ? { id } : {}),
       method: record.method,
       ...(record.params && typeof record.params === "object" && !Array.isArray(record.params)
         ? { params: record.params as Record<string, unknown> }
@@ -514,6 +527,9 @@ export class ForkPlayMcpServer {
     }
 
     if (msg.method === "initialize") {
+      if (isNotification) {
+        return null;
+      }
       return {
         jsonrpc: "2.0",
         id,
@@ -531,6 +547,9 @@ export class ForkPlayMcpServer {
     }
 
     if (msg.method === "tools/list") {
+      if (isNotification) {
+        return null;
+      }
       return {
         jsonrpc: "2.0",
         id,
@@ -544,6 +563,9 @@ export class ForkPlayMcpServer {
       const params = msg.params ?? {};
       const toolName = typeof params.name === "string" ? params.name : "";
       if (!toolName) {
+        if (isNotification) {
+          return null;
+        }
         return {
           jsonrpc: "2.0",
           id,
@@ -556,6 +578,9 @@ export class ForkPlayMcpServer {
 
       try {
         const result = await this.executeTool(toolName, params.arguments);
+        if (isNotification) {
+          return null;
+        }
         return {
           jsonrpc: "2.0",
           id,
@@ -570,6 +595,9 @@ export class ForkPlayMcpServer {
           },
         };
       } catch (err) {
+        if (isNotification) {
+          return null;
+        }
         const message = err instanceof Error ? err.message : String(err);
         return {
           jsonrpc: "2.0",
@@ -611,52 +639,200 @@ export function attachMcpStdioTransport(
   input: Readable = process.stdin,
   output: Writable = process.stdout,
 ): { close: () => void } {
-  const rl = createInterface({
-    input,
-    crlfDelay: Infinity,
-  });
+  let bufferChunks: Buffer[] = [];
+  let bufferedLength = 0;
+  let discardingOversizedLine = false;
+  let inFlight = 0;
+  const pendingLines: string[] = [];
+  let closed = false;
 
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
+  const writeError = (code: number, message: string, id: string | number | null = null) => {
+    if (closed) return;
+    const errResp: JsonRpcResponse = {
+      jsonrpc: "2.0",
+      id,
+      error: { code, message },
+    };
+    output.write(`${JSON.stringify(errResp)}\n`);
+  };
+
+  const dispatchLine = (trimmed: string) => {
+    if (closed) return;
+    inFlight += 1;
 
     void (async () => {
       let parsed: unknown;
       try {
         parsed = JSON.parse(trimmed);
       } catch {
-        const errResp: JsonRpcResponse = {
-          jsonrpc: "2.0",
-          id: null,
-          error: {
-            code: -32700,
-            message: "Parse error: invalid JSON",
-          },
-        };
-        output.write(`${JSON.stringify(errResp)}\n`);
+        writeError(-32700, "Parse error: invalid JSON");
         return;
       }
 
+      const isNotificationPayload =
+        Boolean(parsed) &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        (!Object.prototype.hasOwnProperty.call(parsed, "id") ||
+          (parsed as Record<string, unknown>).id === undefined) &&
+        typeof (parsed as Record<string, unknown>).method === "string" &&
+        ((parsed as Record<string, unknown>).method as string).length > 0;
+
       try {
         const response = await server.handleJsonRpcMessage(parsed);
-        if (response) {
+        if (response && !closed) {
           output.write(`${JSON.stringify(response)}\n`);
         }
       } catch (err) {
-        const errResp: JsonRpcResponse = {
-          jsonrpc: "2.0",
-          id: null,
-          error: {
-            code: -32603,
-            message: err instanceof Error ? err.message : "Internal error",
-          },
-        };
-        output.write(`${JSON.stringify(errResp)}\n`);
+        if (!isNotificationPayload) {
+          writeError(-32603, err instanceof Error ? err.message : "Internal error");
+        }
       }
-    })();
-  });
+    })().finally(() => {
+      inFlight -= 1;
+      if (closed) return;
+      while (pendingLines.length > 0 && inFlight < MAX_STDIO_CONCURRENCY) {
+        const nextLine = pendingLines.shift()!;
+        dispatchLine(nextLine);
+      }
+      if (pendingLines.length < MAX_STDIO_PENDING_LINES) {
+        input.resume();
+      }
+    });
+  };
+
+  const enqueueLine = (trimmed: string) => {
+    if (!trimmed || closed) return;
+    if (inFlight < MAX_STDIO_CONCURRENCY) {
+      dispatchLine(trimmed);
+      return;
+    }
+    if (pendingLines.length < MAX_STDIO_PENDING_LINES) {
+      pendingLines.push(trimmed);
+      if (pendingLines.length >= MAX_STDIO_PENDING_LINES) {
+        input.pause();
+      }
+      return;
+    }
+    // Queue full: only reply if not a notification
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        (!Object.prototype.hasOwnProperty.call(parsed, "id") ||
+          (parsed as Record<string, unknown>).id === undefined)
+      ) {
+        return;
+      }
+      const rawId =
+        parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>).id
+          : null;
+      const id =
+        typeof rawId === "string" || typeof rawId === "number" || rawId === null ? rawId : null;
+      writeError(-32000, "Server busy: concurrency limit exceeded", id);
+    } catch {
+      writeError(-32000, "Server busy: concurrency limit exceeded");
+    }
+  };
+
+  const onData = (rawChunk: Buffer | string) => {
+    if (closed) return;
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+    let offset = 0;
+
+    while (offset < chunk.byteLength && !closed) {
+      const nlIdx = chunk.indexOf(0x0a, offset);
+      if (discardingOversizedLine) {
+        if (nlIdx === -1) {
+          return;
+        }
+        discardingOversizedLine = false;
+        bufferChunks = [];
+        bufferedLength = 0;
+        offset = nlIdx + 1;
+        writeError(
+          -32600,
+          `Invalid Request: JSON-RPC line exceeds ${MAX_JSONRPC_LINE_BYTES} byte limit`,
+        );
+        continue;
+      }
+
+      if (nlIdx === -1) {
+        const rem = chunk.subarray(offset);
+        if (bufferedLength + rem.byteLength > MAX_JSONRPC_LINE_BYTES) {
+          bufferChunks = [];
+          bufferedLength = 0;
+          discardingOversizedLine = true;
+          return;
+        }
+        if (rem.byteLength > 0) {
+          bufferChunks.push(Buffer.from(rem));
+          bufferedLength += rem.byteLength;
+        }
+        return;
+      }
+
+      const segment = chunk.subarray(offset, nlIdx);
+      offset = nlIdx + 1;
+      const totalBytes = bufferedLength + segment.byteLength;
+      if (totalBytes > MAX_JSONRPC_LINE_BYTES) {
+        bufferChunks = [];
+        bufferedLength = 0;
+        writeError(
+          -32600,
+          `Invalid Request: JSON-RPC line exceeds ${MAX_JSONRPC_LINE_BYTES} byte limit`,
+        );
+        continue;
+      }
+
+      const lineBuf =
+        bufferChunks.length === 0 ? segment : Buffer.concat([...bufferChunks, segment], totalBytes);
+      bufferChunks = [];
+      bufferedLength = 0;
+
+      const trimmed = lineBuf.toString("utf8").trim();
+      if (trimmed) {
+        enqueueLine(trimmed);
+      }
+    }
+  };
+
+  const onEnd = () => {
+    if (closed) return;
+    if (discardingOversizedLine) {
+      discardingOversizedLine = false;
+      bufferChunks = [];
+      bufferedLength = 0;
+      writeError(
+        -32600,
+        `Invalid Request: JSON-RPC line exceeds ${MAX_JSONRPC_LINE_BYTES} byte limit`,
+      );
+      return;
+    }
+    if (bufferedLength > 0) {
+      const remaining = Buffer.concat(bufferChunks, bufferedLength).toString("utf8").trim();
+      bufferChunks = [];
+      bufferedLength = 0;
+      if (remaining) {
+        enqueueLine(remaining);
+      }
+    }
+  };
+
+  input.on("data", onData);
+  input.on("end", onEnd);
 
   return {
-    close: () => rl.close(),
+    close: () => {
+      closed = true;
+      input.off("data", onData);
+      input.off("end", onEnd);
+      pendingLines.length = 0;
+      bufferChunks = [];
+      bufferedLength = 0;
+    },
   };
 }

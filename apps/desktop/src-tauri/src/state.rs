@@ -1,8 +1,71 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex, RwLock};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ZeroizingToken(String);
+
+impl ZeroizingToken {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for ZeroizingToken {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ZeroizingToken {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ZeroizingToken {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for ZeroizingToken {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl fmt::Debug for ZeroizingToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+impl Drop for ZeroizingToken {
+    fn drop(&mut self) {
+        // SAFETY: Writing 0x00 bytes over a UTF-8 buffer preserves valid UTF-8 before clearing.
+        unsafe {
+            let bytes = self.0.as_bytes_mut();
+            for b in bytes.iter_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+        self.0.clear();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -112,12 +175,26 @@ pub struct GameExitedEvent {
     pub verified_playtime_seconds: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DesktopConfig {
     pub web_base_url: String,
     pub api_base_url: String,
     pub install_root: PathBuf,
-    pub auth_token: Option<String>,
+    pub auth_token: Option<ZeroizingToken>,
+}
+
+impl fmt::Debug for DesktopConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DesktopConfig")
+            .field("web_base_url", &self.web_base_url)
+            .field("api_base_url", &self.api_base_url)
+            .field("install_root", &self.install_root)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl DesktopConfig {
@@ -229,6 +306,152 @@ impl Drop for WinJobObject {
     }
 }
 
+#[cfg(windows)]
+pub struct OwnedWinProcess {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
+    kill_on_drop: bool,
+}
+
+#[cfg(windows)]
+unsafe impl Send for OwnedWinProcess {}
+#[cfg(windows)]
+unsafe impl Sync for OwnedWinProcess {}
+
+#[cfg(windows)]
+impl OwnedWinProcess {
+    /// # Safety
+    /// `handle` must be an exclusively owned, valid Windows process handle for `pid`.
+    pub unsafe fn from_raw_handle(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        pid: u32,
+    ) -> Self {
+        Self {
+            handle,
+            pid,
+            kill_on_drop: true,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<Option<i32>>, std::io::Error> {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        if self.handle.is_null() {
+            return Ok(Some(None));
+        }
+        // SAFETY: self.handle is a valid Windows process handle.
+        let wait = unsafe { WaitForSingleObject(self.handle, 0) };
+        if wait == WAIT_OBJECT_0 {
+            let mut exit_code: u32 = 0;
+            // SAFETY: self.handle is valid and exit_code points to a u32.
+            let ok = unsafe { GetExitCodeProcess(self.handle, &mut exit_code) };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            self.kill_on_drop = false;
+            return Ok(Some(Some(exit_code as i32)));
+        }
+        if wait == WAIT_TIMEOUT {
+            return Ok(None);
+        }
+        Err(std::io::Error::last_os_error())
+    }
+
+    pub fn kill_and_wait(&mut self) -> Result<Option<i32>, std::io::Error> {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+        };
+
+        if self.handle.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: self.handle is a valid process handle owned by self.
+        unsafe {
+            TerminateProcess(self.handle, 1);
+        }
+        let wait = unsafe { WaitForSingleObject(self.handle, 5_000) };
+        if wait == WAIT_OBJECT_0 {
+            let mut exit_code: u32 = 0;
+            if unsafe { GetExitCodeProcess(self.handle, &mut exit_code) } != 0 {
+                self.kill_on_drop = false;
+                return Ok(Some(exit_code as i32));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnedWinProcess {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+        if !self.handle.is_null() {
+            if self.kill_on_drop {
+                // SAFETY: self.handle is valid and exclusively owned by self.
+                unsafe {
+                    if WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT {
+                        TerminateProcess(self.handle, 1);
+                    }
+                }
+            }
+            // SAFETY: self.handle is closed once on drop.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+pub enum ManagedChild {
+    Tokio(Box<tokio::process::Child>),
+    #[cfg(windows)]
+    Win(OwnedWinProcess),
+}
+
+impl From<tokio::process::Child> for ManagedChild {
+    fn from(child: tokio::process::Child) -> Self {
+        Self::Tokio(Box::new(child))
+    }
+}
+
+impl ManagedChild {
+    pub fn id(&self) -> Option<u32> {
+        match self {
+            Self::Tokio(child) => child.id(),
+            #[cfg(windows)]
+            Self::Win(proc) => Some(proc.id()),
+        }
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<Option<i32>>, std::io::Error> {
+        match self {
+            Self::Tokio(child) => Ok(child.try_wait()?.map(|status| status.code())),
+            #[cfg(windows)]
+            Self::Win(proc) => proc.try_wait(),
+        }
+    }
+
+    pub async fn kill_and_wait(&mut self) -> Result<Option<i32>, std::io::Error> {
+        match self {
+            Self::Tokio(child) => {
+                let _ = child.kill().await;
+                Ok(child.wait().await?.code())
+            }
+            #[cfg(windows)]
+            Self::Win(proc) => proc.kill_and_wait(),
+        }
+    }
+}
+
 pub struct ProcessTreeGuard {
     #[cfg(windows)]
     job: Option<WinJobObject>,
@@ -236,6 +459,14 @@ pub struct ProcessTreeGuard {
 }
 
 impl ProcessTreeGuard {
+    #[cfg(windows)]
+    pub fn from_win_job(job: WinJobObject, pid: u32) -> Self {
+        Self {
+            job: Some(job),
+            pid: Some(pid),
+        }
+    }
+
     pub fn attach_child(child: &tokio::process::Child) -> Result<Self, std::io::Error> {
         let pid = child.id();
         #[cfg(windows)]
@@ -270,7 +501,24 @@ impl ProcessTreeGuard {
                 drop(job);
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            if let Some(pid) = self.pid.take() {
+                if let Ok(pgid) = i32::try_from(pid) {
+                    if pgid > 0 {
+                        extern "C" {
+                            fn kill(pid: i32, sig: i32) -> i32;
+                        }
+                        const SIGKILL: i32 = 9;
+                        // SAFETY: Negative pgid signals the process group created via setpgid(0, 0).
+                        unsafe {
+                            kill(-pgid, SIGKILL);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = self.pid;
         }
@@ -322,10 +570,89 @@ impl DesktopState {
     }
 }
 
+pub fn format_unix_timestamp_rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 pub fn now_iso8601() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    format!("unix:{secs}")
+    format_unix_timestamp_rfc3339(secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_config_debug_redacts_auth_token_and_zeroizing_token_redacts() {
+        let secret = "fp_live_super_secret_token_987654321";
+        let cfg = DesktopConfig {
+            web_base_url: "https://forkplay.example".to_string(),
+            api_base_url: "https://api.forkplay.example".to_string(),
+            install_root: PathBuf::from("games"),
+            auth_token: Some(ZeroizingToken::new(secret)),
+        };
+
+        let debug_str = format!("{cfg:?}");
+        assert!(
+            !debug_str.contains(secret),
+            "DesktopConfig Debug leaked auth_token: {debug_str}"
+        );
+        assert!(
+            debug_str.contains("[REDACTED]"),
+            "DesktopConfig Debug should contain [REDACTED]: {debug_str}"
+        );
+
+        let token_debug = format!("{:?}", cfg.auth_token);
+        assert!(!token_debug.contains(secret));
+        assert!(token_debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn now_iso8601_formats_valid_rfc3339_utc_timestamps() {
+        assert_eq!(format_unix_timestamp_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_timestamp_rfc3339(951_868_800),
+            "2000-03-01T00:00:00Z"
+        );
+        assert_eq!(
+            format_unix_timestamp_rfc3339(1_709_210_096),
+            "2024-02-29T12:34:56Z"
+        );
+        assert_eq!(
+            format_unix_timestamp_rfc3339(1_798_437_600),
+            "2026-12-28T06:00:00Z"
+        );
+
+        let current = now_iso8601();
+        assert_eq!(current.len(), 20, "Unexpected timestamp length: {current}");
+        assert!(current.ends_with('Z'));
+        assert_eq!(&current[4..5], "-");
+        assert_eq!(&current[7..8], "-");
+        assert_eq!(&current[10..11], "T");
+        assert_eq!(&current[13..14], ":");
+        assert_eq!(&current[16..17], ":");
+        assert!(!current.starts_with("unix:"));
+    }
 }

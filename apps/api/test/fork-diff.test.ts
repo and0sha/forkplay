@@ -201,10 +201,24 @@ describe("Fork Diff & Pre-Registration Provenance Check API", () => {
 
     const [reportsBefore] = await db.select({ n: count() }).from(provenanceReports);
 
+    // MED-18: Unauthenticated check-local must return 401
+    const unauthCheckRes = await app.inject({
+      method: "POST",
+      url: "/api/provenance/check-local",
+      payload: {
+        files: COPIED_CORAL_DRIFT_SOURCE,
+      },
+    });
+    expect(unauthCheckRes.statusCode).toBe(401);
+
+    const checker = await devLogin("dave-curator");
+    const authHeaders = { authorization: `Bearer ${checker.token}` };
+
     // Unattributed copy of coral-drift is flagged as suspected parasite
     const parasiteRes = await app.inject({
       method: "POST",
       url: "/api/provenance/check-local",
+      headers: authHeaders,
       payload: {
         files: COPIED_CORAL_DRIFT_SOURCE,
       },
@@ -222,6 +236,7 @@ describe("Fork Diff & Pre-Registration Provenance Check API", () => {
     const declaredRes = await app.inject({
       method: "POST",
       url: "/api/provenance/check-local",
+      headers: authHeaders,
       payload: {
         files: COPIED_CORAL_DRIFT_SOURCE,
         parentSlug: "coral-drift",
@@ -234,6 +249,7 @@ describe("Fork Diff & Pre-Registration Provenance Check API", () => {
     const unrelatedParentRes = await app.inject({
       method: "POST",
       url: "/api/provenance/check-local",
+      headers: authHeaders,
       payload: {
         files: COPIED_CORAL_DRIFT_SOURCE,
         parentSlug: "eyes-of-a-squirrel",
@@ -251,6 +267,7 @@ describe("Fork Diff & Pre-Registration Provenance Check API", () => {
     const cleanRes = await app.inject({
       method: "POST",
       url: "/api/provenance/check-local",
+      headers: authHeaders,
       payload: {
         files: [
           {

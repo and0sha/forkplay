@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Edit3, FileText, Lock, Plus, Trash2 } from "lucide-react";
 import type { DevlogItem, DevlogVisibility } from "@forkplay/shared";
 import { translate, type Locale } from "@forkplay/shared/i18n";
+import { withCsrfHeaders } from "@/lib/api";
 import { useAuth } from "@/components/Providers";
 import { playKeyClick } from "@/lib/sfx";
 import { cn, formatRelativeDate } from "@/lib/utils";
@@ -16,7 +17,7 @@ export interface DevlogsPanelProps {
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
+  const headers = await withCsrfHeaders(init, url);
   if (init?.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }

@@ -30,7 +30,7 @@ import {
   type ProjectDetailResponse,
   type ProjectListItem,
 } from "@/lib/api";
-import { cn, formatBps, formatPlaytime, formatUsdc } from "@/lib/utils";
+import { cn, formatBps, formatPlaytime, formatUsdc, resolveIntlLocale } from "@/lib/utils";
 import { playKeyClick } from "@/lib/sfx";
 import {
   GameCartridge,
@@ -506,6 +506,7 @@ export default function DiscoveryCatalogPage() {
                       title={cart.title}
                       engine={cart.engine}
                       language={cart.language}
+                      coverMediaUrl={cart.coverMediaUrl}
                       active={activeCartridge?.slug === cart.slug}
                       badgeText={
                         cart.forkEdge?.upstreamBps
@@ -526,6 +527,7 @@ export default function DiscoveryCatalogPage() {
                 value={formatPlaytime(
                   activeCartridge?.verifiedPlaytimeSeconds ??
                     projects.reduce((acc, p) => acc + p.verifiedPlaytimeSeconds, 0),
+                  locale,
                 )}
                 sublabel={
                   activeCartridge
@@ -536,7 +538,7 @@ export default function DiscoveryCatalogPage() {
               />
               <LcdReadout
                 label="OPEN BOUNTIES"
-                value={`${totalOpenBountyUsdc.toLocaleString("en-US", { maximumFractionDigits: 0 })} USDC`}
+                value={`${totalOpenBountyUsdc.toLocaleString(resolveIntlLocale(locale), { maximumFractionDigits: 0 })} USDC`}
                 sublabel={bounties.length > 0 ? "ACTIVE" : "NONE"}
                 ledColor={bounties.length > 0 ? "green" : "yellow"}
                 className="sm:col-span-7"
@@ -609,7 +611,7 @@ export default function DiscoveryCatalogPage() {
                 <div>
                   <dt className="text-[9px] uppercase text-[#4e5258]">RAISED</dt>
                   <dd className="font-bold tabular-nums text-[#0b6b49]">
-                    {formatUsdc(activeCartridge?.totalRaisedUsdc ?? "0", 0)}
+                    {formatUsdc(activeCartridge?.totalRaisedUsdc ?? "0", 0, locale)}
                   </dd>
                 </div>
               </dl>
@@ -696,7 +698,7 @@ export default function DiscoveryCatalogPage() {
                         </div>
                       </div>
                       <span className="shrink-0 font-mono text-xs font-bold tabular-nums text-[#0b6b49]">
-                        {formatUsdc(bounty.totalEscrowedUsdc, 0)}
+                        {formatUsdc(bounty.totalEscrowedUsdc, 0, locale)}
                       </span>
                     </Link>
                   </li>
@@ -824,7 +826,7 @@ export default function DiscoveryCatalogPage() {
                         <span className="truncate">{listTitle}</span>
                       </span>
                       <span className="shrink-0 rounded bg-[#d4e8da] px-1.5 py-0.5 font-bold text-[#114429]">
-                        {formatUsdc(entry.stakeAmountUsdc, 0)}
+                        {formatUsdc(entry.stakeAmountUsdc, 0, locale)}
                       </span>
                     </div>
                     <h3 className="mt-1.5 truncate text-sm font-bold text-[#181a1d]">
@@ -1059,6 +1061,7 @@ export default function DiscoveryCatalogPage() {
             <div className="inline-flex items-center gap-1 rounded-full border border-[#bdbdb4] bg-[#e5e5de] p-1">
               <button
                 type="button"
+                aria-pressed={searchMode === "keyword"}
                 data-active={searchMode === "keyword" ? "true" : undefined}
                 onClick={() => {
                   playKeyClick();
@@ -1070,6 +1073,7 @@ export default function DiscoveryCatalogPage() {
               </button>
               <button
                 type="button"
+                aria-pressed={searchMode === "semantic"}
                 data-active={searchMode === "semantic" ? "true" : undefined}
                 onClick={() => {
                   playKeyClick();
@@ -1082,6 +1086,7 @@ export default function DiscoveryCatalogPage() {
               </button>
               <button
                 type="button"
+                aria-pressed={searchMode === "visual"}
                 data-active={searchMode === "visual" ? "true" : undefined}
                 onClick={() => {
                   playKeyClick();
@@ -1412,7 +1417,7 @@ export default function DiscoveryCatalogPage() {
             ) : (
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 {projects.map((project) => (
-                  <ProjectCard key={project.id} project={project} />
+                  <ProjectCard key={project.id} project={project} locale={locale} />
                 ))}
               </div>
             )}

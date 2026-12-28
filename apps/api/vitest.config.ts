@@ -7,5 +7,9 @@ export default defineConfig({
     fileParallelism: false,
     testTimeout: 30000,
     hookTimeout: 30000,
+    env: {
+      ENABLE_DEV_AUTH: "true",
+      ENABLE_WEBHOOK_SIMULATOR: "true",
+    },
   },
 });

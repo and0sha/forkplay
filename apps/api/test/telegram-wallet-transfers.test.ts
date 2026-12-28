@@ -15,12 +15,15 @@ function extractEd25519RawPubkeyFromSpki(spkiDer: Buffer): Buffer {
   return spkiDer.subarray(spkiDer.length - 32);
 }
 
-function buildTestTonWallet(seedTag: string) {
+const WALLET_V4R2_CODE_BASE64 =
+  "te6ccgECFAEAAtQAART/APSkE/S88sgLAQIBIAIDAgFIBAUE+PKDCNcYINMf0x/THwL4I7vyZO1E0NMf0x/T//QE0VFDuvKhUVG68qIF+QFUEGT5EPKj+AAkpMjLH1JAyx9SMMv/UhD0AMntVPgPAdMHIcAAn2xRkyDXSpbTB9QC+wDoMOAhwAHjACHAAuMAAcADkTDjDQOkyMsfEssfy/8QERITAubQAdDTAyFxsJJfBOAi10nBIJJfBOAC0x8hghBwbHVnvSKCEGRzdHK9sJJfBeAD+kAwIPpEAcjKB8v/ydDtRNCBAUDXIfQEMFyBAQj0Cm+hMbOSXwfgBdM/yCWCEHBsdWe6kjgw4w0DghBkc3RyupJfBuMNBgcCASAICQB4AfoA9AQw+CdvIjBQCqEhvvLgUIIQcGx1Z4MesXCAGFAEywUmzxZY+gIZ9ADLaRfLH1Jgyz8gyYBA+wAGAIpQBIEBCPRZMO1E0IEBQNcgyAHPFvQAye1UAXKwjiOCEGRzdHKDHrFwgBhQBcsFUAPPFiP6AhPLassfyz/JgED7AJJfA+ICASAKCwBZvSQrb2omhAgKBrkPoCGEcNQICEekk30pkQzmkD6f+YN4EoAbeBAUiYcVnzGEAgFYDA0AEbjJftRNDXCx+AA9sp37UTQgQFA1yH0BDACyMoHy//J0AGBAQj0Cm+hMYAIBIA4PABmtznaiaEAga5Drhf/AABmvHfaiaEAQa5DrhY/AAG7SB/oA1NQi+QAFyMoHFcv/ydB3dIAYyMsFywIizxZQBfoCFMtrEszMyXP7AMhAFIEBCPRR8qcCAHCBAQjXGPoA0z/IVCBHgQEI9FHyp4IQbm90ZXB0gBjIywXLAlAGzxZQBPoCFMtqEssfyz/Jc/sAAgBsgQEI1xj6ANM/MFIkgQEI9Fnyp4IQZHN0cnB0gBjIywXLAlAFzxZQA/oCE8tqyx8Syz/Jc/sAAAr0AMntVA==";
+
+function buildTestTonWallet(_seedTag: string) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const spkiDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
   const rawPubkey = extractEd25519RawPubkeyFromSpki(spkiDer);
 
-  const code = beginCell().storeUint(0x11223344, 32).storeStringTail(seedTag).endCell();
+  const code = Cell.fromBase64(WALLET_V4R2_CODE_BASE64);
   const data = beginCell()
     .storeUint(0, 32) // seqno
     .storeUint(698983191, 32) // subwallet_id
@@ -241,7 +244,19 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
     });
     expect(conflictRes.statusCode).toBe(409);
 
-    // 6. Disconnect clears TON/Telegram binding on the newly created user
+    // 6. Disconnecting the user's last auth method is forbidden (400), but succeeds once another auth credential exists
+    const lastAuthDisconnect = await app.inject({
+      method: "DELETE",
+      url: "/api/telegram/wallet/disconnect",
+      headers: { authorization: `Bearer ${connectBody.token}` },
+    });
+    expect(lastAuthDisconnect.statusCode).toBe(400);
+
+    await db
+      .update(users)
+      .set({ walletAddress: `0x${randomUUID().replace(/-/g, "").padEnd(40, "a")}` })
+      .where(eq(users.id, connectBody.user.id));
+
     const disconnectRes = await app.inject({
       method: "DELETE",
       url: "/api/telegram/wallet/disconnect",

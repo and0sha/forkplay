@@ -42,9 +42,22 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
       }),
     ).toThrow(/GITHUB_TOKEN/);
 
+    const defaultEnv = loadEnv({});
+    expect(defaultEnv.ENABLE_DEV_AUTH).toBe(false);
+    expect(defaultEnv.ENABLE_WEBHOOK_SIMULATOR).toBe(false);
+
+    const prodContracts = {
+      USDC_ADDRESS: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      REVENUE_SPLIT_DAG_ADDRESS: "0x1000000000000000000000000000000000000001",
+      PATRONAGE_VAULT_ADDRESS: "0x2000000000000000000000000000000000000002",
+      BOUNTY_ESCROW_ADDRESS: "0x3000000000000000000000000000000000000003",
+      LISTING_AND_CURATION_STAKE_ADDRESS: "0x4000000000000000000000000000000000000004",
+    };
+
     const prodEnv = loadEnv({
       NODE_ENV: "production",
       CHAIN_ID: "8453",
+      ...prodContracts,
       DEPLOYER_PRIVATE_KEY: `0x${"1".repeat(64)}`,
       ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`,
       REGISTRAR_PRIVATE_KEY: `0x${"3".repeat(64)}`,
@@ -59,6 +72,34 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
     expect(prodEnv.INDEXER_CONFIRMATIONS).toBe(3);
     expect(prodEnv.REGISTRAR_PRIVATE_KEY).toBe(`0x${"3".repeat(64)}`);
     expect(prodEnv.LOCKER_PRIVATE_KEY).toBe(`0x${"4".repeat(64)}`);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: "production",
+        CHAIN_ID: "31337",
+        DEPLOYER_PRIVATE_KEY: `0x${"1".repeat(64)}`,
+        ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`,
+        SESSION_SECRET: "a-very-secure-random-production-session-secret-64chars",
+        GITHUB_WEBHOOK_SECRET: "prod-github-webhook-hmac-secret",
+        GITHUB_TOKEN: "ghp_prod_token_1234567890",
+        ENABLE_DEV_AUTH: "false",
+        ENABLE_WEBHOOK_SIMULATOR: "false",
+      }),
+    ).toThrow(/31337/);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: "production",
+        CHAIN_ID: "8453",
+        DEPLOYER_PRIVATE_KEY: `0x${"1".repeat(64)}`,
+        ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`,
+        SESSION_SECRET: "a-very-secure-random-production-session-secret-64chars",
+        GITHUB_WEBHOOK_SECRET: "prod-github-webhook-hmac-secret",
+        GITHUB_TOKEN: "ghp_prod_token_1234567890",
+        ENABLE_DEV_AUTH: "false",
+        ENABLE_WEBHOOK_SIMULATOR: "false",
+      }),
+    ).toThrow(/contract addresses/i);
   });
 
   it("MockStripeAdapter enforces PENDING -> CONFIRMED binding, buyerId/curatorRefId, blocks forged IDs, and prevents replay", async () => {
@@ -183,6 +224,7 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
       .limit(1);
     expect(alice).toBeTruthy();
 
+    const verifiedNow = new Date();
     await db
       .insert(notificationChannelConfigs)
       .values([
@@ -191,23 +233,26 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
           channel: "TELEGRAM",
           endpointOrTarget: "@alice_tg",
           enabled: true,
+          verifiedAt: verifiedNow,
         },
         {
           userId: alice!.id,
           channel: "EMAIL",
           endpointOrTarget: "alice@example.com",
           enabled: true,
+          verifiedAt: verifiedNow,
         },
         {
           userId: alice!.id,
           channel: "WEBHOOK",
           endpointOrTarget: "http://127.0.0.1:9999/ssrf",
           enabled: true,
+          verifiedAt: verifiedNow,
         },
       ])
       .onConflictDoUpdate({
         target: [notificationChannelConfigs.userId, notificationChannelConfigs.channel],
-        set: { enabled: true },
+        set: { enabled: true, verifiedAt: verifiedNow },
       });
 
     await dispatchNotification({

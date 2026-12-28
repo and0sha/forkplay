@@ -26,8 +26,9 @@ import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 export const DEFAULT_API_BASE_URL = "http://127.0.0.1:3001";
+export const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 const SIWE_NONCE_REGEX = /^[a-zA-Z0-9_-]{8,128}$/;
-const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SOURCE_TOTAL_BYTES = 10 * 1024 * 1024;
 
@@ -475,7 +476,22 @@ async function readFileBounded(safePath: string, maxBytes: number): Promise<Buff
         `Access denied: file "${safePath}" (${info.size} bytes) exceeds size cap (${maxBytes} bytes).`,
       );
     }
-    return await fh.readFile();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(1, maxBytes + 1));
+    const chunkBuf = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error(
+          `Access denied: file "${safePath}" (${total} bytes) exceeds size cap (${maxBytes} bytes).`,
+        );
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total);
   } finally {
     await fh.close();
   }
@@ -579,10 +595,72 @@ export async function signBountyPrMessage(params: {
   };
 }
 
+interface StoredCookie {
+  name: string;
+  value: string;
+  domain: string;
+  hostOnly: boolean;
+  path: string;
+  secure: boolean;
+  expiresAt: number | null;
+}
+
+function normalizeCookieHost(host: string): string {
+  return host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+}
+
+function defaultCookiePath(urlPath: string): string {
+  if (!urlPath || !urlPath.startsWith("/")) return "/";
+  const lastSlash = urlPath.lastIndexOf("/");
+  if (lastSlash <= 0) return "/";
+  return urlPath.slice(0, lastSlash);
+}
+
+function cookieDomainMatches(
+  requestHost: string,
+  cookieDomain: string,
+  hostOnly: boolean,
+): boolean {
+  const normReq = normalizeCookieHost(requestHost);
+  if (!normReq || !cookieDomain) return false;
+  if (hostOnly) {
+    return normReq === cookieDomain;
+  }
+  if (normReq === cookieDomain) {
+    return true;
+  }
+  if (isIP(normReq) !== 0 || isIP(cookieDomain) !== 0) {
+    return false;
+  }
+  return normReq.endsWith(`.${cookieDomain}`);
+}
+
+function cookiePathMatches(requestPath: string, cookiePath: string): boolean {
+  const normReqPath = requestPath || "/";
+  if (normReqPath === cookiePath) return true;
+  if (normReqPath.startsWith(cookiePath)) {
+    if (cookiePath.endsWith("/")) return true;
+    if (normReqPath[cookiePath.length] === "/") return true;
+  }
+  return false;
+}
+
+function buildTimeoutSignal(callerSignal?: AbortSignal | null): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(DEFAULT_HTTP_TIMEOUT_MS);
+  if (!callerSignal) {
+    return timeoutSignal;
+  }
+  return AbortSignal.any([callerSignal, timeoutSignal]);
+}
+
 export class ForkPlayApiClient {
   public readonly apiBaseUrl: string;
   private token: string | null;
-  private readonly cookies = new Map<string, string>();
+  private readonly cookies = new Map<string, StoredCookie>();
   private readonly fetchFn: typeof fetch;
 
   constructor(options: ForkPlayClientOptions = {}) {
@@ -601,7 +679,7 @@ export class ForkPlayApiClient {
     return this.token;
   }
 
-  private captureSetCookies(res: Response): void {
+  private captureSetCookies(res: Response, requestUrl: URL): void {
     const headersWithSetCookie = res.headers as Headers & {
       getSetCookie?: () => string[];
     };
@@ -612,41 +690,138 @@ export class ForkPlayApiClient {
           ? [res.headers.get("set-cookie")!]
           : [];
 
+    const requestHost = normalizeCookieHost(requestUrl.hostname);
+    const isHttps = requestUrl.protocol === "https:";
+    const now = Date.now();
+
     for (const raw of setCookies) {
-      const firstPart = raw.split(";")[0]?.trim();
+      const segments = raw.split(";");
+      const firstPart = segments[0]?.trim();
       if (!firstPart) continue;
       const eqIdx = firstPart.indexOf("=");
       if (eqIdx <= 0) continue;
       const name = firstPart.slice(0, eqIdx).trim();
       const val = firstPart.slice(eqIdx + 1).trim();
-      if (val.length === 0) {
-        this.cookies.delete(name);
-      } else {
-        this.cookies.set(name, val);
+      if (!name) continue;
+
+      let domain = requestHost;
+      let hostOnly = true;
+      let cookiePath = defaultCookiePath(requestUrl.pathname);
+      let secure = false;
+      let maxAgeSec: number | null = null;
+      let expiresAtAttr: number | null = null;
+      let invalidDomainAttr = false;
+
+      for (let i = 1; i < segments.length; i += 1) {
+        const attr = segments[i]?.trim();
+        if (!attr) continue;
+        const attrEq = attr.indexOf("=");
+        const attrName = (attrEq === -1 ? attr : attr.slice(0, attrEq)).trim().toLowerCase();
+        const attrVal = attrEq === -1 ? "" : attr.slice(attrEq + 1).trim();
+
+        switch (attrName) {
+          case "domain": {
+            const normDomain = attrVal.replace(/^\.+/, "").replace(/\.$/, "").toLowerCase();
+            if (
+              !normDomain ||
+              (!normDomain.includes(".") && normDomain !== "localhost" && isIP(normDomain) === 0)
+            ) {
+              invalidDomainAttr = true;
+              break;
+            }
+            domain = normDomain;
+            hostOnly = false;
+            break;
+          }
+          case "path": {
+            if (attrVal.startsWith("/")) {
+              cookiePath = attrVal;
+            }
+            break;
+          }
+          case "secure": {
+            secure = true;
+            break;
+          }
+          case "max-age": {
+            if (/^-?\d+$/.test(attrVal)) {
+              maxAgeSec = Number.parseInt(attrVal, 10);
+            }
+            break;
+          }
+          case "expires": {
+            const parsedMs = Date.parse(attrVal);
+            if (Number.isFinite(parsedMs)) {
+              expiresAtAttr = parsedMs;
+            }
+            break;
+          }
+          default:
+            break;
+        }
       }
+
+      if (invalidDomainAttr) continue;
+      if (!cookieDomainMatches(requestHost, domain, hostOnly)) continue;
+      // Reject Secure cookies sent over non-HTTPS origins (RFC 6265bis)
+      if (secure && !isHttps) continue;
+
+      let expiresAt: number | null = null;
+      if (maxAgeSec !== null) {
+        expiresAt = maxAgeSec <= 0 ? 0 : now + maxAgeSec * 1000;
+      } else if (expiresAtAttr !== null) {
+        expiresAt = expiresAtAttr;
+      }
+
+      const key = `${domain}\0${cookiePath}\0${name}`;
+      if ((expiresAt !== null && expiresAt <= now) || val.length === 0) {
+        this.cookies.delete(key);
+        continue;
+      }
+
+      this.cookies.set(key, {
+        name,
+        value: val,
+        domain,
+        hostOnly,
+        path: cookiePath,
+        secure,
+        expiresAt,
+      });
     }
   }
 
-  private buildCookieHeader(): string | null {
+  private buildCookieHeader(targetUrl: URL): string | null {
     if (this.cookies.size === 0) return null;
-    return Array.from(this.cookies.entries())
-      .map(([k, v]) => `${k}=${v}`)
-      .join("; ");
+    const now = Date.now();
+    const requestHost = normalizeCookieHost(targetUrl.hostname);
+    const requestPath = targetUrl.pathname || "/";
+    const isHttps = targetUrl.protocol === "https:";
+    const matched: StoredCookie[] = [];
+
+    for (const [key, cookie] of this.cookies.entries()) {
+      if (cookie.expiresAt !== null && cookie.expiresAt <= now) {
+        this.cookies.delete(key);
+        continue;
+      }
+      if (cookie.secure && !isHttps) {
+        continue;
+      }
+      if (!cookieDomainMatches(requestHost, cookie.domain, cookie.hostOnly)) {
+        continue;
+      }
+      if (!cookiePathMatches(requestPath, cookie.path)) {
+        continue;
+      }
+      matched.push(cookie);
+    }
+
+    if (matched.length === 0) return null;
+    matched.sort((a, b) => b.path.length - a.path.length);
+    return matched.map((c) => `${c.name}=${c.value}`).join("; ");
   }
 
   async requestJson<T>(endpoint: string, init: RequestInit = {}): Promise<T> {
-    const headers = new Headers(init.headers);
-    if (init.body !== undefined && typeof init.body === "string" && !headers.has("content-type")) {
-      headers.set("content-type", "application/json");
-    }
-    if (this.token && !headers.has("authorization")) {
-      headers.set("authorization", `Bearer ${this.token}`);
-    }
-    const cookieHeader = this.buildCookieHeader();
-    if (cookieHeader && !headers.has("cookie")) {
-      headers.set("cookie", cookieHeader);
-    }
-
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(endpoint) || endpoint.startsWith("//")) {
       throw new Error(
         `Refusing external or absolute URL endpoint in ForkPlayApiClient: ${endpoint}`,
@@ -654,14 +829,28 @@ export class ForkPlayApiClient {
     }
 
     const url = `${this.apiBaseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
-    if (new URL(url).origin !== new URL(this.apiBaseUrl).origin) {
+    const parsedUrl = new URL(url);
+    if (parsedUrl.origin !== new URL(this.apiBaseUrl).origin) {
       throw new Error(`Resolved request URL origin escaped apiBaseUrl: ${url}`);
+    }
+
+    const headers = new Headers(init.headers);
+    if (init.body !== undefined && typeof init.body === "string" && !headers.has("content-type")) {
+      headers.set("content-type", "application/json");
+    }
+    if (this.token && !headers.has("authorization")) {
+      headers.set("authorization", `Bearer ${this.token}`);
+    }
+    const cookieHeader = this.buildCookieHeader(parsedUrl);
+    if (cookieHeader && !headers.has("cookie")) {
+      headers.set("cookie", cookieHeader);
     }
 
     const res = await this.fetchFn(url, {
       ...init,
       headers,
       redirect: "error",
+      signal: buildTimeoutSignal(init.signal),
     });
     if (res.status >= 300 && res.status < 400) {
       throw new ForkPlayHttpError(
@@ -670,7 +859,7 @@ export class ForkPlayApiClient {
         `Refusing HTTP redirect (${res.status}) calling ${endpoint}`,
       );
     }
-    this.captureSetCookies(res);
+    this.captureSetCookies(res, parsedUrl);
 
     const text = await res.text();
     let parsed: unknown = null;
@@ -900,16 +1089,22 @@ export class ForkPlayApiClient {
     projectSlug?: string;
     mimeType?: string;
     workspaceRoot?: string;
+    signal?: AbortSignal;
+    maxBytes?: number;
   }): Promise<{ asset: UploadedAssetSummary; sha256: string }> {
+    const effectiveMaxBytes =
+      params.maxBytes !== undefined
+        ? Math.max(1, Math.min(params.maxBytes, MAX_UPLOAD_BYTES))
+        : MAX_UPLOAD_BYTES;
     const safePath = await resolveSafeWorkspacePath(
       params.filePath,
       params.workspaceRoot ?? process.cwd(),
       {
         expectedType: "file",
-        maxBytes: MAX_UPLOAD_BYTES,
+        maxBytes: effectiveMaxBytes,
       },
     );
-    const bytes = await readFileBounded(safePath, MAX_UPLOAD_BYTES);
+    const bytes = await readFileBounded(safePath, effectiveMaxBytes);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const filename = path.basename(safePath);
     const mimeType = params.mimeType ?? inferMimeType(safePath);
@@ -925,9 +1120,13 @@ export class ForkPlayApiClient {
       const res = await this.requestJson<{ asset: UploadedAssetSummary }>("/api/uploads/direct", {
         method: "POST",
         body: JSON.stringify(payload),
+        signal: params.signal,
       });
       return { asset: res.asset, sha256 };
     }
+
+    const uploadUrl = `${this.apiBaseUrl}/api/uploads/direct`;
+    const parsedUploadUrl = new URL(uploadUrl);
 
     const form = new FormData();
     form.append("file", new Blob([bytes], { type: mimeType }), filename);
@@ -938,14 +1137,15 @@ export class ForkPlayApiClient {
 
     const headers = new Headers();
     if (this.token) headers.set("authorization", `Bearer ${this.token}`);
-    const cookieHeader = this.buildCookieHeader();
+    const cookieHeader = this.buildCookieHeader(parsedUploadUrl);
     if (cookieHeader) headers.set("cookie", cookieHeader);
 
-    const res = await this.fetchFn(`${this.apiBaseUrl}/api/uploads/direct`, {
+    const res = await this.fetchFn(uploadUrl, {
       method: "POST",
       headers,
       body: form,
       redirect: "error",
+      signal: buildTimeoutSignal(params.signal),
     });
     if (res.status >= 300 && res.status < 400) {
       throw new ForkPlayHttpError(
@@ -954,19 +1154,29 @@ export class ForkPlayApiClient {
         `Refusing HTTP redirect (${res.status}) during upload`,
       );
     }
-    this.captureSetCookies(res);
+    this.captureSetCookies(res, parsedUploadUrl);
     const text = await res.text();
-    const parsed = text
-      ? (JSON.parse(text) as {
-          asset?: UploadedAssetSummary;
-          error?: { code?: string; message?: string };
-        })
-      : {};
-    if (!res.ok || !parsed.asset) {
+    type UploadJsonResponse = {
+      asset?: UploadedAssetSummary;
+      error?: { code?: string; message?: string; details?: unknown };
+    };
+    let parsed: UploadJsonResponse | null = null;
+    if (text) {
+      try {
+        const raw = JSON.parse(text) as unknown;
+        if (raw && typeof raw === "object") {
+          parsed = raw as UploadJsonResponse;
+        }
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok || !parsed?.asset) {
       throw new ForkPlayHttpError(
         res.status,
-        parsed.error?.code || `HTTP_${res.status}`,
-        parsed.error?.message || `Upload failed (${res.status})`,
+        parsed?.error?.code || `HTTP_${res.status}`,
+        parsed?.error?.message || `Upload failed (${res.status})`,
+        parsed?.error?.details,
       );
     }
     return { asset: parsed.asset, sha256 };

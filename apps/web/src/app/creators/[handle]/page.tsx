@@ -5,7 +5,14 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { ExternalLink, Send, ShieldCheck, User, Wallet } from "lucide-react";
 import { api, type CreatorDetailResponse } from "@/lib/api";
-import { formatPlaytime, formatUsdc, shortenAddress, shortenTonAddress } from "@/lib/utils";
+import {
+  formatPlaytime,
+  formatUsdc,
+  shortenAddress,
+  shortenTonAddress,
+  toSafeHref,
+} from "@/lib/utils";
+import { useT } from "@/components/I18nProvider";
 import { ProjectCard } from "@/components/ProjectCard";
 import { useAuth } from "@/components/Providers";
 
@@ -13,6 +20,7 @@ export default function CreatorProfilePage() {
   const params = useParams<{ handle: string }>();
   const handle = decodeURIComponent(params.handle);
   const { user } = useAuth();
+  const { locale, dict } = useT();
 
   const [data, setData] = useState<CreatorDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -144,7 +152,7 @@ export default function CreatorProfilePage() {
               </Link>
               {data.profile?.tributeUrl || data.profile?.tributeDonateUrl ? (
                 <a
-                  href={data.profile.tributeUrl || data.profile.tributeDonateUrl!}
+                  href={toSafeHref(data.profile.tributeUrl || data.profile.tributeDonateUrl) ?? "#"}
                   target="_blank"
                   rel="noreferrer"
                   className="hw-btn-pill inline-flex items-center gap-1 rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase"
@@ -154,7 +162,7 @@ export default function CreatorProfilePage() {
               ) : null}
               {data.profile?.websiteUrl ? (
                 <a
-                  href={data.profile.websiteUrl}
+                  href={toSafeHref(data.profile.websiteUrl) ?? "#"}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-1 font-bold text-[#b83600] hover:underline"
@@ -168,15 +176,15 @@ export default function CreatorProfilePage() {
           <dl className="grid grid-cols-2 gap-3 sm:w-80">
             <div className="hw-lcd p-3">
               <dt className="font-mono text-[9px] font-bold uppercase text-[#1f422c]">
-                Total Raised
+                {dict.creator.raised}
               </dt>
               <dd className="mt-0.5 font-mono text-lg font-bold text-[#112418]">
-                {formatUsdc(data.stats.totalRaisedUsdc)}
+                {formatUsdc(data.stats.totalRaisedUsdc, 2, locale)}
               </dd>
             </div>
             <div className="hw-lcd p-3">
               <dt className="font-mono text-[9px] font-bold uppercase text-[#1f422c]">
-                Active Patrons
+                {dict.creator.patrons}
               </dt>
               <dd className="mt-0.5 font-mono text-lg font-bold text-[#112418]">
                 {data.stats.activePatronsCount ?? data.stats.totalActivePatrons ?? 0}
@@ -184,16 +192,18 @@ export default function CreatorProfilePage() {
             </div>
             <div className="hw-lcd p-3">
               <dt className="font-mono text-[9px] font-bold uppercase text-[#1f422c]">
-                Games &amp; Forks
+                {dict.creator.games}
               </dt>
               <dd className="mt-0.5 font-mono text-lg font-bold text-[#112418]">
                 {data.stats.totalProjects}
               </dd>
             </div>
             <div className="hw-lcd p-3">
-              <dt className="font-mono text-[9px] font-bold uppercase text-[#1f422c]">Playtime</dt>
+              <dt className="font-mono text-[9px] font-bold uppercase text-[#1f422c]">
+                {dict.creator.playtime}
+              </dt>
               <dd className="mt-0.5 font-mono text-lg font-bold text-[#112418]">
-                {formatPlaytime(data.stats.totalVerifiedPlaytimeSeconds)}
+                {formatPlaytime(data.stats.totalVerifiedPlaytimeSeconds, locale)}
               </dd>
             </div>
           </dl>
@@ -222,7 +232,7 @@ export default function CreatorProfilePage() {
         <section className="hw-plate p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-              Edit Profile
+              {dict.creator.editProfile}
             </h2>
             <Link
               href="/dashboard/payouts"
@@ -315,7 +325,7 @@ export default function CreatorProfilePage() {
                 disabled={saving}
                 className="hw-btn-orange min-h-10 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
               >
-                {saving ? "Saving…" : "Save"}
+                {saving ? dict.common.loading : dict.common.save}
               </button>
             </div>
           </form>
@@ -324,14 +334,14 @@ export default function CreatorProfilePage() {
 
       <section className="space-y-4">
         <h2 className="font-mono text-base font-bold uppercase tracking-wider text-[#181a1d]">
-          Portfolio ({data.projects.length})
+          {dict.creator.portfolio} ({data.projects.length})
         </h2>
         {data.projects.length === 0 ? (
           <p className="text-sm text-[#45494f]">No projects published by this creator yet.</p>
         ) : (
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {data.projects.map((p) => (
-              <ProjectCard key={p.id} project={p} />
+              <ProjectCard key={p.id} project={p} locale={locale} />
             ))}
           </div>
         )}

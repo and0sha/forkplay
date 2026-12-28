@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -11,7 +12,8 @@ use crate::installer::{
     validate_entrypoint_for_runtime, verify_installed_game_integrity,
 };
 use crate::state::{
-    now_iso8601, ActiveSessionInfo, DesktopState, NativeRuntime, ProcessTreeGuard, RunningGameEntry,
+    now_iso8601, ActiveSessionInfo, DesktopState, ManagedChild, NativeRuntime, ProcessTreeGuard,
+    RunningGameEntry,
 };
 use crate::telemetry::{
     monitor_child_and_telemetry, start_remote_session, TelemetryEventSink, TelemetryIntervals,
@@ -51,20 +53,246 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-fn populate_safe_env(cmd: &mut Command, slug: &str, runtime: NativeRuntime) {
-    cmd.env_clear();
+fn build_safe_env_map(slug: &str, runtime: NativeRuntime) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
     for key in SAFE_OS_ENV_ALLOWLIST {
         if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
+            map.insert((*key).to_string(), val);
         }
     }
     if runtime == NativeRuntime::Python {
-        cmd.env("PYTHONNOUSERSITE", "1");
-        cmd.env("PYTHONUTF8", "1");
-        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+        map.insert("PYTHONNOUSERSITE".to_string(), "1".to_string());
+        map.insert("PYTHONUTF8".to_string(), "1".to_string());
+        map.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
     }
-    cmd.env("FORKPLAY_PROJECT_SLUG", slug);
-    cmd.env("FORKPLAY_RUNTIME", runtime.as_str());
+    map.insert("FORKPLAY_PROJECT_SLUG".to_string(), slug.to_string());
+    map.insert("FORKPLAY_RUNTIME".to_string(), runtime.as_str().to_string());
+    map
+}
+
+#[cfg(any(not(windows), test))]
+fn populate_safe_env(cmd: &mut Command, slug: &str, runtime: NativeRuntime) {
+    cmd.env_clear();
+    for (key, val) in build_safe_env_map(slug, runtime) {
+        cmd.env(key, val);
+    }
+}
+
+#[cfg(windows)]
+fn append_windows_arg(cmd_line: &mut Vec<u16>, arg: &std::ffi::OsStr) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = arg.encode_wide().collect();
+    let needs_quotes = wide.is_empty()
+        || wide
+            .iter()
+            .any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+    if !needs_quotes {
+        cmd_line.extend_from_slice(&wide);
+        return;
+    }
+
+    cmd_line.push(b'"' as u16);
+    let mut backslashes: usize = 0;
+    for &unit in &wide {
+        if unit == b'\\' as u16 {
+            backslashes += 1;
+        } else if unit == b'"' as u16 {
+            cmd_line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2 + 1));
+            cmd_line.push(b'"' as u16);
+            backslashes = 0;
+        } else {
+            cmd_line.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+            cmd_line.push(unit);
+            backslashes = 0;
+        }
+    }
+    cmd_line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
+    cmd_line.push(b'"' as u16);
+}
+
+#[cfg(windows)]
+fn build_windows_command_line(program: &Path, args: &[String]) -> Vec<u16> {
+    let mut cmd_line = Vec::new();
+    append_windows_arg(&mut cmd_line, program.as_os_str());
+    for arg in args {
+        cmd_line.push(b' ' as u16);
+        append_windows_arg(&mut cmd_line, std::ffi::OsStr::new(arg));
+    }
+    cmd_line.push(0);
+    cmd_line
+}
+
+#[cfg(windows)]
+fn build_windows_env_block(env_map: &BTreeMap<String, String>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut entries: Vec<(&str, &str)> = env_map
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    entries.sort_by_key(|a| a.0.to_ascii_uppercase());
+
+    let mut block = Vec::new();
+    for (k, v) in entries {
+        block.extend(std::ffi::OsStr::new(k).encode_wide());
+        block.push(b'=' as u16);
+        block.extend(std::ffi::OsStr::new(v).encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+#[cfg(windows)]
+fn spawn_with_process_tree_guard(
+    program: &Path,
+    args: &[String],
+    current_dir: &Path,
+    slug: &str,
+    runtime: NativeRuntime,
+) -> Result<(ManagedChild, ProcessTreeGuard), DesktopError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, ResumeThread, TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+        CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    use crate::state::{OwnedWinProcess, WinJobObject};
+
+    let mut app_w: Vec<u16> = program.as_os_str().encode_wide().collect();
+    app_w.push(0);
+    let mut cmd_line = build_windows_command_line(program, args);
+    let env_map = build_safe_env_map(slug, runtime);
+    let env_block = build_windows_env_block(&env_map);
+    let mut dir_w: Vec<u16> = current_dir.as_os_str().encode_wide().collect();
+    dir_w.push(0);
+
+    // SAFETY: STARTUPINFOW and PROCESS_INFORMATION are plain-old-data structs initialized with cb set.
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+    // SAFETY: All pointers reference valid null-terminated UTF-16 buffers for the duration of CreateProcessW.
+    let ok = unsafe {
+        CreateProcessW(
+            app_w.as_ptr(),
+            cmd_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            flags,
+            env_block.as_ptr().cast(),
+            dir_w.as_ptr(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(DesktopError::ProcessError(format!(
+            "Failed to spawn '{slug}': {err}"
+        )));
+    }
+
+    let job = match WinJobObject::new_kill_on_close() {
+        Ok(job) => job,
+        Err(err) => {
+            // SAFETY: Process is suspended; terminate and close handles before returning error.
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            return Err(DesktopError::ProcessError(format!(
+                "Failed to create Windows JobObject: {err}"
+            )));
+        }
+    };
+
+    // SAFETY: pi.hProcess is a valid open process handle in suspended state.
+    if let Err(err) = unsafe { job.assign_process(pi.hProcess) } {
+        // SAFETY: Process is suspended; terminate and close handles before returning error.
+        unsafe {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        return Err(DesktopError::ProcessError(format!(
+            "Failed to assign process to JobObject: {err}"
+        )));
+    }
+
+    // SAFETY: pi.hThread is the suspended main thread handle; JobObject is already assigned.
+    let resume_res = unsafe { ResumeThread(pi.hThread) };
+    // SAFETY: Thread handle is no longer needed after ResumeThread.
+    unsafe {
+        CloseHandle(pi.hThread);
+    }
+    if resume_res == u32::MAX {
+        let err = std::io::Error::last_os_error();
+        job.terminate(1);
+        // SAFETY: Clean up process handle on resume failure.
+        unsafe {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hProcess);
+        }
+        return Err(DesktopError::ProcessError(format!(
+            "Failed to resume suspended process '{slug}': {err}"
+        )));
+    }
+
+    // SAFETY: pi.hProcess is exclusively owned by OwnedWinProcess from this point.
+    let owned_proc = unsafe { OwnedWinProcess::from_raw_handle(pi.hProcess, pi.dwProcessId) };
+    let tree_guard = ProcessTreeGuard::from_win_job(job, pi.dwProcessId);
+    Ok((ManagedChild::Win(owned_proc), tree_guard))
+}
+
+#[cfg(not(windows))]
+fn spawn_with_process_tree_guard(
+    program: &Path,
+    args: &[String],
+    current_dir: &Path,
+    slug: &str,
+    runtime: NativeRuntime,
+) -> Result<(ManagedChild, ProcessTreeGuard), DesktopError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    populate_safe_env(&mut cmd, slug, runtime);
+    cmd.current_dir(current_dir);
+    cmd.kill_on_drop(true);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        // SAFETY: pre_exec runs in the forked child before exec; setpgid(0, 0) is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                extern "C" {
+                    fn setpgid(pid: i32, pgid: i32) -> i32;
+                }
+                if setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| DesktopError::ProcessError(format!("Failed to spawn '{slug}': {e}")))?;
+
+    let tree_guard = ProcessTreeGuard::attach_child(&child).map_err(|e| {
+        DesktopError::ProcessError(format!("Failed to attach process tree guard: {e}"))
+    })?;
+
+    Ok((ManagedChild::Tokio(Box::new(child)), tree_guard))
 }
 
 fn find_executables_in_path(names: &[&str]) -> Vec<PathBuf> {
@@ -224,6 +452,28 @@ pub struct LaunchOptions {
     pub extra_args: Vec<String>,
 }
 
+struct SlotReservationGuard {
+    state: Arc<DesktopState>,
+    slug: String,
+    armed: bool,
+}
+
+impl SlotReservationGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SlotReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut running) = self.state.running_games.try_lock() {
+                running.remove(&self.slug);
+            }
+        }
+    }
+}
+
 pub async fn launch_native_game(
     state: Arc<DesktopState>,
     options: LaunchOptions,
@@ -234,114 +484,23 @@ pub async fn launch_native_game(
     let slug_lock = state.slug_lock(&slug).await;
     let _slug_guard = slug_lock.lock().await;
 
-    {
-        let running = state.running_games.lock().await;
-        if running.contains_key(&slug) {
-            return Err(DesktopError::AlreadyRunning(slug));
-        }
-    }
-
-    let (install_root, api_base_url, auth_token) = {
-        let cfg = state.config.read().await;
-        (
-            cfg.install_root.clone(),
-            cfg.api_base_url.clone(),
-            cfg.auth_token.clone(),
-        )
-    };
-
-    let initial_receipt = read_install_receipt(&install_root, &slug)?;
-    let receipt_args = validate_cli_args(&initial_receipt.args)?;
-    let extra_args = validate_launch_extra_args(&options.extra_args, receipt_args.len())?;
-
-    // Resolve and validate Python 3 binary BEFORE final integrity verification & spawn
-    let resolved_python_bin = if initial_receipt.runtime == NativeRuntime::Python {
-        Some(resolve_python_command().await?)
-    } else {
-        None
-    };
-
-    // Mandatory full-manifest integrity & entrypoint verification immediately before spawn()
-    let (receipt, canonical_dir, canonical_entry) =
-        verify_installed_game_integrity(&install_root, &slug)?;
-    let _ = validate_entrypoint_for_runtime(&receipt.entrypoint, receipt.runtime)?;
-    let final_receipt_args = validate_cli_args(&receipt.args)?;
-    let final_extra_args = validate_launch_extra_args(&extra_args, final_receipt_args.len())?;
-
-    let clean_dir = strip_windows_verbatim_prefix(&canonical_dir);
-    let clean_entry = strip_windows_verbatim_prefix(&canonical_entry);
-
-    let mut merged_args = final_receipt_args;
-    merged_args.extend(final_extra_args);
-
-    let mut cmd = match receipt.runtime {
-        NativeRuntime::Python => {
-            let py_bin = resolved_python_bin.ok_or_else(|| {
-                DesktopError::ProcessError("Resolved Python binary missing".to_string())
-            })?;
-            let mut c = Command::new(py_bin);
-            c.arg("-I");
-            c.arg("-B");
-            c.arg(&clean_entry);
-            c.args(&merged_args);
-            c
-        }
-        NativeRuntime::RustBin | NativeRuntime::CppBin | NativeRuntime::Godot => {
-            let mut c = Command::new(&clean_entry);
-            c.args(&merged_args);
-            c
-        }
-    };
-
-    populate_safe_env(&mut cmd, &slug, receipt.runtime);
-    cmd.current_dir(&clean_dir);
-    cmd.kill_on_drop(true);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::null());
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| DesktopError::ProcessError(format!("Failed to spawn '{slug}': {e}")))?;
-
-    let tree_guard = ProcessTreeGuard::attach_child(&child).map_err(|e| {
-        DesktopError::ProcessError(format!("Failed to attach process tree guard: {e}"))
-    })?;
-    let pid = tree_guard.pid();
-
-    let remote_session = if let Ok(api_base) = Url::parse(api_base_url.trim()) {
-        if let Ok(client) = build_ssrf_safe_client(&api_base) {
-            start_remote_session(&client, &api_base, &slug, auth_token.as_deref())
-                .await
-                .ok()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let info = ActiveSessionInfo {
+    let session_arc = Arc::new(Mutex::new(ActiveSessionInfo {
         slug: slug.clone(),
-        runtime: receipt.runtime,
-        pid,
-        session_id: remote_session.as_ref().and_then(|s| s.session_id.clone()),
+        runtime: NativeRuntime::RustBin,
+        pid: None,
+        session_id: None,
         started_at: now_iso8601(),
         elapsed_seconds: 0,
         heartbeats_sent: 0,
         verified_playtime_seconds: 0,
-    };
-
-    let session_arc = Arc::new(Mutex::new(info.clone()));
-    let tree_arc = Arc::new(Mutex::new(Some(tree_guard)));
+    }));
+    let tree_arc = Arc::new(Mutex::new(None));
     let (stop_tx, stop_rx) = watch::channel(false);
 
+    // Reserve running_games slot BEFORE integrity checks, spawn(), or remote telemetry handshake
     {
         let mut running = state.running_games.lock().await;
         if running.contains_key(&slug) {
-            if let Some(mut g) = tree_arc.lock().await.take() {
-                g.terminate_tree();
-            }
             return Err(DesktopError::AlreadyRunning(slug));
         }
         running.insert(
@@ -354,9 +513,152 @@ pub async fn launch_native_game(
         );
     }
 
+    let mut reservation = SlotReservationGuard {
+        state: state.clone(),
+        slug: slug.clone(),
+        armed: true,
+    };
+
+    let result = launch_reserved_game(
+        state.clone(),
+        &slug,
+        &options,
+        session_arc,
+        tree_arc,
+        stop_rx,
+        sink,
+        intervals,
+    )
+    .await;
+
+    match result {
+        Ok(info) => {
+            reservation.disarm();
+            Ok(info)
+        }
+        Err(err) => {
+            state.running_games.lock().await.remove(&slug);
+            reservation.disarm();
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_reserved_game(
+    state: Arc<DesktopState>,
+    slug: &str,
+    options: &LaunchOptions,
+    session_arc: Arc<Mutex<ActiveSessionInfo>>,
+    tree_arc: Arc<Mutex<Option<ProcessTreeGuard>>>,
+    mut stop_rx: watch::Receiver<bool>,
+    sink: Arc<dyn TelemetryEventSink>,
+    intervals: TelemetryIntervals,
+) -> Result<ActiveSessionInfo, DesktopError> {
+    let (install_root, api_base_url, auth_token) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.install_root.clone(),
+            cfg.api_base_url.clone(),
+            cfg.auth_token.clone(),
+        )
+    };
+
+    let initial_receipt = read_install_receipt(&install_root, slug)?;
+    let receipt_args = validate_cli_args(&initial_receipt.args)?;
+    let extra_args = validate_launch_extra_args(&options.extra_args, receipt_args.len())?;
+
+    // Resolve and validate Python 3 binary BEFORE final integrity verification & spawn
+    let resolved_python_bin = if initial_receipt.runtime == NativeRuntime::Python {
+        Some(resolve_python_command().await?)
+    } else {
+        None
+    };
+
+    // Mandatory full-manifest integrity & entrypoint verification immediately before spawn()
+    let (receipt, canonical_dir, canonical_entry) =
+        verify_installed_game_integrity(&install_root, slug)?;
+    let _ = validate_entrypoint_for_runtime(&receipt.entrypoint, receipt.runtime)?;
+    let final_receipt_args = validate_cli_args(&receipt.args)?;
+    let final_extra_args = validate_launch_extra_args(&extra_args, final_receipt_args.len())?;
+
+    let clean_dir = strip_windows_verbatim_prefix(&canonical_dir);
+    let clean_entry = strip_windows_verbatim_prefix(&canonical_entry);
+
+    let mut merged_args = final_receipt_args;
+    merged_args.extend(final_extra_args);
+
+    let (program, spawn_args) = match receipt.runtime {
+        NativeRuntime::Python => {
+            let py_bin = resolved_python_bin.ok_or_else(|| {
+                DesktopError::ProcessError("Resolved Python binary missing".to_string())
+            })?;
+            let mut full_args = vec![
+                "-I".to_string(),
+                "-B".to_string(),
+                clean_entry.to_string_lossy().into_owned(),
+            ];
+            full_args.extend(merged_args);
+            (py_bin, full_args)
+        }
+        NativeRuntime::RustBin | NativeRuntime::CppBin | NativeRuntime::Godot => {
+            (clean_entry, merged_args)
+        }
+    };
+
+    let (mut child, tree_guard) =
+        spawn_with_process_tree_guard(&program, &spawn_args, &clean_dir, slug, receipt.runtime)?;
+    let pid = tree_guard.pid();
+
+    {
+        *tree_arc.lock().await = Some(tree_guard);
+        let mut sess = session_arc.lock().await;
+        sess.runtime = receipt.runtime;
+        sess.pid = pid;
+        sess.started_at = now_iso8601();
+    }
+
+    if *stop_rx.borrow() {
+        if let Some(mut g) = tree_arc.lock().await.take() {
+            g.terminate_tree();
+        }
+        let _ = child.kill_and_wait().await;
+        return Err(DesktopError::ProjectBlocked(
+            "Launch stopped before startup completed".to_string(),
+        ));
+    }
+
+    let remote_session = if let Ok(api_base) = Url::parse(api_base_url.trim()) {
+        if let Ok(client) = build_ssrf_safe_client(&api_base) {
+            tokio::select! {
+                res = start_remote_session(&client, &api_base, slug, auth_token.as_deref()) => res.ok(),
+                _ = stop_rx.changed() => {
+                    if let Some(mut g) = tree_arc.lock().await.take() {
+                        g.terminate_tree();
+                    }
+                    let _ = child.kill_and_wait().await;
+                    return Err(DesktopError::ProjectBlocked(
+                        "Launch stopped during telemetry session initialization".to_string(),
+                    ));
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let info = {
+        let mut sess = session_arc.lock().await;
+        sess.session_id = remote_session.as_ref().and_then(|s| s.session_id.clone());
+        sess.started_at = now_iso8601();
+        sess.clone()
+    };
+
     tokio::spawn(monitor_child_and_telemetry(
         state,
-        slug,
+        slug.to_string(),
         child,
         session_arc,
         tree_arc,
@@ -399,7 +701,7 @@ mod tests {
     use crate::installer::{
         extract_zip_safe, sha256_file_hex, write_authenticated_install_receipt,
     };
-    use crate::state::{ArchiveType, DesktopConfig, InstallReceipt};
+    use crate::state::{ArchiveType, DesktopConfig, InstallReceipt, ZeroizingToken};
     use crate::telemetry::NoopTelemetrySink;
     use std::fs;
     use tempfile::tempdir;
@@ -515,7 +817,7 @@ mod tests {
             web_base_url: "http://127.0.0.1:1".to_string(),
             api_base_url: "http://127.0.0.1:1".to_string(),
             install_root: install_root.clone(),
-            auth_token: Some("secret-token-must-not-leak".to_string()),
+            auth_token: Some(ZeroizingToken::new("secret-token-must-not-leak")),
         }));
 
         // 1. Launch real squirrel_world/main.py --play-seconds 2 and stop cleanly via JobObject
@@ -574,6 +876,113 @@ mod tests {
         .await
         .expect_err("tampered entrypoint must be rejected");
         assert_eq!(err.code(), "CHECKSUM_MISMATCH");
+        assert!(
+            state.running_games.lock().await.is_empty(),
+            "Failed launch must release the reserved running_games slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn slot_reservation_prevents_concurrent_duplicate_launches_and_releases_on_error() {
+        let tmp = tempdir().expect("tempdir");
+        let install_root = tmp.path().join("games");
+        install_squirrel_locally(&install_root);
+
+        let state = Arc::new(DesktopState::new(DesktopConfig {
+            web_base_url: "http://127.0.0.1:1".to_string(),
+            api_base_url: "http://127.0.0.1:1".to_string(),
+            install_root,
+            auth_token: None,
+        }));
+
+        // 1. Concurrent duplicate launches: exactly one succeeds and the other gets ALREADY_RUNNING
+        let opts1 = LaunchOptions {
+            slug: "eyes-of-a-squirrel".to_string(),
+            extra_args: vec!["--play-seconds".to_string(), "3".to_string()],
+        };
+        let opts2 = opts1.clone();
+        let (res1, res2) = tokio::join!(
+            launch_native_game(
+                state.clone(),
+                opts1,
+                Arc::new(NoopTelemetrySink),
+                TelemetryIntervals::default(),
+            ),
+            launch_native_game(
+                state.clone(),
+                opts2,
+                Arc::new(NoopTelemetrySink),
+                TelemetryIntervals::default(),
+            )
+        );
+        match (res1, res2) {
+            (Ok(_), Err(e)) | (Err(e), Ok(_)) => assert_eq!(e.code(), "ALREADY_RUNNING"),
+            other => panic!("Expected one success and one ALREADY_RUNNING, got {other:?}"),
+        }
+
+        let _ = stop_native_game(&state, "eyes-of-a-squirrel").await;
+        for _ in 0..40 {
+            if state.running_games.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(state.running_games.lock().await.is_empty());
+
+        // 2. Pre-reserved slot blocks a new launch immediately without spawning
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        {
+            let mut running = state.running_games.lock().await;
+            running.insert(
+                "eyes-of-a-squirrel".to_string(),
+                RunningGameEntry {
+                    session: Arc::new(Mutex::new(ActiveSessionInfo {
+                        slug: "eyes-of-a-squirrel".to_string(),
+                        runtime: NativeRuntime::Python,
+                        pid: None,
+                        session_id: None,
+                        started_at: now_iso8601(),
+                        elapsed_seconds: 0,
+                        heartbeats_sent: 0,
+                        verified_playtime_seconds: 0,
+                    })),
+                    stop_tx,
+                    tree_guard: Arc::new(Mutex::new(None)),
+                },
+            );
+        }
+        let dup_err = launch_native_game(
+            state.clone(),
+            LaunchOptions {
+                slug: "eyes-of-a-squirrel".to_string(),
+                extra_args: vec![],
+            },
+            Arc::new(NoopTelemetrySink),
+            TelemetryIntervals::default(),
+        )
+        .await
+        .expect_err("reserved slot must block duplicate launch");
+        assert_eq!(dup_err.code(), "ALREADY_RUNNING");
+        state
+            .running_games
+            .lock()
+            .await
+            .remove("eyes-of-a-squirrel");
+
+        // 3. Error during launch (unknown slug) releases reserved slot cleanly
+        let missing_err = launch_native_game(
+            state.clone(),
+            LaunchOptions {
+                slug: "nonexistent-cartridge".to_string(),
+                extra_args: vec![],
+            },
+            Arc::new(NoopTelemetrySink),
+            TelemetryIntervals::default(),
+        )
+        .await
+        .expect_err("missing slug must fail");
+        assert_eq!(missing_err.code(), "NOT_INSTALLED");
+        assert!(state.running_games.lock().await.is_empty());
     }
 
     #[tokio::test]

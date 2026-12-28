@@ -52,7 +52,7 @@ export async function telegramWalletRoutes(app: FastifyInstance): Promise<void> 
 
     let token: string | undefined;
     if (!caller) {
-      token = createSessionToken(result.user.id);
+      token = createSessionToken(result.user.id, result.user.tokenVersion);
       setSessionCookie(reply, token);
     }
 
@@ -73,10 +73,14 @@ export async function telegramWalletRoutes(app: FastifyInstance): Promise<void> 
   });
 
   app.get("/api/transfers/recipients", async (request) => {
-    const caller = await optionalAuth(request);
+    const caller = await requireAuth(request);
     const query = RecipientSearchQuerySchema.parse(request.query);
-    const recipients = await searchTransferRecipients(query.q, query.limit, caller?.id);
-    return { recipients };
+    const recipients = await searchTransferRecipients(query.q, query.limit, caller.id);
+    return {
+      recipients: recipients.map(
+        ({ tonWalletAddress: _tonWalletAddress, walletAddress: _walletAddress, ...rest }) => rest,
+      ),
+    };
   });
 
   app.post("/api/transfers", async (request, reply) => {

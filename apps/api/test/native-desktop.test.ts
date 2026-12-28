@@ -55,14 +55,27 @@ describe("Milestone 4b — Native Desktop Auth, Bundle Streaming & Telemetry", (
     });
     expect(loginRes.statusCode).toBe(200);
     const setCookieHeader = loginRes.headers["set-cookie"];
-    const cookieVal = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
-    expect(cookieVal).toContain("forkplay_session=");
-    const sessionCookie = cookieVal!.split(";")[0]!;
+    const cookiesList = Array.isArray(setCookieHeader)
+      ? setCookieHeader
+      : setCookieHeader
+        ? [setCookieHeader]
+        : [];
+    const sessionCookieRaw = cookiesList.find((c) => c.startsWith("forkplay_session="));
+    const csrfCookieRaw = cookiesList.find((c) => c.startsWith("forkplay_csrf="));
+    expect(sessionCookieRaw).toBeTruthy();
+    expect(csrfCookieRaw).toBeTruthy();
+    const sessionCookie = sessionCookieRaw!.split(";")[0]!;
+    const csrfCookie = csrfCookieRaw!.split(";")[0]!;
+    const csrfToken = csrfCookie.slice("forkplay_csrf=".length);
 
     const dtRes = await app.inject({
       method: "POST",
       url: "/api/auth/desktop-token",
-      headers: { cookie: sessionCookie },
+      headers: {
+        cookie: `${sessionCookie}; ${csrfCookie}`,
+        "x-csrf-token": csrfToken,
+        origin: "http://localhost:3000",
+      },
     });
     expect(dtRes.statusCode).toBe(200);
     const dtJson = dtRes.json() as {

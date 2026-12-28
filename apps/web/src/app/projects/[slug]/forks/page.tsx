@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Bot, Check, Copy, FileText, GitFork, PlusCircle, Terminal, Trophy } from "lucide-react";
 import { useAccount, usePublicClient, useWriteContract } from "wagmi";
 import {
@@ -33,6 +33,7 @@ function ProjectForksInner() {
 
   const { user, contracts, openAuthModal } = useAuth();
   const { locale, dict } = useT();
+  const tabBaseId = useId();
   const { address: walletAddress, chainId } = useAccount();
   const publicClient = usePublicClient();
   const { writeContractAsync } = useWriteContract();
@@ -155,9 +156,13 @@ function ProjectForksInner() {
   }, [graph]);
 
   async function copyText(key: string, text: string) {
-    await navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 2000);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 2000);
+    } catch {
+      setError("Clipboard copy failed; select and copy manually.");
+    }
   }
 
   async function handleRefreshDiff() {
@@ -324,9 +329,11 @@ function ProjectForksInner() {
 
         <div role="tablist" aria-label="Fork hub views" className="flex flex-wrap gap-2">
           <button
+            id={`${tabBaseId}-tab-dag`}
             type="button"
             role="tab"
             aria-selected={tab === "dag"}
+            aria-controls={`${tabBaseId}-panel-dag`}
             data-active={tab === "dag" ? "true" : undefined}
             onClick={() => setTab("dag")}
             className={cn(
@@ -338,9 +345,11 @@ function ProjectForksInner() {
             {dict.forks.forkGraph}
           </button>
           <button
+            id={`${tabBaseId}-tab-agent`}
             type="button"
             role="tab"
             aria-selected={tab === "agent"}
+            aria-controls={`${tabBaseId}-panel-agent`}
             data-active={tab === "agent" ? "true" : undefined}
             onClick={() => setTab("agent")}
             className={cn(
@@ -352,9 +361,11 @@ function ProjectForksInner() {
             {dict.forks.agentPack}
           </button>
           <button
+            id={`${tabBaseId}-tab-register`}
             type="button"
             role="tab"
             aria-selected={tab === "register"}
+            aria-controls={`${tabBaseId}-panel-register`}
             data-active={tab === "register" ? "true" : undefined}
             onClick={() => setTab("register")}
             className={cn(
@@ -369,7 +380,12 @@ function ProjectForksInner() {
       </div>
 
       {tab === "dag" && graph ? (
-        <section className="space-y-4">
+        <section
+          id={`${tabBaseId}-panel-dag`}
+          role="tabpanel"
+          aria-labelledby={`${tabBaseId}-tab-dag`}
+          className="space-y-4"
+        >
           <ForkDagGraph graph={graph} />
           <div className="grid gap-3 sm:grid-cols-3">
             {graph.nodes.map((n) => (
@@ -427,7 +443,12 @@ function ProjectForksInner() {
       ) : null}
 
       {tab === "agent" && agentContext ? (
-        <section className="grid gap-6 lg:grid-cols-2">
+        <section
+          id={`${tabBaseId}-panel-agent`}
+          role="tabpanel"
+          aria-labelledby={`${tabBaseId}-tab-agent`}
+          className="grid gap-6 lg:grid-cols-2"
+        >
           <div className="min-w-0 space-y-5">
             <div className="hw-plate p-5">
               <div className="flex items-center justify-between gap-2">
@@ -510,7 +531,7 @@ function ProjectForksInner() {
                         {b.githubIssueOwner}/{b.githubIssueRepo}#{b.githubIssueNumber} — {b.title}
                       </Link>
                       <span className="shrink-0 font-mono font-bold text-[#0b6b49]">
-                        {formatUsdc(b.totalEscrowedUsdc)}
+                        {formatUsdc(b.totalEscrowedUsdc, 2, locale)}
                       </span>
                     </li>
                   ))}
@@ -561,7 +582,12 @@ function ProjectForksInner() {
       ) : null}
 
       {tab === "register" ? (
-        <section className="hw-plate p-6">
+        <section
+          id={`${tabBaseId}-panel-register`}
+          role="tabpanel"
+          aria-labelledby={`${tabBaseId}-tab-register`}
+          className="hw-plate p-6"
+        >
           <h2 className="text-lg font-bold text-[#181a1d]">
             Register Compliant Fork of {detail.project.title}
           </h2>

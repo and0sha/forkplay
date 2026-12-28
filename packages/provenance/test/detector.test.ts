@@ -8,6 +8,7 @@ import {
   fingerprintCodebase,
   MAX_TOKENS_PER_FILE,
   simhashHammingDistance,
+  stripComments,
   type SourceFileInput,
 } from "../src/detector.js";
 
@@ -323,5 +324,152 @@ describe("Winnowing + SimHash + Jaccard Provenance Detector", () => {
     expect(simhash).toMatch(/^[0-9a-f]{16}$/);
     expect(MAX_TOKENS_PER_FILE).toBeGreaterThan(0);
     expect(elapsedMs).toBeLessThan(2000);
+  });
+});
+
+describe("Extension-Aware Comment Stripping (MED-19)", () => {
+  it("preserves i--, #private, and #[derive(...)] in TypeScript, JavaScript, Rust, and default mode", () => {
+    const tsSource = `
+      class Counter {
+        #private = 10;
+        // decrement loop comment
+        run(): number {
+          let total = this.#private;
+          for (let i = 5; i > 0; i--) { total += i; } /* block */
+          return total;
+        }
+      }
+    `;
+    const strippedTs = stripComments(tsSource, "src/counter.ts");
+    expect(strippedTs).toContain("#private = 10;");
+    expect(strippedTs).toContain("this.#private;");
+    expect(strippedTs).toContain("for (let i = 5; i > 0; i--) { total += i; }");
+    expect(strippedTs).not.toContain("decrement loop comment");
+    expect(strippedTs).not.toContain("block");
+
+    // 1-arg default behaves safely like JS/C-style
+    const strippedDefault = stripComments(tsSource);
+    expect(strippedDefault).toContain("#private = 10;");
+    expect(strippedDefault).toContain("i--) { total += i; }");
+
+    const rustSource = `
+      #[derive(Debug, Clone)]
+      pub struct Player<'a> {
+        pub name: &'a str,
+      }
+      // rust line comment
+      /* rust block comment */
+      pub fn dec(mut x: i32) -> i32 { x -= 1; /* -- */ x }
+    `;
+    const strippedRust = stripComments(rustSource, "src/player.rs");
+    expect(strippedRust).toContain("#[derive(Debug, Clone)]");
+    expect(strippedRust).toContain("pub struct Player<'a>");
+    expect(strippedRust).toContain("&'a str");
+    expect(strippedRust).not.toContain("rust line comment");
+    expect(strippedRust).not.toContain("rust block comment");
+  });
+
+  it("strips # comments only in Python, Shell, YAML, Ruby, TOML, and GDScript while preserving strings", () => {
+    const pySource = [
+      "# Python header comment",
+      "ratio = 10 // 3  # inline comment",
+      'msg = "# keep inside string"',
+    ].join("\n");
+    const strippedPy = stripComments(pySource, "scripts/train.py");
+    expect(strippedPy).not.toContain("Python header comment");
+    expect(strippedPy).not.toContain("inline comment");
+    expect(strippedPy).toContain("ratio = 10 // 3");
+    expect(strippedPy).toContain('"# keep inside string"');
+
+    for (const filePath of [
+      "run.sh",
+      "deploy.bash",
+      "init.zsh",
+      "config.yml",
+      "config.yaml",
+      "rakefile.rb",
+      "Cargo.toml",
+    ]) {
+      const stripped = stripComments("key = 1 # strip me\nurl = https://example.com", filePath);
+      expect(stripped, `Expected # stripped for ${filePath}`).not.toContain("strip me");
+      expect(stripped, `Expected https:// preserved for ${filePath}`).toContain(
+        "https://example.com",
+      );
+    }
+
+    const gdSource = [
+      "# gdscript hash comment",
+      "// c-style comment",
+      "var speed = 10 /* inline block */",
+    ].join("\n");
+    const strippedGd = stripComments(gdSource, "player.gd");
+    expect(strippedGd).not.toContain("gdscript hash comment");
+    expect(strippedGd).not.toContain("c-style comment");
+    expect(strippedGd).not.toContain("inline block");
+    expect(strippedGd).toContain("var speed = 10");
+  });
+
+  it("strips -- comments in SQL, Lua, and Haskell while preserving strings", () => {
+    const luaSource = [
+      "-- lua comment",
+      'local s = "-- keep literal"',
+      "local x = 42 -- trailing comment",
+    ].join("\n");
+    const strippedLua = stripComments(luaSource, "scripts/ai.lua");
+    expect(strippedLua).not.toContain("lua comment");
+    expect(strippedLua).not.toContain("trailing comment");
+    expect(strippedLua).toContain('"-- keep literal"');
+    expect(strippedLua).toContain("local x = 42");
+
+    const sqlSource = [
+      "-- sql comment",
+      "/* block sql */",
+      "SELECT '-- keep' FROM users WHERE id = 1; -- end",
+    ].join("\n");
+    const strippedSql = stripComments(sqlSource, "migrations/001.sql");
+    expect(strippedSql).not.toContain("sql comment");
+    expect(strippedSql).not.toContain("block sql");
+    expect(strippedSql).not.toContain("end");
+    expect(strippedSql).toContain("'-- keep'");
+
+    const hsSource = "-- haskell comment\ninc x = x + 1 -- inline";
+    const strippedHs = stripComments(hsSource, "Main.hs");
+    expect(strippedHs).not.toContain("haskell comment");
+    expect(strippedHs).not.toContain("inline");
+    expect(strippedHs).toContain("inc x = x + 1");
+  });
+
+  it("passes filePath through fingerprinting so i-- and #private contribute to TS codebase fingerprints", () => {
+    const fpDec = fingerprintCodebase([
+      {
+        path: "src/loop.ts",
+        content: `
+          export class Engine {
+            #private = 100;
+            tick(): number {
+              let sum = this.#private;
+              for (let i = 10; i > 0; i--) { sum += i * 2; }
+              return sum;
+            }
+          }
+        `,
+      },
+    ]);
+    const fpInc = fingerprintCodebase([
+      {
+        path: "src/loop.ts",
+        content: `
+          export class Engine {
+            #other = 100;
+            tick(): number {
+              let sum = this.#other;
+              for (let i = 0; i < 10; i++) { sum += i * 3; }
+              return sum;
+            }
+          }
+        `,
+      },
+    ]);
+    expect(fpDec.simhash64).not.toBe(fpInc.simhash64);
   });
 });

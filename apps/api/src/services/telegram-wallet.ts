@@ -53,6 +53,43 @@ const TON_PROOF_MAX_SKEW_SECONDS = 900;
 const TELEGRAM_INIT_DATA_MAX_AGE_SECONDS = 900;
 const WALLET_PAY_WEBHOOK_MAX_SKEW_SECONDS = 300;
 const TON_CHAIN_SENTINEL_ID = -1;
+const MAX_INIT_DATA_REPLAY_CACHE = 50_000;
+
+// Standard TON Wallet v1-v5 code hashes (hex, lowercase)
+const STANDARD_TON_WALLET_CODE_HASHES = new Set<string>([
+  "a0cfc2c48aee16a271f2cfc0b7382d81756cecb1017d077faaab3bb602f6868c", // v1R1
+  "d4902fcc9fad74698fa8e353220a68da0dcf72e32bcb2eb9ee04217c17d3062c", // v1R2
+  "587cc789eff1c84f46ec3797e45fc809a14ff5ae24f1e0c7a6a99cc9dc9061ff", // v1R3
+  "5c9a5e68c108e18721a07c42f9956bfb39ad77ec6d624b60c576ec88eee65329", // v2R1
+  "fe9530d3243853083ef2ef0b4c2908c0abf6fa1c31ea243aacaa5bf8c7d753f1", // v2R2
+  "b61041a58a7980b946e8fb9e198e3c904d24799ffa36574ea4251c41a566f581", // v3R1
+  "84dafa449f98a6987789ba232358072bc0f76dc4524002a5d0918b9a75d2d599", // v3R2
+  "64dd54805522c5be8a9db59cea0105ccf0d08786ca79beb8cb79e880a8d7322d", // v4R1
+  "feb5ff6820e2ff0d9483e7e0d62c817d846789fb4ae580c878866d959dabd5c0", // v4R2
+  "f3d7ca53493deedac28b381986a849403cbac3d2c584779af081065af0ac4b93", // v5Beta
+  "20834b7b72b112147e1b2fb457b84e74d1a30f04f737d4f62a668e9552d2b72f", // v5R1
+]);
+
+const usedTelegramInitDataHashes = new Map<string, number>();
+
+function safeAsciiDigestEqual(
+  providedRaw: string,
+  expectedAscii: string,
+  format: "hex" | "base64",
+): boolean {
+  const provided = providedRaw.trim();
+  if (!provided) return false;
+  if (format === "hex") {
+    if (!/^[a-fA-F0-9]+$/.test(provided)) return false;
+  } else {
+    if (!/^[A-Za-z0-9+/=_-]+$/.test(provided)) return false;
+  }
+  const normalized = format === "hex" ? provided.toLowerCase() : provided;
+  const bufA = Buffer.from(normalized, "utf8");
+  const bufB = Buffer.from(expectedAscii, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
 
 // Canonical TON mainnet USDT Jetton Master (Tether USDt on TON)
 const TON_USDT_JETTON_MASTER = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
@@ -199,10 +236,35 @@ async function fetchPublicKeyFromTonApi(tonAddress: string): Promise<Buffer | nu
       headers,
       signal: AbortSignal.timeout(5000),
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { public_key?: string };
-    if (data.public_key && /^[a-fA-F0-9]{64}$/.test(data.public_key)) {
-      return Buffer.from(data.public_key, "hex");
+    if (res.ok) {
+      const data = (await res.json()) as { public_key?: string };
+      if (data.public_key && /^[a-fA-F0-9]{64}$/.test(data.public_key)) {
+        return Buffer.from(data.public_key, "hex");
+      }
+    }
+    const methodRes = await fetch(
+      `${apiUrl}/v2/blockchain/accounts/${encodeURIComponent(tonAddress)}/methods/get_public_key`,
+      { headers, signal: AbortSignal.timeout(5000) },
+    );
+    if (methodRes.ok) {
+      const methodData = (await methodRes.json()) as {
+        decoded?: { public_key?: string | number | bigint };
+        stack?: Array<{ type?: string; num?: string }>;
+      };
+      const rawKey =
+        methodData.decoded?.public_key ??
+        methodData.stack?.find((s) => s.type === "num" && s.num)?.num;
+      if (rawKey !== undefined && rawKey !== null) {
+        const hex =
+          typeof rawKey === "string" && rawKey.startsWith("0x")
+            ? rawKey.slice(2).padStart(64, "0")
+            : /^[a-fA-F0-9]{64}$/.test(String(rawKey))
+              ? String(rawKey)
+              : BigInt(rawKey).toString(16).padStart(64, "0");
+        if (/^[a-fA-F0-9]{64}$/.test(hex)) {
+          return Buffer.from(hex, "hex");
+        }
+      }
     }
   } catch {
     return null;
@@ -326,8 +388,16 @@ export async function verifyTonConnectProof(input: {
     );
   }
 
-  // (e) Extract Ed25519 public key from StateInit (or verified TON_API_URL fallback)
-  let pubkeyBuf = extractEd25519PubkeyFromStateInitData(stateInit.data, publicKey);
+  // (e) Extract Ed25519 public key ONLY for allowlisted standard wallet v1-v5 code hashes;
+  // otherwise require verified live TonAPI get_public_key / publickey resolution.
+  const codeHashHex = stateInit.code ? stateInit.code.hash().toString("hex").toLowerCase() : null;
+  const isStandardWalletCode = Boolean(
+    codeHashHex && STANDARD_TON_WALLET_CODE_HASHES.has(codeHashHex),
+  );
+
+  let pubkeyBuf: Buffer | null = isStandardWalletCode
+    ? extractEd25519PubkeyFromStateInitData(stateInit.data, publicKey)
+    : null;
   if (!pubkeyBuf) {
     const apiPubkey = await fetchPublicKeyFromTonApi(parsedAddress.toRawString());
     if (apiPubkey) {
@@ -346,7 +416,9 @@ export async function verifyTonConnectProof(input: {
     throw new AppError(
       401,
       ApiErrorCode.INVALID_SIGNATURE,
-      "Unable to extract Ed25519 public key from walletStateInit",
+      isStandardWalletCode
+        ? "Unable to extract Ed25519 public key from walletStateInit"
+        : "Unsupported TON wallet contract code hash and live TonAPI public key unavailable",
     );
   }
 
@@ -391,6 +463,7 @@ export function verifyTelegramWebAppInitData(initData: string): {
   telegramUserId: string;
   telegramUsername: string | null;
   displayName: string;
+  initDataHash: string;
 } {
   const botToken = env.TELEGRAM_BOT_TOKEN.trim();
   if (!botToken) {
@@ -449,6 +522,22 @@ export function verifyTelegramWebAppInitData(initData: string): {
     );
   }
 
+  // Enforce 15-min replay guard so initData cannot be replayed after logout
+  const nowMs = Date.now();
+  for (const [cachedHash, expiresAtMs] of usedTelegramInitDataHashes.entries()) {
+    if (expiresAtMs <= nowMs) {
+      usedTelegramInitDataHashes.delete(cachedHash);
+    }
+  }
+  const normalizedHash = hashHex.toLowerCase();
+  if (usedTelegramInitDataHashes.has(normalizedHash)) {
+    throw new AppError(
+      401,
+      ApiErrorCode.INVALID_SIGNATURE,
+      "Telegram WebApp initData has already been used",
+    );
+  }
+
   let parsedUser: {
     id?: number | string;
     username?: string;
@@ -465,13 +554,25 @@ export function verifyTelegramWebAppInitData(initData: string): {
     throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Telegram initData user.id is missing");
   }
 
+  if (usedTelegramInitDataHashes.size >= MAX_INIT_DATA_REPLAY_CACHE) {
+    const oldestKey = usedTelegramInitDataHashes.keys().next().value;
+    if (oldestKey) usedTelegramInitDataHashes.delete(oldestKey);
+  }
+  usedTelegramInitDataHashes.set(
+    normalizedHash,
+    Math.min(
+      nowMs + TELEGRAM_INIT_DATA_MAX_AGE_SECONDS * 1000,
+      (authDate + TELEGRAM_INIT_DATA_MAX_AGE_SECONDS) * 1000,
+    ),
+  );
+
   const telegramUserId = String(parsedUser.id);
   const telegramUsername = normalizeTelegramUsername(parsedUser.username);
   const fullName = [parsedUser.first_name, parsedUser.last_name].filter(Boolean).join(" ").trim();
   const displayName =
     fullName || (telegramUsername ? `@${telegramUsername}` : `TG-${telegramUserId}`);
 
-  return { telegramUserId, telegramUsername, displayName };
+  return { telegramUserId, telegramUsername, displayName, initDataHash: normalizedHash };
 }
 
 export function deriveDemoTonAddress(seedKey: string): string {
@@ -493,6 +594,7 @@ export async function connectTelegramWallet(params: {
   let verifiedTelegramUsername: string | null = null;
   let verifiedTonAddress: string | null = null;
   let suggestedDisplayName: string | null = null;
+  let webAppInitDataHash: string | null = null;
 
   if (body.mode === "ton_connect") {
     const { canonicalAddress } = await verifyTonConnectProof({
@@ -509,6 +611,7 @@ export async function connectTelegramWallet(params: {
     const tg = verifyTelegramWebAppInitData(body.initData);
     verifiedTelegramUserId = tg.telegramUserId;
     verifiedTelegramUsername = tg.telegramUsername;
+    webAppInitDataHash = tg.initDataHash;
     // Never accept unverified tonAddress without ton_proof (prevents account takeover)
     verifiedTonAddress = null;
     suggestedDisplayName = tg.displayName;
@@ -536,6 +639,36 @@ export async function connectTelegramWallet(params: {
   }
 
   return db.transaction(async (tx) => {
+    if (webAppInitDataHash) {
+      await tx
+        .delete(processedWebhookDeliveries)
+        .where(
+          and(
+            eq(processedWebhookDeliveries.eventName, "TELEGRAM_WEBAPP_INIT_DATA"),
+            lt(
+              processedWebhookDeliveries.createdAt,
+              new Date(Date.now() - (TELEGRAM_INIT_DATA_MAX_AGE_SECONDS + 60) * 1000),
+            ),
+          ),
+        );
+      const replayInserted = await tx
+        .insert(processedWebhookDeliveries)
+        .values({
+          deliveryId: `tg_webapp:${webAppInitDataHash}`,
+          eventName: "TELEGRAM_WEBAPP_INIT_DATA",
+        })
+        .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
+        .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
+
+      if (replayInserted.length === 0) {
+        throw new AppError(
+          401,
+          ApiErrorCode.INVALID_SIGNATURE,
+          "Telegram WebApp initData has already been used",
+        );
+      }
+    }
+
     const findUserByTon = async (tonAddr: string, excludeUserId?: string) => {
       const variants = tonAddressVariants(tonAddr);
       const cond = excludeUserId
@@ -713,6 +846,18 @@ export async function connectTelegramWallet(params: {
 }
 
 export async function disconnectTelegramWallet(userId: string): Promise<typeof users.$inferSelect> {
+  const [existing] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!existing) {
+    throw new AppError(404, ApiErrorCode.NOT_FOUND, "User not found");
+  }
+  if (!existing.walletAddress && !existing.githubId) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      "Cannot disconnect Telegram wallet when it is your only authentication method; link an EVM wallet or GitHub account first",
+    );
+  }
+
   const [updated] = await db
     .update(users)
     .set({
@@ -1997,12 +2142,8 @@ export async function handleWalletPayWebhook(params: {
   const expectedHex = createHmac("sha256", apiKey).update(signingPayload).digest("hex");
 
   const sig = params.signatureHeader.trim();
-  const matchesBase64 =
-    sig.length === expectedBase64.length &&
-    timingSafeEqual(Buffer.from(sig, "utf8"), Buffer.from(expectedBase64, "utf8"));
-  const matchesHex =
-    sig.length === expectedHex.length &&
-    timingSafeEqual(Buffer.from(sig.toLowerCase(), "utf8"), Buffer.from(expectedHex, "utf8"));
+  const matchesBase64 = safeAsciiDigestEqual(sig, expectedBase64, "base64");
+  const matchesHex = safeAsciiDigestEqual(sig, expectedHex, "hex");
 
   if (!matchesBase64 && !matchesHex) {
     throw new AppError(401, ApiErrorCode.INVALID_SIGNATURE, "Invalid Walletpay-Signature");
@@ -2020,21 +2161,24 @@ export async function handleWalletPayWebhook(params: {
       payload?: { id?: string | number; externalId?: string; status?: string };
     };
 
-    const eventId = record.eventId ? String(record.eventId) : null;
-    if (eventId) {
-      const inserted = await db
-        .insert(processedWebhookDeliveries)
-        .values({
-          deliveryId: `wpay:${eventId}`,
-          eventName: record.type ?? "WALLET_PAY",
-        })
-        .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
-        .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
+    const rawEventId =
+      record.eventId !== undefined && record.eventId !== null ? String(record.eventId).trim() : "";
+    const deliveryId = rawEventId
+      ? `wpay:${rawEventId}`.slice(0, 128)
+      : `wpay:sha256:${createHash("sha256").update(JSON.stringify(record)).digest("hex")}`;
 
-      if (inserted.length === 0) {
-        hadDuplicate = true;
-        continue;
-      }
+    const inserted = await db
+      .insert(processedWebhookDeliveries)
+      .values({
+        deliveryId,
+        eventName: record.type ?? "WALLET_PAY",
+      })
+      .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
+      .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
+
+    if (inserted.length === 0) {
+      hadDuplicate = true;
+      continue;
     }
 
     if (record.type === "ORDER_PAID" && record.payload) {
@@ -2137,12 +2281,8 @@ export async function handleTributeWebhook(params: {
   const expectedBase64 = createHmac("sha256", apiKey).update(params.rawBody).digest("base64");
   const sig = params.signatureHeader.trim();
 
-  const matchesHex =
-    sig.length === expectedHex.length &&
-    timingSafeEqual(Buffer.from(sig.toLowerCase(), "utf8"), Buffer.from(expectedHex, "utf8"));
-  const matchesBase64 =
-    sig.length === expectedBase64.length &&
-    timingSafeEqual(Buffer.from(sig, "utf8"), Buffer.from(expectedBase64, "utf8"));
+  const matchesHex = safeAsciiDigestEqual(sig, expectedHex, "hex");
+  const matchesBase64 = safeAsciiDigestEqual(sig, expectedBase64, "base64");
 
   if (!matchesHex && !matchesBase64) {
     throw new AppError(401, ApiErrorCode.INVALID_SIGNATURE, "Invalid trbt-signature");

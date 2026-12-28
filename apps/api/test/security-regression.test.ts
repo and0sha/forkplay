@@ -605,13 +605,25 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
     });
     const tierId = tierRes.json().tier.id as string;
 
+    // CRIT-07: Non-PUBLIC (DRAFT) projects reject patron access requests
+    const draftAccessReqRes = await app.inject({
+      method: "POST",
+      url: `/api/projects/${slug}/patron-access-requests`,
+      headers: { authorization: `Bearer ${alice.token}` },
+      payload: { githubUsername: "sol-whale" },
+    });
+    expect(draftAccessReqRes.statusCode).toBe(403);
+
+    // Publish project (still githubRepoVerified=false), then bob subscribes
+    await db.update(projects).set({ discoveryStatus: "PUBLIC" }).where(eq(projects.slug, slug));
+
     const subPayId = await createAndCompleteCheckout({
       token: bob.token,
       slug,
       kind: "SUBSCRIPTION",
       tierId,
     });
-    await app.inject({
+    const subRes = await app.inject({
       method: "POST",
       url: `/api/projects/${slug}/subscribe`,
       headers: { authorization: `Bearer ${bob.token}` },
@@ -621,18 +633,7 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
         externalPaymentId: subPayId,
       },
     });
-
-    // CRIT-07: Non-PUBLIC (DRAFT) projects reject patron access requests
-    const draftAccessReqRes = await app.inject({
-      method: "POST",
-      url: `/api/projects/${slug}/patron-access-requests`,
-      headers: { authorization: `Bearer ${bob.token}` },
-      payload: { githubUsername: "sol-whale" },
-    });
-    expect(draftAccessReqRes.statusCode).toBe(403);
-
-    // Publish project (still githubRepoVerified=false)
-    await db.update(projects).set({ discoveryStatus: "PUBLIC" }).where(eq(projects.slug, slug));
+    expect(subRes.statusCode).toBe(201);
 
     const accessReqRes = await app.inject({
       method: "POST",
@@ -862,6 +863,7 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
       },
     });
     const projectId = projRes.json().project.id as string;
+    await db.update(projects).set({ discoveryStatus: "PUBLIC" }).where(eq(projects.id, projectId));
 
     const tierRes = await app.inject({
       method: "POST",
@@ -876,12 +878,13 @@ describe("ForkPlay Security & Concurrency Regression Suite", () => {
       kind: "SUBSCRIPTION",
       tierId,
     });
-    await app.inject({
+    const subRes = await app.inject({
       method: "POST",
       url: `/api/projects/${slug}/subscribe`,
       headers: { authorization: `Bearer ${bob.token}` },
       payload: { tierId, paymentRail: "FIAT_ADAPTER", externalPaymentId: subPayId },
     });
+    expect(subRes.statusCode).toBe(201);
 
     const propRes = await app.inject({
       method: "POST",

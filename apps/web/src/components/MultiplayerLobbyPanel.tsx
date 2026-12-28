@@ -217,12 +217,14 @@ export function MultiplayerLobbyPanel({
               required
               minLength={2}
               maxLength={80}
+              aria-label="Room name"
               value={roomName}
               onChange={(e) => setRoomName(e.target.value)}
               placeholder="Room name"
               className="hw-input min-h-8 px-2.5 text-xs"
             />
             <select
+              aria-label="Transport mode"
               value={mode}
               onChange={(e) => setMode(e.target.value as MultiplayerRoomMode)}
               className="hw-input min-h-8 px-2.5 font-mono text-xs"
@@ -237,6 +239,7 @@ export function MultiplayerLobbyPanel({
               type="number"
               min={2}
               max={16}
+              aria-label="Max players"
               value={maxPlayers}
               onChange={(e) => setMaxPlayers(e.target.value)}
               placeholder="Max players"
@@ -244,6 +247,7 @@ export function MultiplayerLobbyPanel({
             />
             <input
               type="password"
+              aria-label="Room password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Password (optional)"
@@ -308,6 +312,7 @@ export function MultiplayerLobbyPanel({
                   {room.hasPassword ? (
                     <input
                       type="password"
+                      aria-label={`Password for ${room.name}`}
                       value={joinPasswords[room.roomCode] ?? ""}
                       onChange={(e) =>
                         setJoinPasswords((prev) => ({ ...prev, [room.roomCode]: e.target.value }))

@@ -2,54 +2,91 @@
 
 ## 1. Threat Model & Mitigations
 
-ForkPlay handles on-chain USDC patronage, crowdfunded bounty escrows, executable game downloads, GitHub webhooks, and user telemetry. Below are the core security invariants built into the architecture.
+ForkPlay handles on-chain USDC patronage, crowdfunded bounty escrows, sandboxed browser games, native desktop downloads, GitHub webhooks, AI/ML search workers, and user telemetry. Below are the security invariants enforced across all layers.
 
-### 1.1 Smart Contract Pull Pattern & Gas Bounds (`RevenueSplitDAG.sol`)
+### 1.1 Smart Contracts, Custody & Operational Separation (`packages/contracts`)
 
-- **Threat:** Denial-of-Service (DoS) or gas-limit exhaustion if a malicious recipient contract reverts on `transfer()`, or if a fork chain grows arbitrarily deep.
-- **Mitigation:**
+- **Pull Pattern & Bounded Gas (`RevenueSplitDAG.sol`):**
   - Fork depth is strictly bounded to `MAX_DEPTH = 8`.
-  - Flattened split tables are precomputed at `registerProject()` time, coalescing duplicate payout addresses and assigning integer remainder bps to index `0` (`sum(bps) == 10_000`).
-  - `routePayment()` credits pull-based `claimable[account][token]` balances without pushing external ERC-20 transfers in loops.
-  - `withdraw(token)` zeroes `claimable[msg.sender][token]` **before** `SafeERC20.safeTransfer`, guarded by OpenZeppelin `ReentrancyGuard`.
-  - `registerProject()` prevents front-running/squatting by requiring `msg.sender == payout || authorizedRegistrars[msg.sender] || msg.sender == owner()`.
+  - Split tables (`getInternalSplits`, `getEffectiveNode`) are resolved dynamically along the ancestor chain in `O(MAX_DEPTH)` without unbounded descendant recursion, coalescing duplicate payout addresses and enforcing `MIN_DIRECT_PARENT_BPS` so multi-hop forks cannot zero out the direct parent's share.
+  - `routePayment()` credits pull-based `claimable[account][token]` balances without pushing external ERC-20 transfers in loops; `withdraw(token)` zeroes balances **before** `SafeERC20.safeTransfer` under `ReentrancyGuard`.
+  - `registerProject()` requires `msg.sender == payout || authorizedRegistrars[msg.sender] || msg.sender == owner()`. Only `node.payout` may call `updatePayoutAddress()`.
+  - Reducing `arbitrationTimelockSeconds` requires waiting the active timelock period; `_executeAttach()` clears `pendingAttachments[childId]`; `sweepExcess()` recovers stray ERC-20 transfers without touching `accountedBalances`.
+- **Patronage Vault (`PatronageVault.sol`):**
+  - Enforces `MIN_SUBSCRIPTION_AMOUNT` (`1 USDC`) and `MAX_BILLING_PERIOD` (`365 days`), supports on-chain `TierConfig` pricing/duration enforcement and EIP-712 `subscribeWithSig` quotes, and includes `sweepExcess()` for accidental non-USDC tokens.
+- **Bounty Escrow (`BountyEscrow.sol`):**
+  - Uses EIP-712 domain separation (`"ForkPlayBountyEscrow"`, `"1"`, `chainId`, `verifyingContract`) and signs `(bountyId, recipientsHash, prNumber, nonce, sigExpiry)`.
+  - `createBountyWithSig()` requires `msg.sender == creator` to prevent front-running.
+  - `claimBountyWithSig()` requires `!usedNonces[nonce]`, `block.timestamp <= sigExpiry`, and `block.timestamp <= b.deadline`.
+  - `challengeBountyClaim()` remains callable even when paused and requires contributor stake + `challengeBondUsdc`; `ownerCancelPendingClaim()` prevents deadlock of disputed escrows.
+  - PR claims on the API verify an EIP-191 signature over `ForkPlayBountyPR:${bountyId}:${prNumber}:${prAuthorWallet.toLowerCase()}` via `viem.verifyMessage`.
+- **Listing & Curation Stakes (`ListingAndCurationStake.sol`):**
+  - `postListingBond()` verifies authorization via `splitDag` payout ownership, `authorizedLockers`, or `owner()`.
+  - `requestUnstakeCuration()` immediately revokes active referral eligibility when unbonding starts; `slashCuration()` credits `withdrawableRefunds` via pull pattern so blacklisted addresses cannot brick slashing.
+- **Governance & Signer Isolation (`Deploy.s.sol`):**
+  - Production deployments support `GOVERNANCE_TIMELOCK_ADDRESS` (`Ownable2Step` ownership transfer across all 4 contracts) and separate operational signer keys (`REGISTRAR_PRIVATE_KEY`, `LOCKER_PRIVATE_KEY`, `ORACLE_PRIVATE_KEY`) so the API does not need contract `owner()` keys in memory.
 
-### 1.2 EIP-712 Bounty Payout & EIP-191 PR Ownership (`BountyEscrow.sol`)
+### 1.2 Sandbox Origin Isolation, Web Security Headers & CSRF
 
-- **Threat:** Signature replay across bounties/chains, claim-vs-refund race conditions after deadlines, or hijacking another developer's PR payout.
-- **Mitigation:**
-  - `BountyEscrow` uses EIP-712 domain separation (`"ForkPlayBountyEscrow"`, `"1"`, `chainId`, `verifyingContract`) and signs `(bountyId, recipientsHash, prNumber, nonce, sigExpiry)` where `recipientsHash = keccak256(abi.encode(recipients, bps))`.
-  - `claimBountyWithSig()` requires `!usedNonces[nonce]`, `block.timestamp <= sigExpiry`, and `block.timestamp <= b.deadline` (preventing post-deadline race conditions against contributor `refund()`).
-  - PR claims on the API verify an EIP-191 signature over the canonical string `ForkPlayBountyPR:${bountyId}:${prNumber}:${prAuthorWallet.toLowerCase()}` via `viem.verifyMessage`.
+- **Cross-Origin Sandbox Isolation (`apps/api/src/routes/sandbox.ts`, `apps/web/next.config.ts`):**
+  - Next.js excludes `/api/sandbox/*` from its same-origin `/api/*` proxy rewrite and issues a 307 redirect to the isolated `SANDBOX_PUBLIC_URL` origin.
+  - `/api/sandbox/:slug/index.html` and `/assets/*` emit `Content-Security-Policy: sandbox allow-scripts ...` (plus `allow-pointer-lock` only when enabled; never `allow-same-origin`, `allow-popups`, `allow-top-navigation`, or `allow-forms`).
+  - Sandbox routes never honor ambient `forkplay_session` cookies; non-`PUBLIC` draft previews require a short-lived HMAC-SHA256 `previewToken` scoped to `{ projectId, slug, sub, exp }`.
+  - Non-sandbox API responses set `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` and `X-Content-Type-Options: nosniff`.
+- **Next.js Security Headers & CSRF Protection (`apps/web/next.config.ts`, `apps/api/src/app.ts`):**
+  - Next.js disables `X-Powered-By` (`poweredByHeader: false`) and sets `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy`.
+  - Cookie-authenticated state-changing API requests (`POST`/`PUT`/`PATCH`/`DELETE`) enforce `Sec-Fetch-Site`, `Origin`/`Referer` allowlist validation, and double-submit `X-CSRF-Token` comparison against the `forkplay_csrf` cookie using constant-time `timingSafeEqual`.
+- **Multiplayer Transport Consent & Auth (`apps/api/src/services/multiplayer-relay.ts`, `PlaySandboxModal.tsx`):**
+  - WebSocket connections authenticate via first-frame `{ type: "AUTH", token }` or `Sec-WebSocket-Protocol` (`forkplay-v1` / `forkplay-token.<token>`), never via `?token=` URL query parameters.
+  - Joining or hosting a room from inside the sandbox iframe requires explicit host-UI confirmation and lineage verification, and P2P WebRTC is opt-in (defaulting to server-relayed `WS_RELAY` to avoid STUN IP disclosure).
 
-### 1.3 SSRF Prevention & Binary Distribution Hygiene (`packages/provenance/src/link-safety.ts`)
+### 1.3 Authentication, Token Scoping, Revocation & Proxy Trust
 
-- **Threat:** Server-Side Request Forgery (SSRF) via user-configured notification `WEBHOOK` URLs, or distribution of malicious executables disguised as game builds.
-- **Mitigation:**
-  - Link-safety validation rejects non-HTTP(S) schemes (`javascript:`, `data:`, `file:`) and private, loopback, or link-local IP ranges/hostnames (`127.0.0.1`, `localhost`, `10.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `::1`).
-  - Release assets are classified into trust tiers (`TRUSTED_OFFICIAL`, `COMMUNITY_VERIFIED`, `UNVERIFIED_WARNING`, `BLOCKED`) against curated hosting allowlists, flag dangerous binary extensions (`.exe`, `.msi`, `.bat`, `.cmd`, `.ps1`, `.scr`, `.vbs`), and enforce SHA-256 checksums for `BUILD_BINARY` assets.
+- **Safe-by-Default Flags (`apps/api/src/config/env.ts`):**
+  - `ENABLE_DEV_AUTH`, `ENABLE_WEBHOOK_SIMULATOR`, `AUTO_SEED`, and `TRUST_PROXY` all default to `false`.
+  - In `NODE_ENV=production`, `validateProductionEnv()` refuses startup if `CHAIN_ID === 31337`, contract addresses are unconfigured, default Anvil keys or dev secrets are present, `GITHUB_TOKEN` is missing, or dev shortcuts are enabled.
+- **Token Scoping & Revocation (`apps/api/src/services/auth/session.ts`):**
+  - Tokens with `scope: "desktop"` are restricted strictly to desktop endpoints (`GET /api/auth/me`, `POST /api/telemetry/sessions/*`, `GET /api/releases/:assetId/access`, `GET /api/projects/:slug/native-*`) and cannot access general API routes or mint new tokens.
+  - Session and desktop tokens embed `ver: user.tokenVersion`; logout and revocation increment `users.tokenVersion`, immediately invalidating all previously issued tokens.
+  - OAuth `state` and SIWE cookie `nonce` comparisons use SHA-256 constant-time `timingSafeEqual`.
 
-### 1.4 GitHub Webhook HMAC Verification & Simulator Gating
+### 1.4 ForkPlay Desktop Hardening (`apps/desktop/src-tauri`)
 
-- **Threat:** Forged `pull_request` merge payloads triggering unauthorized `BountyEscrow` payouts.
-- **Mitigation:**
-  - `POST /api/webhooks/github` verifies `X-Hub-Signature-256` against `GITHUB_WEBHOOK_SECRET` using constant-time `crypto.timingSafeEqual` over the raw request body.
-  - The local demo simulator (`POST /api/webhooks/github/simulate`) is disabled by default unless `ENABLE_WEBHOOK_SIMULATOR=true`, and `POST /api/auth/dev-login` is blocked whenever `NODE_ENV=production` or `ENABLE_DEV_AUTH !== 'true'`.
+- **WebView & IPC Confinement:**
+  - `withGlobalTauri` is disabled (`false`), `ui/` scripts and styles are externalized without `'unsafe-inline'`, and `on_navigation` blocks navigation away from `web_base_url` or into `/api/sandbox/*` and `/api/uploads/*`.
+  - `api_base_url` is fixed at startup (`set_desktop_auth` cannot override it), `auth_token` uses `Zeroizing` memory wiping and is redacted in `Debug` output, and commands verify the calling window's origin and prompt for native OS user confirmation before installing or launching native games.
+- **Supply-Chain, SSRF, ZIP-Bomb & Integrity Verification:**
+  - `install_native_game` requires a valid UUID `asset_id` and fetches authoritative URL, SHA-256, and trust tier from `api_base_url/api/releases/{asset_id}/access` (client-supplied `downloadUrl`/`expectedSha256`/`trustTier` are ignored).
+  - HTTP requests use a custom `SsrfSafeDnsResolver` pinning validated non-private IPv4/IPv6 addresses with redirects disabled.
+  - Archive extraction enforces byte, file-count, single-file, compression-ratio, path-depth, case-collision, and runtime extension allowlist limits.
+  - All extracted files are recorded in an app-private HMAC-SHA256 install receipt and verified under a per-slug mutex before launch; child processes are bound to a Windows Job Object (`CREATE_SUSPENDED`) or Unix process group (`setpgid`).
 
-### 1.5 Gated Asset Authorization & Auto-Freeze
+### 1.5 `@forkplay/mcp` Agent Security (`packages/mcp`)
 
-- **Threat:** Unauthenticated scraping of patron-only dev builds or continued distribution of reported malware.
-- **Mitigation:**
-  - Public project endpoints omit gated release URLs unless the caller is authenticated as the creator, a moderator, or an active `Subscription` patron.
-  - `GET /api/releases/:assetId/access` enforces active subscription checks and immediately returns `403` when a project's `discoveryStatus` is `FROZEN` or `BANNED`.
-  - Reaching `>= 3` unique open `malware_reports` (or `1` moderator report) atomically freezes the project (`FROZEN`) and alerts the creator.
+- **Fixed Origin & Workspace Confinement:**
+  - All 6 MCP tools omit `apiBaseUrl` and `privateKey` from their input schemas; `ForkPlayMcpServer` locks `apiBaseUrl` at initialization and reads signing keys solely from `FORKPLAY_PRIVATE_KEY` (or `--key-file` / `--token-file` in CLI, never `--key`/`--token` argv).
+  - Local file reads/uploads resolve paths with `fs.realpath` + `fs.lstat` (rejecting symlinks and paths outside `workspaceRoot`), and `authenticateWithPrivateKey()` derives SIWE `domain` and `uri` strictly from the configured `apiBaseUrl` with validated nonces.
+  - Stdio JSON-RPC enforces a 1 MB line limit, bounded concurrency, strict notification suppression, API request timeouts, and `wx` exclusive file writes unless `--force` is passed.
 
-### 1.6 Anti-Sybil Playtime Telemetry & Spam Prevention
+### 1.6 Payments, Webhooks, Provenance, Paywall & AI/ML Isolation
 
-- **Threat:** Bot farms inflating playtime metrics or flooding the catalog with AI-generated clones.
-- **Mitigation:**
-  - Telemetry heartbeats clamp elapsed intervals to `[0, 120]` seconds, detect sub-10s polling, `> 12h` continuous sessions, and `> 3` concurrent sessions per `ipHash`, and reject unverified sessions (`sybilScore >= 0.6`).
-  - Public discovery requires a slashable USDC `ListingBond` or a `Vouch` from a verified creator/curator, while Winnowing/SimHash provenance scanning flags unattributed clones (`SUSPECTED_PARASITE`).
+- **Payments & Indexer (`apps/api`):**
+  - Checkout sessions bind `buyerId` and `curatorRefId` and execute `consumePayment()` inside the DB transaction; Stripe uses the live REST adapter when `STRIPE_SECRET_KEY` is configured and enforces timestamp freshness (`<= 300s`), currency, amount, and idempotency.
+  - `TELEGRAM_WALLET_PAY` verifies strictly against `transfer.externalOrderId` via Wallet Pay API; TON/USDT transfers verify via `/v2/events/{txHash}` with canonical hashes, `stateInit.code` allowlists, and replay protection; `INDEXER_CONFIRMATIONS` is enforced on non-local chains alongside `subscription_payments` and `pg_advisory_xact_lock` deployer TX serialization.
+- **GitHub Webhooks & Repository Verification:**
+  - `POST /api/webhooks/github` requires `X-GitHub-Delivery`, verifies `X-Hub-Signature-256` with `timingSafeEqual`, requires `conclusion === "success"` on `check_suite`, and checks `pr.user.login` against the submitter's verified `githubLogin`.
+  - GitHub collaborator grants/revocations require `githubRepoVerified === true` and `PUBLIC` discovery status.
+- **Gated Assets, Malware Scanning & Provenance:**
+  - `GET /api/uploads/files/*`, `/api/releases/:assetId/access`, `/native-manifest`, and `/native-bundle` fail closed on unscanned, quarantined (`FROZEN`/`BANNED`/`SUSPECTED_PARASITE`), or unauthorized `GATED` assets (`Cache-Control: private, no-store`).
+  - `MalwareScanner` validates trailing ZIP EOCD headers, rejects unsupported compression/symlinks, enforces strict SVG sanitization, and fails closed when ClamAV or VirusTotal is configured and unreachable.
+  - `scanProjectProvenance()` checks non-ancestor references with `{ hasUpstream: false }` (blocking self-fork parasite bypasses), uses extension-aware comment stripping and per-file Winnowing sampling, and protects public `/fork-diff` endpoints against `DRAFT` leaks and cache stampedes.
+- **AI/ML Worker & Vector Search:**
+  - Python `neural_embedder.py` runs under a minimal environment variable allowlist (no database, session, GitHub, Stripe, or blockchain private keys), bounded RPC line/queue/timeout limits, `defusedxml`/depth/vertex caps, `x-goog-api-key` header auth for Gemini, and model-scoped `pgvector` HNSW queries.
+
+### 1.7 Anti-Sybil Telemetry & Discovery Hygiene
+
+- Telemetry heartbeats bind sessions to `session.userId`, enforce `TRUST_PROXY=false` by default with HMAC-hashed `ipHash`, clamp elapsed intervals to `[0, 120]` seconds, reject `< 10s` polling, `> 12h` sessions, and `> 3` concurrent sessions per IP hash, and gate auto-freeze malware reports to active project patrons or mature accounts.
+- Public discovery requires a slashable USDC `ListingBond` or verified `Vouch` and centralizes `PUBLIC` visibility filtering across catalog, lineage, creator analytics, and fork endpoints.
 
 ---
 
@@ -57,14 +94,21 @@ ForkPlay handles on-chain USDC patronage, crowdfunded bounty escrows, executable
 
 Before deploying ForkPlay to any public or production environment:
 
-1. **Replace all default secrets and keys** from `.env.example` (`DEPLOYER_PRIVATE_KEY`, `ORACLE_PRIVATE_KEY`, `SESSION_SECRET`, `GITHUB_WEBHOOK_SECRET`).
-2. **Disable development shortcuts:** Set `NODE_ENV=production`, `ENABLE_DEV_AUTH=false`, `ENABLE_WEBHOOK_SIMULATOR=false`, and `AUTO_SEED=false`.
-3. **Rotate & isolate `ORACLE_PRIVATE_KEY`:** Keep the bounty oracle signer key in a dedicated secret manager (KMS/HSM) separate from deployment keys.
-4. **Audit smart contracts:** ForkPlay contracts have not been independently audited for mainnet value; conduct a formal third-party audit before deploying outside testnets/local chains.
+1. **Replace all default secrets and keys** from `.env.example` (`DEPLOYER_PRIVATE_KEY`, `ORACLE_PRIVATE_KEY`, `SESSION_SECRET`, `GITHUB_WEBHOOK_SECRET`, `REDIS_PASSWORD`).
+2. **Isolate governance & operational keys:** Set `GOVERNANCE_TIMELOCK_ADDRESS` so `Deploy.s.sol` transfers contract `owner()` via `Ownable2Step`, and provision dedicated `REGISTRAR_PRIVATE_KEY`, `LOCKER_PRIVATE_KEY`, and `ORACLE_PRIVATE_KEY` signers in KMS/HSM.
+3. **Separate the sandbox origin:** Configure `SANDBOX_PUBLIC_URL` and `NEXT_PUBLIC_SANDBOX_URL` on a distinct origin/domain from `WEB_PUBLIC_URL` so untrusted game HTML never shares cookies or origin privileges with the main web app.
+4. **Enforce production flags:** Set `NODE_ENV=production`, `ENABLE_DEV_AUTH=false`, `ENABLE_WEBHOOK_SIMULATOR=false`, `AUTO_SEED=false`, configure `TRUST_PROXY` accurately for your ingress topology, and set `INDEXER_CONFIRMATIONS >= 3`.
+5. **Audit smart contracts:** ForkPlay contracts have not been independently audited for mainnet value; conduct a formal third-party audit before deploying outside testnets/local chains.
 
 ---
 
-## 3. Responsible Disclosure
+## 3. CI & Supply-Chain Controls
+
+- `.github/workflows/ci.yml` restricts default token scope via `permissions: { contents: read }`, pins all GitHub Actions to 40-character commit SHAs, pins Docker test services (`pgvector/pgvector:pg16`, `redis:7-alpine`) by manifest digest, and executes workspace lint/typecheck/build, `pnpm audit --prod --audit-level=high`, Foundry contract tests, Rust `cargo fmt`/`clippy`/`test`, Python ML & headless game checks, `pgvector` Drizzle migrations, and Playwright full-stack E2E tests.
+
+---
+
+## 4. Responsible Disclosure
 
 If you discover a security vulnerability in ForkPlay:
 

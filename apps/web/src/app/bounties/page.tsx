@@ -13,10 +13,12 @@ import {
 import { api, type BountyListItem, type ProjectListItem } from "@/lib/api";
 import { cn, formatRelativeDate, formatUsdc, getBountyStatusMeta } from "@/lib/utils";
 import { DialogModal } from "@/components/DialogModal";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
 export default function BountiesPage() {
   const { user, contracts, openAuthModal, refreshChainBalances } = useAuth();
+  const { locale, dict } = useT();
   const { address: walletAddress } = useAccount();
   const publicClient = usePublicClient();
   const { writeContractAsync } = useWriteContract();
@@ -175,7 +177,7 @@ export default function BountiesPage() {
         <div>
           <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
             <Trophy className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
-            <span>Bounties</span>
+            <span>{dict.bounties.title}</span>
           </h1>
           <p className="mt-1 text-sm text-[#45494f]">
             Pool USDC rewards on GitHub issues. Merged pull requests settle through a verified
@@ -195,7 +197,7 @@ export default function BountiesPage() {
           className="hw-btn-orange inline-flex min-h-10 items-center gap-2 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase tracking-wider"
         >
           <PlusCircle className="h-4 w-4" aria-hidden="true" />
-          New Bounty
+          {dict.bounties.newBounty}
         </button>
       </div>
 
@@ -212,7 +214,7 @@ export default function BountiesPage() {
                 statusFilter === st && "border-[#b83600] text-[#b83600]",
               )}
             >
-              {st ? st.replaceAll("_", " ") : "All Bounties"}
+              {st ? st.replaceAll("_", " ") : dict.bounties.allBounties}
             </button>
           ),
         )}
@@ -257,7 +259,7 @@ export default function BountiesPage() {
                       {st.label}
                     </span>
                     <span className="hw-lcd px-3 py-1 font-mono text-base font-bold text-[#112418]">
-                      {formatUsdc(bounty.totalEscrowedUsdc)} USDC
+                      {formatUsdc(bounty.totalEscrowedUsdc, 2, locale)} USDC
                     </span>
                   </div>
 
@@ -279,7 +281,9 @@ export default function BountiesPage() {
                     </div>
                     <div className="flex items-center gap-1 text-[11px]">
                       <CalendarClock className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
-                      <span>Deadline: {formatRelativeDate(bounty.deadline)}</span>
+                      <span>
+                        {dict.bounties.deadline}: {formatRelativeDate(bounty.deadline, locale)}
+                      </span>
                     </div>
                   </div>
                   <Link
@@ -287,7 +291,7 @@ export default function BountiesPage() {
                     className="hw-btn-dark inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-[11px] font-bold uppercase"
                   >
                     <GitPullRequest className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
-                    Open
+                    {dict.common.open}
                   </Link>
                 </div>
               </article>

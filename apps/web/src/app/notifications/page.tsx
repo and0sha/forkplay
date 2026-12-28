@@ -5,10 +5,12 @@ import { Bell, Check, Mail, Send, Wallet, Webhook } from "lucide-react";
 import type { NotificationChannel } from "@forkplay/shared";
 import { api, type NotificationChannelConfigItem, type NotificationItem } from "@/lib/api";
 import { cn, formatNotificationType, formatRelativeDate } from "@/lib/utils";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
 export default function NotificationsPage() {
   const { user, openAuthModal, refreshNotifications } = useAuth();
+  const { locale, dict } = useT();
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [configs, setConfigs] = useState<NotificationChannelConfigItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -86,7 +88,7 @@ export default function NotificationsPage() {
       <div className="hw-plate p-5">
         <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
           <Bell className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
-          <span>Notifications</span>
+          <span>{dict.notifications.title}</span>
         </h1>
         <p className="mt-1 text-sm text-[#45494f]">
           Forks, bounties, new pledges, and release updates.
@@ -135,7 +137,7 @@ export default function NotificationsPage() {
           <div className="grid gap-6 lg:grid-cols-3">
             <section className="min-w-0 space-y-3 lg:col-span-2">
               <h2 className="font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-                Inbox ({items.length})
+                {dict.notifications.inbox} ({items.length})
               </h2>
               {loading ? (
                 <div className="hw-plate h-48 animate-pulse" />
@@ -157,7 +159,7 @@ export default function NotificationsPage() {
                               {formatNotificationType(item.type)}
                             </span>
                             <span className="font-mono text-[#45494f]">
-                              {formatRelativeDate(item.createdAt)}
+                              {formatRelativeDate(item.createdAt, locale)}
                             </span>
                           </div>
                           <h3 className="font-bold text-[#181a1d]">{item.title}</h3>
@@ -171,10 +173,12 @@ export default function NotificationsPage() {
                             className="hw-btn-orange inline-flex items-center gap-1 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
                           >
                             <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                            Mark Read
+                            {dict.notifications.markRead}
                           </button>
                         ) : (
-                          <span className="font-mono text-xs text-[#4e5258]">READ</span>
+                          <span className="font-mono text-xs text-[#4e5258]">
+                            {dict.notifications.read}
+                          </span>
                         )}
                       </div>
                     </li>
@@ -186,7 +190,7 @@ export default function NotificationsPage() {
             <aside className="min-w-0 space-y-5">
               <section className="hw-plate p-5">
                 <h2 className="font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-                  Delivery Channels
+                  {dict.notifications.channels}
                 </h2>
                 <form onSubmit={handleSaveChannel} className="mt-3 space-y-3">
                   <div>
@@ -257,7 +261,7 @@ export default function NotificationsPage() {
                     disabled={savingConfig}
                     className="hw-btn-orange min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
                   >
-                    {savingConfig ? "Saving…" : "Save"}
+                    {savingConfig ? dict.common.loading : dict.common.save}
                   </button>
                 </form>
 
@@ -285,7 +289,7 @@ export default function NotificationsPage() {
                               : "font-mono text-[#4e5258]"
                           }
                         >
-                          {c.enabled ? "ACTIVE" : "PAUSED"}
+                          {c.enabled ? dict.notifications.active : dict.notifications.paused}
                         </span>
                       </li>
                     ))}

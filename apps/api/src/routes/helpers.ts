@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import {
   ApiErrorCode,
   buildFlattenedSplitsFromChain,
@@ -11,6 +11,8 @@ import {
   creatorProfiles,
   db,
   forkEdges,
+  projectMedia,
+  projectSandboxBuilds,
   projects,
   splitConfigs,
   splitRecipients,
@@ -18,6 +20,69 @@ import {
   type DbExecutor,
 } from "../db/index.js";
 import { AppError } from "../utils/errors.js";
+
+export function isProjectVisibleToCaller(
+  project: Pick<typeof projects.$inferSelect, "discoveryStatus" | "creatorId">,
+  caller: Pick<typeof users.$inferSelect, "id" | "isModerator"> | null,
+): boolean {
+  if (project.discoveryStatus === "PUBLIC") {
+    return true;
+  }
+  return Boolean(caller && (caller.id === project.creatorId || caller.isModerator));
+}
+
+export function assertProjectVisibleToCaller(
+  project: Pick<typeof projects.$inferSelect, "discoveryStatus" | "creatorId" | "slug">,
+  caller: Pick<typeof users.$inferSelect, "id" | "isModerator"> | null,
+): void {
+  if (!isProjectVisibleToCaller(project, caller)) {
+    throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${project.slug}" not found`);
+  }
+}
+
+export async function loadProjectCardMetaMap(
+  projectIds: string[],
+): Promise<Map<string, { coverMediaUrl: string | null; hasSandbox: boolean }>> {
+  const result = new Map<string, { coverMediaUrl: string | null; hasSandbox: boolean }>();
+  if (projectIds.length === 0) {
+    return result;
+  }
+
+  const uniqueIds = Array.from(new Set(projectIds));
+  const [coverRows, sandboxRows] = await Promise.all([
+    db
+      .select({
+        projectId: projectMedia.projectId,
+        url: projectMedia.url,
+      })
+      .from(projectMedia)
+      .where(and(inArray(projectMedia.projectId, uniqueIds), eq(projectMedia.kind, "COVER")))
+      .orderBy(asc(projectMedia.sortOrder), asc(projectMedia.createdAt)),
+    db
+      .select({
+        projectId: projectSandboxBuilds.projectId,
+      })
+      .from(projectSandboxBuilds)
+      .where(inArray(projectSandboxBuilds.projectId, uniqueIds)),
+  ]);
+
+  const coverByProject = new Map<string, string>();
+  for (const row of coverRows) {
+    if (!coverByProject.has(row.projectId)) {
+      coverByProject.set(row.projectId, row.url);
+    }
+  }
+  const sandboxSet = new Set(sandboxRows.map((r) => r.projectId));
+
+  for (const id of uniqueIds) {
+    result.set(id, {
+      coverMediaUrl: coverByProject.get(id) ?? null,
+      hasSandbox: sandboxSet.has(id),
+    });
+  }
+
+  return result;
+}
 
 export async function getProjectBySlugOrThrow(slug: string) {
   const [project] = await db.select().from(projects).where(eq(projects.slug, slug)).limit(1);
@@ -248,12 +313,28 @@ export async function recomputeDescendantSplits(
   executor: DbExecutor,
   parentProjectId: string,
 ): Promise<number> {
-  const allEdges = await executor.select().from(forkEdges);
   const childrenByParent = new Map<string, Array<typeof forkEdges.$inferSelect>>();
-  for (const edge of allEdges) {
-    const arr = childrenByParent.get(edge.parentProjectId) ?? [];
-    arr.push(edge);
-    childrenByParent.set(edge.parentProjectId, arr);
+  let frontier: string[] = [parentProjectId];
+  const discoveredProjects = new Set<string>([parentProjectId]);
+
+  for (let depth = 0; depth <= MAX_DAG_DEPTH + 4 && frontier.length > 0; depth += 1) {
+    const levelEdges = await executor
+      .select()
+      .from(forkEdges)
+      .where(inArray(forkEdges.parentProjectId, frontier));
+    if (levelEdges.length === 0) break;
+
+    const nextFrontier: string[] = [];
+    for (const edge of levelEdges) {
+      const arr = childrenByParent.get(edge.parentProjectId) ?? [];
+      arr.push(edge);
+      childrenByParent.set(edge.parentProjectId, arr);
+      if (!discoveredProjects.has(edge.childProjectId)) {
+        discoveredProjects.add(edge.childProjectId);
+        nextFrontier.push(edge.childProjectId);
+      }
+    }
+    frontier = nextFrontier;
   }
 
   const queue: string[] = [parentProjectId];

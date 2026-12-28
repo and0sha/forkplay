@@ -22,10 +22,12 @@ import {
   shortenAddress,
 } from "@/lib/utils";
 import { DialogModal } from "@/components/DialogModal";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
 export default function CurationsPage() {
   const { user, contracts, openAuthModal, refreshChainBalances } = useAuth();
+  const { locale, dict } = useT();
   const { address: walletAddress } = useAccount();
   const publicClient = usePublicClient();
   const { writeContractAsync } = useWriteContract();
@@ -281,7 +283,7 @@ export default function CurationsPage() {
         <div>
           <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
             <Sparkles className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
-            <span>Curations</span>
+            <span>{dict.curations.title}</span>
           </h1>
           <p className="mt-1 text-sm text-[#45494f]">
             Back standout games with a refundable USDC stake (min 5 USDC) and earn 1–2% on referred
@@ -301,7 +303,7 @@ export default function CurationsPage() {
           className="hw-btn-orange inline-flex min-h-10 items-center gap-2 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase tracking-wider"
         >
           <PlusCircle className="h-4 w-4" aria-hidden="true" />
-          New List
+          {dict.curations.newList}
         </button>
       </div>
 
@@ -379,7 +381,7 @@ export default function CurationsPage() {
                 disabled={vouchBusy}
                 className="hw-btn-dark min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
               >
-                {vouchBusy ? "Vouching…" : "Vouch"}
+                {vouchBusy ? dict.common.loading : dict.curations.vouch}
               </button>
             </div>
           </form>
@@ -423,7 +425,7 @@ export default function CurationsPage() {
                       className="hw-btn-orange inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
                     >
                       <PlusCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                      Add Pick
+                      {dict.curations.addPick}
                     </button>
                   ) : null}
                 </div>
@@ -449,10 +451,11 @@ export default function CurationsPage() {
                           <div>
                             <div className="flex items-center justify-between gap-2 text-xs">
                               <span className="rounded border border-[#78a68a] bg-[#d4e8da] px-2 py-0.5 font-mono font-bold text-[#114429]">
-                                {formatUsdc(entry.stakeAmountUsdc)} staked
+                                {formatUsdc(entry.stakeAmountUsdc, 2, locale)}{" "}
+                                {dict.curations.staked}
                               </span>
                               <span className="font-mono font-bold text-[#b83600]">
-                                {formatBps(entry.curatorSplitBps)} referral
+                                {formatBps(entry.curatorSplitBps)} {dict.curations.referral}
                               </span>
                             </div>
                             <h3 className="mt-2 font-bold text-[#181a1d]">

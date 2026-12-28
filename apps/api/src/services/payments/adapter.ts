@@ -3,6 +3,8 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import {
   ApiErrorCode,
   formatBaseUnitsToUsdc,
+  parseUsdcToBaseUnits,
+  previewPaymentBreakdown,
   previewPaymentBreakdownUsdc,
   type FlattenedSplitEntry,
   type PaymentRail,
@@ -11,6 +13,7 @@ import {
 import { env } from "../../config/env.js";
 import {
   checkoutSessions,
+  creatorProfiles,
   db,
   splitLedgerEntries,
   splitRecipients,
@@ -785,6 +788,8 @@ export async function recordSplitLedgerEntries(
     curatorAddress?: string | null;
     curatorUserId?: string | null;
     curatorBps?: number;
+    protocolFeeBaseUnits?: bigint | string | number | null;
+    protocolFeeBps?: number | null;
     txHash?: string | null;
   },
 ): Promise<Array<{ recipientAddress: string; role: SplitRole; amountUsdc: string }>> {
@@ -824,27 +829,61 @@ export async function recordSplitLedgerEntries(
     ];
   }
 
-  const breakdown = previewPaymentBreakdownUsdc({
-    flattenedSplits,
-    amountUsdc: params.amountUsdc,
-    curator: params.curatorAddress ?? null,
-    curatorBps: params.curatorBps ?? 0,
-    protocolFeeBps: env.PROTOCOL_FEE_BPS,
-    protocolTreasury: env.PROTOCOL_TREASURY_ADDRESS || null,
-  });
+  const totalBaseUnits = parseUsdcToBaseUnits(params.amountUsdc);
+  const explicitFeeBaseUnits =
+    params.protocolFeeBaseUnits !== undefined && params.protocolFeeBaseUnits !== null
+      ? BigInt(params.protocolFeeBaseUnits)
+      : null;
+
+  if (explicitFeeBaseUnits !== null && totalBaseUnits <= explicitFeeBaseUnits) {
+    return [];
+  }
+
+  const breakdown =
+    explicitFeeBaseUnits !== null
+      ? previewPaymentBreakdown({
+          flattenedSplits,
+          amountBaseUnits: totalBaseUnits - explicitFeeBaseUnits,
+          curator: params.curatorAddress ?? null,
+          curatorBps: params.curatorBps ?? 0,
+          protocolFeeBps: 0,
+          protocolTreasury: null,
+        })
+      : previewPaymentBreakdownUsdc({
+          flattenedSplits,
+          amountUsdc: params.amountUsdc,
+          curator: params.curatorAddress ?? null,
+          curatorBps: params.curatorBps ?? 0,
+          protocolFeeBps: params.protocolFeeBps ?? env.PROTOCOL_FEE_BPS,
+          protocolTreasury: env.PROTOCOL_TREASURY_ADDRESS || null,
+        });
 
   const addresses = Array.from(
     new Set(breakdown.entries.map((entry) => entry.recipient.toLowerCase())),
   );
-  const matchingUsers =
+  const [matchingUsers, matchingProfiles] =
     addresses.length > 0
-      ? await executor
-          .select({ id: users.id, walletAddress: users.walletAddress })
-          .from(users)
-          .where(inArray(users.walletAddress, addresses))
-      : [];
+      ? await Promise.all([
+          executor
+            .select({ id: users.id, walletAddress: users.walletAddress })
+            .from(users)
+            .where(inArray(users.walletAddress, addresses)),
+          executor
+            .select({
+              userId: creatorProfiles.userId,
+              payoutAddress: creatorProfiles.payoutAddress,
+            })
+            .from(creatorProfiles)
+            .where(inArray(creatorProfiles.payoutAddress, addresses)),
+        ])
+      : [[], []];
 
   const userIdByWallet = new Map<string, string>();
+  for (const p of matchingProfiles) {
+    if (p.payoutAddress) {
+      userIdByWallet.set(p.payoutAddress.toLowerCase(), p.userId);
+    }
+  }
   for (const u of matchingUsers) {
     if (u.walletAddress) {
       userIdByWallet.set(u.walletAddress.toLowerCase(), u.id);

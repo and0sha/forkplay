@@ -8,9 +8,11 @@ import { bountyEscrowAbi, revenueSplitDagAbi } from "@forkplay/shared";
 import { api, type PayoutHistoryEntry, type UserSubscriptionItem } from "@/lib/api";
 import { formatRelativeDate, formatUsdc, shortenAddress } from "@/lib/utils";
 import { CreatorAnalyticsSection } from "@/components/CreatorAnalyticsSection";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
 export default function PayoutsDashboardPage() {
+  const { locale, dict } = useT();
   const {
     user,
     contracts,
@@ -142,7 +144,7 @@ export default function PayoutsDashboardPage() {
         <div>
           <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
             <Coins className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
-            <span>Payouts</span>
+            <span>{dict.payouts.title}</span>
           </h1>
           <p className="mt-1 text-sm text-[#45494f]">
             Withdraw accrued royalties and bounty payouts, manage subscriptions, and view history.
@@ -155,7 +157,7 @@ export default function PayoutsDashboardPage() {
             className="hw-btn-yellow inline-flex min-h-10 items-center gap-2 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase"
           >
             <Send className="h-3.5 w-3.5" aria-hidden="true" />
-            Wallet
+            {dict.wallet.title}
           </Link>
           <button
             type="button"
@@ -166,7 +168,7 @@ export default function PayoutsDashboardPage() {
             className="hw-btn-pill inline-flex min-h-10 items-center gap-2 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase"
           >
             <RefreshCw className="h-4 w-4" aria-hidden="true" />
-            Refresh
+            {dict.common.refresh}
           </button>
         </div>
       </div>
@@ -174,7 +176,7 @@ export default function PayoutsDashboardPage() {
       {!user && !connectedWallet ? (
         <div className="hw-plate flex flex-wrap items-center justify-between gap-4 p-6">
           <div className="space-y-1">
-            <h2 className="text-base font-bold text-[#181a1d]">Sign in for payouts</h2>
+            <h2 className="text-base font-bold text-[#181a1d]">{dict.payouts.signInPrompt}</h2>
             <p className="text-sm text-[#45494f]">
               Connect your wallet to claim USDC, view subscriptions, and check history.
             </p>
@@ -217,7 +219,7 @@ export default function PayoutsDashboardPage() {
                 CLAIMABLE ROYALTIES
               </div>
               <div className="mt-1 font-mono text-3xl font-bold text-[#112418]">
-                {formatUsdc(claimableUsdc)}
+                {formatUsdc(claimableUsdc, 2, locale)}
               </div>
               <div className="mt-1 font-mono text-xs text-[#1f422c]">
                 Wallet: {activeAddress ? shortenAddress(activeAddress, 6) : "Sign in to view"}
@@ -231,7 +233,7 @@ export default function PayoutsDashboardPage() {
               className="hw-btn-orange inline-flex min-h-12 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
             >
               <ArrowDownToLine className="h-4 w-4" aria-hidden="true" />
-              {withdrawing ? "Withdrawing…" : "Withdraw"}
+              {withdrawing ? dict.common.loading : dict.payouts.withdraw}
             </button>
           </div>
         </div>
@@ -240,10 +242,10 @@ export default function PayoutsDashboardPage() {
           <div>
             <div className="flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider text-[#45494f]">
               <Wallet className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-              Wallet Balance
+              {dict.payouts.balance}
             </div>
             <div className="mt-2 font-mono text-2xl font-bold text-[#181a1d]">
-              {formatUsdc(usdcBalanceFormatted)}
+              {formatUsdc(usdcBalanceFormatted, 2, locale)}
             </div>
             <div className="mt-1 font-mono text-[11px] text-[#4e5258]">
               DAG: {shortenAddress(contracts.revenueSplitDag)}
@@ -282,7 +284,7 @@ export default function PayoutsDashboardPage() {
       <section className="space-y-3">
         <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
           <CreditCard className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-          Subscriptions ({subscriptions.length})
+          {dict.payouts.subscriptions} ({subscriptions.length})
         </h2>
         {subscriptions.length === 0 ? (
           <div className="hw-plate p-6 text-sm text-[#45494f]">
@@ -307,10 +309,12 @@ export default function PayoutsDashboardPage() {
                 </div>
                 <div className="mt-1 text-[#45494f]">
                   Tier: {sub.tier?.name || sub.tierId} ·{" "}
-                  <strong className="text-[#181a1d]">{formatUsdc(sub.amountUsdc)}</strong>
+                  <strong className="text-[#181a1d]">
+                    {formatUsdc(sub.amountUsdc, 2, locale)}
+                  </strong>
                 </div>
                 <div className="mt-2 font-mono text-[11px] text-[#45494f]">
-                  Rail: {sub.paymentRail} · Expires: {formatRelativeDate(sub.expiresAt)}
+                  Rail: {sub.paymentRail} · Expires: {formatRelativeDate(sub.expiresAt, locale)}
                 </div>
               </div>
             ))}
@@ -321,7 +325,7 @@ export default function PayoutsDashboardPage() {
       {/* Payout & Split Ledger History */}
       <section className="space-y-3">
         <h2 className="font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-          History
+          {dict.payouts.history}
         </h2>
         {loading ? (
           <div className="hw-plate h-40 animate-pulse" />
@@ -366,7 +370,7 @@ export default function PayoutsDashboardPage() {
                 {history.map((entry) => (
                   <tr key={entry.id}>
                     <th scope="row" className="px-4 py-3 text-left font-normal text-[#2d3138]">
-                      {formatRelativeDate(entry.createdAt)}
+                      {formatRelativeDate(entry.createdAt, locale)}
                     </th>
                     <td className="px-4 py-3">
                       {entry.projectSlug ? (
@@ -385,7 +389,7 @@ export default function PayoutsDashboardPage() {
                     </td>
                     <td className="px-4 py-3 font-mono text-[#45494f]">{entry.paymentRail}</td>
                     <td className="px-4 py-3 font-mono font-bold text-[#0b6b49]">
-                      {formatUsdc(entry.amountUsdc)}
+                      {formatUsdc(entry.amountUsdc, 2, locale)}
                     </td>
                     <td className="px-4 py-3 font-mono text-[#45494f]">
                       {entry.txHash ? shortenAddress(entry.txHash, 6) : "Off-chain Ledger"}

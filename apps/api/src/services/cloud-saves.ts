@@ -21,6 +21,7 @@ import {
   projects,
   users,
 } from "../db/index.js";
+import { assertProjectVisibleToCaller } from "../routes/helpers.js";
 import { AppError } from "../utils/errors.js";
 
 const MAX_LINEAGE_DEPTH = 8;
@@ -64,9 +65,8 @@ export function assertProjectNotBlockedForSdk(project: ProjectRow): void {
 }
 
 export function assertReadableProject(project: ProjectRow, caller: UserRow | null): void {
-  if (project.discoveryStatus === "DRAFT" && !isCreatorOrModerator(caller, project)) {
-    throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${project.slug}" not found`);
-  }
+  assertProjectNotBlockedForSdk(project);
+  assertProjectVisibleToCaller(project, caller);
 }
 
 function isLineageProjectAccessible(project: ProjectRow, caller: UserRow | null): boolean {
@@ -141,33 +141,27 @@ export async function walkVerifiedPublicLineageFamily(
     }
   }
 
-  // Walk downward BFS from focus project (and its ancestors if public)
-  const allEdges = await db.select().from(forkEdges);
-  const childrenByParent = new Map<string, string[]>();
-  for (const edge of allEdges) {
-    if (!isVerifiedEdge(edge)) continue;
-    const list = childrenByParent.get(edge.parentProjectId) ?? [];
-    list.push(edge.childProjectId);
-    childrenByParent.set(edge.parentProjectId, list);
-  }
-
-  const queue: Array<{ id: string; depth: number }> = [
-    { id: rootOrFocusProject.id, depth: 0 },
-    ...ancestors.map((a) => ({ id: a.project.id, depth: 0 })),
-  ];
-  const seenIds = new Set<string>(queue.map((q) => q.id));
+  // Walk downward BFS from focus project (and its ancestors if public) using bounded inArray queries
+  const seenIds = new Set<string>([rootOrFocusProject.id, ...ancestors.map((a) => a.project.id)]);
   const candidateIds: string[] = [];
+  let frontier = Array.from(seenIds);
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (current.depth >= maxDepth) continue;
-    const children = childrenByParent.get(current.id) ?? [];
-    for (const childId of children) {
-      if (seenIds.has(childId)) continue;
-      seenIds.add(childId);
-      candidateIds.push(childId);
-      queue.push({ id: childId, depth: current.depth + 1 });
+  for (let depth = 0; depth < maxDepth && frontier.length > 0; depth += 1) {
+    const levelEdges = await db
+      .select()
+      .from(forkEdges)
+      .where(inArray(forkEdges.parentProjectId, frontier));
+    if (levelEdges.length === 0) break;
+
+    const nextFrontier: string[] = [];
+    for (const edge of levelEdges) {
+      if (!isVerifiedEdge(edge)) continue;
+      if (seenIds.has(edge.childProjectId)) continue;
+      seenIds.add(edge.childProjectId);
+      candidateIds.push(edge.childProjectId);
+      nextFrontier.push(edge.childProjectId);
     }
+    frontier = nextFrontier;
   }
 
   if (candidateIds.length > 0) {

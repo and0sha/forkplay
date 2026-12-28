@@ -14,16 +14,38 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-const KNOWN_COVER_SLUGS = new Set([
-  "coral-drift",
-  "whale-slam",
-  "juniwick-planets",
-  "eyes-of-a-squirrel",
-]);
+export function toSafeHref(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
-export function getProjectCoverUrl(slug: string): string | null {
-  if (KNOWN_COVER_SLUGS.has(slug)) {
-    return `/covers/${slug}.jpg`;
+export function resolveIntlLocale(locale?: string | null): string {
+  switch (locale) {
+    case "ru":
+      return "ru-RU";
+    case "ja":
+      return "ja-JP";
+    default:
+      return "en-US";
+  }
+}
+
+export function getProjectCoverUrl(_slug?: string, coverMediaUrl?: string | null): string | null {
+  if (coverMediaUrl && coverMediaUrl.trim()) {
+    return toSafeHref(coverMediaUrl);
   }
   return null;
 }
@@ -40,7 +62,11 @@ export function shortenTonAddress(address?: string | null, chars = 4): string {
   return `${address.slice(0, chars + 2)}…${address.slice(-chars)}`;
 }
 
-export function formatUsdc(value: string | number | bigint | null | undefined, digits = 2): string {
+export function formatUsdc(
+  value: string | number | bigint | null | undefined,
+  digits = 2,
+  locale?: string | null,
+): string {
   if (value === null || value === undefined) return "$0.00";
   let num: number;
   if (typeof value === "bigint") {
@@ -49,7 +75,7 @@ export function formatUsdc(value: string | number | bigint | null | undefined, d
     num = typeof value === "string" ? Number.parseFloat(value) : value;
   }
   if (!Number.isFinite(num)) return "$0.00";
-  return `$${num.toLocaleString("en-US", {
+  return `$${num.toLocaleString(resolveIntlLocale(locale), {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   })}`;
@@ -59,12 +85,13 @@ export function formatBps(bps: number): string {
   return `${(bps / 100).toFixed(bps % 100 === 0 ? 0 : 2)}%`;
 }
 
-export function formatPlaytime(seconds: number): string {
+export function formatPlaytime(seconds: number, locale?: string | null): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0m";
   const hours = Math.floor(seconds / 3600);
   const mins = Math.floor((seconds % 3600) / 60);
   if (hours === 0) return `${Math.max(1, mins)}m`;
-  return mins > 0 ? `${hours.toLocaleString()}h ${mins}m` : `${hours.toLocaleString()}h`;
+  const formattedHours = hours.toLocaleString(resolveIntlLocale(locale));
+  return mins > 0 ? `${formattedHours}h ${mins}m` : `${formattedHours}h`;
 }
 
 export function formatCountdown(targetIso: string | null | undefined, nowMs: number): string {
@@ -80,11 +107,11 @@ export function formatCountdown(targetIso: string | null | undefined, nowMs: num
   return `${hours.toString().padStart(2, "0")}h ${mins.toString().padStart(2, "0")}m ${secs.toString().padStart(2, "0")}s`;
 }
 
-export function formatRelativeDate(iso: string | null | undefined): string {
+export function formatRelativeDate(iso: string | null | undefined, locale?: string | null): string {
   if (!iso) return "—";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString("en-US", {
+  return date.toLocaleString(resolveIntlLocale(locale), {
     month: "short",
     day: "numeric",
     year: "numeric",

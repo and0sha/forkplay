@@ -30,10 +30,9 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     uint16 public constant MIN_DIRECT_PARENT_BPS = 100;
     uint256 public constant MAX_ARBITRATION_TIMELOCK = 14 days;
 
-    bytes32 public constant REGISTER_TYPEHASH =
-        keccak256(
-            "ProjectRegistration(bytes32 projectId,address payout,bytes32 parentId,uint16 upstreamBps,uint16 minUpstreamBps,uint256 deadline,uint256 nonce)"
-        );
+    bytes32 public constant REGISTER_TYPEHASH = keccak256(
+        "ProjectRegistration(bytes32 projectId,address payout,bytes32 parentId,uint16 upstreamBps,uint16 minUpstreamBps,uint256 deadline,uint256 nonce)"
+    );
 
     struct ProjectNode {
         address payout;
@@ -96,6 +95,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     error CuratorBpsTooHigh(uint16 bps);
     error ZeroAmount();
     error NothingToWithdraw();
+    error InsufficientExcess();
     error SignatureExpired();
     error NonceAlreadyUsed(uint256 nonce);
     error InvalidRegistrarSignature();
@@ -128,22 +128,11 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         uint16 minUpstreamBps,
         uint8 depth
     );
-    event PayoutAddressUpdated(
-        bytes32 indexed projectId,
-        address indexed oldPayout,
-        address indexed newPayout
-    );
+    event PayoutAddressUpdated(bytes32 indexed projectId, address indexed oldPayout, address indexed newPayout);
     event UpstreamSplitScheduled(
-        bytes32 indexed childId,
-        bytes32 indexed parentId,
-        uint16 upstreamBps,
-        uint64 executeAfter
+        bytes32 indexed childId, bytes32 indexed parentId, uint16 upstreamBps, uint64 executeAfter
     );
-    event UpstreamSplitAttached(
-        bytes32 indexed childId,
-        bytes32 indexed parentId,
-        uint16 upstreamBps
-    );
+    event UpstreamSplitAttached(bytes32 indexed childId, bytes32 indexed parentId, uint16 upstreamBps);
     event UpstreamSplitCancelled(bytes32 indexed childId);
     event PaymentRouted(
         bytes32 indexed projectId,
@@ -155,6 +144,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         uint256 netAmount
     );
     event Withdrawn(address indexed account, address indexed token, uint256 amount);
+    event ExcessSwept(address indexed token, address indexed to, uint256 amount);
 
     constructor() EIP712("ForkPlayRevenueSplitDAG", "1") Ownable(msg.sender) {}
 
@@ -270,21 +260,11 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         if (usedRegistrationNonces[nonce]) revert NonceAlreadyUsed(nonce);
 
         bytes32 structHash = keccak256(
-            abi.encode(
-                REGISTER_TYPEHASH,
-                projectId,
-                payout,
-                parentId,
-                upstreamBps,
-                minUpstreamBps,
-                deadline,
-                nonce
-            )
+            abi.encode(REGISTER_TYPEHASH, projectId, payout, parentId, upstreamBps, minUpstreamBps, deadline, nonce)
         );
         address signer = ECDSA.recover(_hashTypedDataV4(structHash), registrarSignature);
-        bool validSigner = (registrarSigner != address(0) && signer == registrarSigner) ||
-            authorizedRegistrars[signer] ||
-            signer == owner();
+        bool validSigner = (registrarSigner != address(0) && signer == registrarSigner) || authorizedRegistrars[signer]
+            || signer == owner();
         if (!validSigner) revert InvalidRegistrarSignature();
 
         usedRegistrationNonces[nonce] = true;
@@ -302,20 +282,20 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         emit PayoutAddressUpdated(projectId, oldPayout, newPayout);
     }
 
-    function attachUpstreamSplit(
-        bytes32 childId,
-        bytes32 parentId,
-        uint16 upstreamBps
-    ) external onlyOwner whenNotPaused {
+    function attachUpstreamSplit(bytes32 childId, bytes32 parentId, uint16 upstreamBps)
+        external
+        onlyOwner
+        whenNotPaused
+    {
         if (arbitrationTimelockSeconds > 0) revert TimelockRequired();
         _executeAttach(childId, parentId, upstreamBps);
     }
 
-    function scheduleAttachUpstreamSplit(
-        bytes32 childId,
-        bytes32 parentId,
-        uint16 upstreamBps
-    ) external onlyOwner whenNotPaused {
+    function scheduleAttachUpstreamSplit(bytes32 childId, bytes32 parentId, uint16 upstreamBps)
+        external
+        onlyOwner
+        whenNotPaused
+    {
         _validateAttach(childId, parentId, upstreamBps);
         if (arbitrationTimelockSeconds == 0) {
             _executeAttach(childId, parentId, upstreamBps);
@@ -324,10 +304,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
         uint64 executeAfter = uint64(block.timestamp + arbitrationTimelockSeconds);
         pendingAttachments[childId] = PendingUpstreamAttach({
-            parentId: parentId,
-            upstreamBps: upstreamBps,
-            executeAfter: executeAfter,
-            pending: true
+            parentId: parentId, upstreamBps: upstreamBps, executeAfter: executeAfter, pending: true
         });
         emit UpstreamSplitScheduled(childId, parentId, upstreamBps, executeAfter);
     }
@@ -347,13 +324,11 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         emit UpstreamSplitCancelled(childId);
     }
 
-    function routePayment(
-        bytes32 projectId,
-        address token,
-        uint256 amount,
-        address curator,
-        uint16 curatorBps
-    ) external nonReentrant whenNotPaused {
+    function routePayment(bytes32 projectId, address token, uint256 amount, address curator, uint16 curatorBps)
+        external
+        nonReentrant
+        whenNotPaused
+    {
         if (!nodes[projectId].registered) revert ProjectNotFound(projectId);
         if (token == address(0)) revert ZeroAddress();
         if (!allowedTokens[token]) revert TokenNotAllowed(token);
@@ -403,22 +378,45 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         emit Withdrawn(msg.sender, token, amount);
     }
 
-    function previewSplit(
-        bytes32 projectId,
-        uint256 amount,
-        address curator,
-        uint16 curatorBps
-    ) external view returns (address[] memory recipients, uint256[] memory amounts) {
+    function sweepExcess(address token, address to) external onlyOwner nonReentrant {
+        if (token == address(0) || to == address(0)) revert ZeroAddress();
+        uint256 balance = IERC20(token).balanceOf(address(this));
+        uint256 accounted = accountedBalances[token];
+        uint256 excess = balance > accounted ? balance - accounted : 0;
+        if (excess == 0) revert InsufficientExcess();
+
+        IERC20(token).safeTransfer(to, excess);
+        emit ExcessSwept(token, to, excess);
+    }
+
+    function previewSplit(bytes32 projectId, uint256 amount, address curator, uint16 curatorBps)
+        external
+        view
+        returns (address[] memory recipients, uint256[] memory amounts)
+    {
+        return _previewSplit(projectId, amount, address(0), curator, curatorBps);
+    }
+
+    function previewSplit(bytes32 projectId, uint256 amount, address payer, address curator, uint16 curatorBps)
+        external
+        view
+        returns (address[] memory recipients, uint256[] memory amounts)
+    {
+        return _previewSplit(projectId, amount, payer, curator, curatorBps);
+    }
+
+    function _previewSplit(bytes32 projectId, uint256 amount, address payer, address curator, uint16 curatorBps)
+        internal
+        view
+        returns (address[] memory recipients, uint256[] memory amounts)
+    {
         if (!nodes[projectId].registered) revert ProjectNotFound(projectId);
         if (curatorBps > MAX_CURATOR_BPS) revert CuratorBpsTooHigh(curatorBps);
 
         bool hasCurator = curator != address(0) && curatorBps > 0;
         if (hasCurator) {
-            if (curator == msg.sender) revert SelfReferralNotAllowed();
-            if (
-                address(stakeContract) != address(0) &&
-                !stakeContract.hasActiveCurationStake(curator, projectId)
-            ) {
+            if (payer != address(0) && curator == payer) revert SelfReferralNotAllowed();
+            if (address(stakeContract) != address(0) && !stakeContract.hasActiveCurationStake(curator, projectId)) {
                 revert CuratorNotStaked();
             }
         }
@@ -464,9 +462,11 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         return nodes[projectId].payout;
     }
 
-    function getEffectiveNode(
-        bytes32 projectId
-    ) public view returns (bytes32 rootId, uint16 minUpstreamBps, uint8 depth) {
+    function getEffectiveNode(bytes32 projectId)
+        public
+        view
+        returns (bytes32 rootId, uint16 minUpstreamBps, uint8 depth)
+    {
         if (!nodes[projectId].registered) revert ProjectNotFound(projectId);
 
         bytes32 curr = projectId;
@@ -490,11 +490,11 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         return _domainSeparatorV4();
     }
 
-    function _requiredUpstreamBps(
-        uint8 depth,
-        uint16 parentEffectiveMin,
-        uint16 rootFloor
-    ) internal pure returns (uint16 required) {
+    function _requiredUpstreamBps(uint8 depth, uint16 parentEffectiveMin, uint16 rootFloor)
+        internal
+        pure
+        returns (uint16 required)
+    {
         required = parentEffectiveMin;
         if (depth >= 2 && rootFloor > 0) {
             uint256 sum = uint256(rootFloor) + uint256(MIN_DIRECT_PARENT_BPS);
@@ -590,11 +590,11 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         emit ProjectRegistered(projectId, payout, parentId, upstreamBps, minUpstreamBps, depth);
     }
 
-    function _validateAttach(
-        bytes32 childId,
-        bytes32 parentId,
-        uint16 upstreamBps
-    ) internal view returns (bytes32 rootId, uint16 parentEffectiveMin, uint8 newDepth) {
+    function _validateAttach(bytes32 childId, bytes32 parentId, uint16 upstreamBps)
+        internal
+        view
+        returns (bytes32 rootId, uint16 parentEffectiveMin, uint8 newDepth)
+    {
         if (!nodes[childId].registered) revert ProjectNotFound(childId);
         if (!nodes[parentId].registered) revert ParentNotFound(parentId);
         if (childId == parentId) revert CycleDetected();
@@ -628,11 +628,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     }
 
     function _executeAttach(bytes32 childId, bytes32 parentId, uint16 upstreamBps) internal {
-        (bytes32 rootId, uint16 parentEffectiveMin, uint8 newDepth) = _validateAttach(
-            childId,
-            parentId,
-            upstreamBps
-        );
+        (bytes32 rootId, uint16 parentEffectiveMin, uint8 newDepth) = _validateAttach(childId, parentId, upstreamBps);
         delete pendingAttachments[childId];
 
         ProjectNode storage childNode = nodes[childId];
@@ -659,9 +655,11 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         emit UpstreamSplitAttached(childId, parentId, upstreamBps);
     }
 
-    function _computeDynamicInternalSplits(
-        bytes32 projectId
-    ) internal view returns (InternalSplit[] memory currentSplits) {
+    function _computeDynamicInternalSplits(bytes32 projectId)
+        internal
+        view
+        returns (InternalSplit[] memory currentSplits)
+    {
         bytes32[9] memory revChain;
         uint256 count = 0;
         bytes32 curr = projectId;
@@ -683,26 +681,13 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             bytes32 parentId = revChain[count - step];
             ProjectNode storage childNode = nodes[childId];
 
-            uint16 requiredUpstream = _requiredUpstreamBps(
-                uint8(step),
-                parentEffectiveMin,
-                rootFloor
-            );
-            uint16 upBps = childNode.upstreamBps < requiredUpstream
-                ? requiredUpstream
-                : childNode.upstreamBps;
+            uint16 requiredUpstream = _requiredUpstreamBps(uint8(step), parentEffectiveMin, rootFloor);
+            uint16 upBps = childNode.upstreamBps < requiredUpstream ? requiredUpstream : childNode.upstreamBps;
             if (upBps > MAX_UPSTREAM_BPS) {
                 upBps = MAX_UPSTREAM_BPS;
             }
 
-            currentSplits = _stepInternalSplits(
-                currentSplits,
-                childId,
-                parentId,
-                rootId,
-                upBps,
-                rootFloor
-            );
+            currentSplits = _stepInternalSplits(currentSplits, childId, parentId, rootId, upBps, rootFloor);
 
             if (childNode.minUpstreamBps > parentEffectiveMin) {
                 parentEffectiveMin = childNode.minUpstreamBps;
@@ -737,9 +722,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             }
         }
 
-        uint16 rawRootScaled = hasRoot
-            ? uint16((uint256(rootParentBps) * upstreamBps) / TOTAL_BPS)
-            : 0;
+        uint16 rawRootScaled = hasRoot ? uint16((uint256(rootParentBps) * upstreamBps) / TOTAL_BPS) : 0;
         bool pinRoot = hasRoot && rootFloor > 0 && rawRootScaled < rootFloor;
 
         InternalSplit[] memory temp = new InternalSplit[](parentLen + 1);
@@ -751,11 +734,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             uint16 pinnedRoot = rootFloor <= upstreamBps ? rootFloor : upstreamBps;
             uint16 remainingUpstream = upstreamBps - pinnedRoot;
             uint16 directParentFloor = (parentId != rootId)
-                ? (
-                    remainingUpstream < MIN_DIRECT_PARENT_BPS
-                        ? remainingUpstream
-                        : MIN_DIRECT_PARENT_BPS
-                )
+                ? (remainingUpstream < MIN_DIRECT_PARENT_BPS ? remainingUpstream : MIN_DIRECT_PARENT_BPS)
                 : 0;
             uint16 distributableNonRoot = remainingUpstream - directParentFloor;
             uint256 nonRootParentSum = TOTAL_BPS - rootParentBps;
@@ -854,10 +833,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         uint256 curatorAmount = 0;
         if (curator != address(0) && curatorBps > 0) {
             if (curator == payer || curator == msg.sender) revert SelfReferralNotAllowed();
-            if (
-                address(stakeContract) != address(0) &&
-                !stakeContract.hasActiveCurationStake(curator, projectId)
-            ) {
+            if (address(stakeContract) != address(0) && !stakeContract.hasActiveCurationStake(curator, projectId)) {
                 revert CuratorNotStaked();
             }
             curatorAmount = (amount * curatorBps) / TOTAL_BPS;
@@ -877,14 +853,6 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
         claimable[splits[0].recipient][token] += (netAmount - allocated);
 
-        emit PaymentRouted(
-            projectId,
-            payer,
-            token,
-            amount,
-            curator,
-            curatorAmount,
-            netAmount
-        );
+        emit PaymentRouted(projectId, payer, token, amount, curator, curatorAmount, netAmount);
     }
 }

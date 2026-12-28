@@ -24,10 +24,9 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     uint64 public constant MAX_DURATION_SECONDS = 3650 days;
     uint64 public constant MAX_BILLING_PERIOD = 365 days;
     uint256 public constant MIN_SUBSCRIPTION_AMOUNT = 1e6;
-    bytes32 public constant TIER_QUOTE_TYPEHASH =
-        keccak256(
-            "TierQuote(bytes32 projectId,uint256 tierId,uint256 minAmount,uint64 durationSeconds,uint256 sigExpiry,uint256 nonce)"
-        );
+    bytes32 public constant TIER_QUOTE_TYPEHASH = keccak256(
+        "TierQuote(bytes32 projectId,uint256 tierId,uint256 minAmount,uint64 durationSeconds,uint256 sigExpiry,uint256 nonce)"
+    );
 
     struct TierConfig {
         uint256 minAmount;
@@ -60,15 +59,12 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     error ProtocolFeeTooHigh(uint16 feeBps);
     error SelfReferralNotAllowed();
     error FeeOnTransferNotSupported();
+    error InsufficientExcess();
 
     event ProtocolFeeUpdated(address indexed treasury, uint16 feeBps);
     event QuoteSignerUpdated(address indexed oldSigner, address indexed newSigner);
     event TierConfigUpdated(
-        bytes32 indexed projectId,
-        uint256 indexed tierId,
-        uint256 minAmount,
-        uint64 durationSeconds,
-        bool active
+        bytes32 indexed projectId, uint256 indexed tierId, uint256 minAmount, uint64 durationSeconds, bool active
     );
     event Subscribed(
         bytes32 indexed projectId,
@@ -88,13 +84,12 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         uint16 curatorBps,
         uint256 protocolFee
     );
+    event ExcessSwept(address indexed token, address indexed to, uint256 amount);
 
-    constructor(
-        address usdc_,
-        address splitDag_,
-        address treasury_,
-        uint16 feeBps_
-    ) EIP712("ForkPlayPatronageVault", "1") Ownable(msg.sender) {
+    constructor(address usdc_, address splitDag_, address treasury_, uint16 feeBps_)
+        EIP712("ForkPlayPatronageVault", "1")
+        Ownable(msg.sender)
+    {
         if (usdc_ == address(0) || splitDag_ == address(0) || treasury_ == address(0)) {
             revert ZeroAddress();
         }
@@ -124,18 +119,12 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         emit QuoteSignerUpdated(oldSigner, newSigner);
     }
 
-    function setTierConfig(
-        bytes32 projectId,
-        uint256 tierId,
-        uint256 minAmount,
-        uint64 durationSeconds,
-        bool active
-    ) external {
-        (address payout, , , , , , bool registered) = splitDag.nodes(projectId);
+    function setTierConfig(bytes32 projectId, uint256 tierId, uint256 minAmount, uint64 durationSeconds, bool active)
+        external
+    {
+        (address payout,,,,,, bool registered) = splitDag.nodes(projectId);
         if (
-            msg.sender != owner() &&
-            !splitDag.authorizedRegistrars(msg.sender) &&
-            (!registered || msg.sender != payout)
+            msg.sender != owner() && !splitDag.authorizedRegistrars(msg.sender) && (!registered || msg.sender != payout)
         ) {
             revert Unauthorized();
         }
@@ -151,11 +140,8 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             revert InvalidDuration();
         }
 
-        tierConfigs[projectId][tierId] = TierConfig({
-            minAmount: minAmount,
-            durationSeconds: durationSeconds,
-            active: active
-        });
+        tierConfigs[projectId][tierId] =
+            TierConfig({minAmount: minAmount, durationSeconds: durationSeconds, active: active});
         emit TierConfigUpdated(projectId, tierId, minAmount, durationSeconds, active);
     }
 
@@ -165,6 +151,17 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
     function unpause() external onlyOwner {
         _unpause();
+    }
+
+    /// @notice Recovers ERC-20 tokens accidentally sent directly to this vault.
+    /// @dev PatronageVault never retains USDC or any token balances across calls.
+    function sweepExcess(address token, address to) external onlyOwner nonReentrant {
+        if (token == address(0) || to == address(0)) revert ZeroAddress();
+        uint256 excess = IERC20(token).balanceOf(address(this));
+        if (excess == 0) revert InsufficientExcess();
+
+        IERC20(token).safeTransfer(to, excess);
+        emit ExcessSwept(token, to, excess);
     }
 
     function subscribe(
@@ -222,17 +219,8 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         if (block.timestamp > sigExpiry) revert SignatureExpired();
         if (usedQuoteNonces[nonce]) revert NonceAlreadyUsed(nonce);
 
-        bytes32 structHash = keccak256(
-            abi.encode(
-                TIER_QUOTE_TYPEHASH,
-                projectId,
-                tierId,
-                minAmount,
-                durationSeconds,
-                sigExpiry,
-                nonce
-            )
-        );
+        bytes32 structHash =
+            keccak256(abi.encode(TIER_QUOTE_TYPEHASH, projectId, tierId, minAmount, durationSeconds, sigExpiry, nonce));
         if (ECDSA.recover(_hashTypedDataV4(structHash), quoteSignature) != quoteSigner) {
             revert InvalidQuoteSignature();
         }
@@ -265,6 +253,9 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         address curator,
         uint16 curatorBps
     ) internal {
+        // Micro-fee truncation: fee = (amount * protocolFeeBps) / TOTAL_BPS truncates to 0
+        // for dust amounts (< 40 micro-USDC at 250 bps). MIN_SUBSCRIPTION_AMOUNT (1e6)
+        // ensures subscriptions remain well above the truncation threshold.
         uint256 fee = (amount * protocolFeeBps) / TOTAL_BPS;
         uint256 net = amount - fee;
 
@@ -288,27 +279,19 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
         splitDag.creditPayment(projectId, msg.sender, address(usdc), net, curator, curatorBps);
 
-        emit Subscribed(
-            projectId,
-            msg.sender,
-            tierId,
-            amount,
-            newExpiry,
-            curator,
-            curatorBps,
-            fee
-        );
+        emit Subscribed(projectId, msg.sender, tierId, amount, newExpiry, curator, curatorBps, fee);
     }
 
-    function donate(
-        bytes32 projectId,
-        uint256 amount,
-        address curator,
-        uint16 curatorBps
-    ) external nonReentrant whenNotPaused {
+    function donate(bytes32 projectId, uint256 amount, address curator, uint16 curatorBps)
+        external
+        nonReentrant
+        whenNotPaused
+    {
         if (amount == 0) revert ZeroAmount();
         if (curator == msg.sender) revert SelfReferralNotAllowed();
 
+        // Micro-fee truncation: fee = (amount * protocolFeeBps) / TOTAL_BPS truncates to 0
+        // for dust amounts (< 40 micro-USDC at 250 bps), routing 100% as net to splitDag.
         uint256 fee = (amount * protocolFeeBps) / TOTAL_BPS;
         uint256 net = amount - fee;
 

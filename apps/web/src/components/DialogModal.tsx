@@ -24,8 +24,10 @@ export function DialogModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const pressedOutsideRef = useRef(false);
+  const openRef = useRef(open);
 
   useEffect(() => {
+    openRef.current = open;
     const dialog = dialogRef.current;
     if (!dialog) return;
 
@@ -42,7 +44,9 @@ export function DialogModal({
 
     const handleClose = () => {
       dialog.returnValue = "";
-      onClose();
+      if (openRef.current) {
+        onClose();
+      }
     };
 
     dialog.addEventListener("close", handleClose);

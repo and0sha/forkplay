@@ -19,7 +19,7 @@ import {
 import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 import { playKeyClick } from "@/lib/sfx";
-import { cn, formatPlaytime } from "@/lib/utils";
+import { cn, formatPlaytime, toSafeHref } from "@/lib/utils";
 
 interface NativeAssetSummary {
   id: string;
@@ -33,7 +33,7 @@ interface NativeAssetSummary {
 
 export function NativeDeckPanel({ slug }: { slug: string }) {
   const { user } = useAuth();
-  const { dict } = useT();
+  const { locale, dict } = useT();
   const [desktopMode, setDesktopMode] = useState(false);
   const [nativeLaunch, setNativeLaunch] = useState<NativeLaunchConfig | null>(null);
   const [releaseAsset, setReleaseAsset] = useState<NativeAssetSummary | null>(null);
@@ -92,26 +92,32 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
     void syncDesktopAuth(Boolean(user));
     void refreshDesktopState();
 
+    let disposed = false;
     let cleanup: (() => void) | undefined;
     void subscribeDesktopEvents({
       onPlaytimeUpdate: (ev) => {
-        if (ev.slug !== slug) return;
+        if (disposed || ev.slug !== slug) return;
         setLivePlaytimeSecs(ev.verifiedPlaytimeSeconds || ev.elapsedSeconds);
       },
       onGameExited: (ev) => {
-        if (ev.slug !== slug) return;
+        if (disposed || ev.slug !== slug) return;
         setLivePlaytimeSecs(ev.verifiedPlaytimeSeconds || ev.elapsedSeconds);
-        setNotice(`${dict.desktop.stop}: ${formatPlaytime(ev.elapsedSeconds)}`);
+        setNotice(`${dict.desktop.stop}: ${formatPlaytime(ev.elapsedSeconds, locale)}`);
         void refreshDesktopState();
       },
     }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
       cleanup = fn;
     });
 
     return () => {
+      disposed = true;
       cleanup?.();
     };
-  }, [desktopMode, user, slug, dict.desktop.stop, refreshDesktopState]);
+  }, [desktopMode, user, slug, locale, dict.desktop.stop, refreshDesktopState]);
 
   if (!loaded || !nativeLaunch) {
     return null;
@@ -252,7 +258,9 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
           <span className="font-bold uppercase text-[#112418]">
             {isRunning ? "LIVE" : "SESSION"}
           </span>
-          <span className="font-bold text-[#112418]">{formatPlaytime(livePlaytimeSecs)}</span>
+          <span className="font-bold text-[#112418]">
+            {formatPlaytime(livePlaytimeSecs, locale)}
+          </span>
         </div>
       ) : null}
 
@@ -334,7 +342,7 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
       ) : (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <a
-            href={nativeLaunch.downloadUrl}
+            href={toSafeHref(nativeLaunch.downloadUrl) ?? "#"}
             download
             onClick={playKeyClick}
             className="hw-btn-dark inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 font-mono text-xs font-bold uppercase"

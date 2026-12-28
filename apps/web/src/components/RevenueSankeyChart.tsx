@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import type { SankeyGraph, SankeyLink, SankeyNode } from "@forkplay/shared";
 import { cn, formatUsdc } from "@/lib/utils";
 import { useT } from "@/components/I18nProvider";
@@ -66,7 +66,8 @@ export function RevenueSankeyChart({
   sankey: SankeyGraph;
   curatorReferredGrossUsdc?: string;
 }) {
-  const { dict } = useT();
+  const { locale, dict } = useT();
+  const gridId = useId();
   const [activeSelection, setActiveSelection] = useState<{
     kind: "node" | "link";
     id: string;
@@ -74,6 +75,10 @@ export function RevenueSankeyChart({
     amountUsdc: string;
     sharePct: number;
   } | null>(null);
+
+  useEffect(() => {
+    setActiveSelection(null);
+  }, [sankey]);
 
   const getNodeLabel = (node: SankeyNode): string => {
     if (node.category === "direct") return dict.analytics.directUsdc;
@@ -84,8 +89,8 @@ export function RevenueSankeyChart({
 
   const layout = useMemo(() => {
     const width = 680;
-    const height = 280;
-    const topPad = 28;
+    const height = 296;
+    const topPad = 44;
     const bottomPad = 20;
     const usableH = height - topPad - bottomPad;
     const colX: Record<0 | 1 | 2, number> = { 0: 152, 1: 330, 2: 508 };
@@ -118,7 +123,7 @@ export function RevenueSankeyChart({
 
     const maxGapBudget = Math.max(
       0,
-      ...[0, 1, 2].map((col) => Math.max(0, colNodes[col as 0 | 1 | 2].length - 1) * 22),
+      ...[0, 1, 2].map((col) => Math.max(0, colNodes[col as 0 | 1 | 2].length - 1) * 24),
     );
     const scaleableH = Math.max(60, usableH - maxGapBudget);
     const pxPerUsdc = scaleableH / maxColTotal;
@@ -130,10 +135,13 @@ export function RevenueSankeyChart({
       const list = colNodes[col];
       if (list.length === 0) continue;
 
+      const minGap = col === 1 ? 18 : 8;
       const rawHeights = list.map((n) => Math.max(14, (nodeValues.get(n.id) ?? 0) * pxPerUsdc));
       const totalRawH = rawHeights.reduce((a, b) => a + b, 0);
       const gap =
-        list.length > 1 ? Math.min(24, Math.max(8, (usableH - totalRawH) / (list.length - 1))) : 0;
+        list.length > 1
+          ? Math.min(26, Math.max(minGap, (usableH - totalRawH) / (list.length - 1)))
+          : 0;
       const compression =
         totalRawH + gap * Math.max(0, list.length - 1) > usableH
           ? (usableH - gap * Math.max(0, list.length - 1)) / Math.max(1, totalRawH)
@@ -159,10 +167,17 @@ export function RevenueSankeyChart({
       });
     }
 
-    const srcOffsets = new Map<string, number>();
-    const tgtOffsets = new Map<string, number>();
+    // Two-pass ribbon height calculation so Math.max(2, ...) never overflows node bounds
+    const rawLinks: Array<{
+      link: SankeyLink;
+      src: LayoutNode;
+      tgt: LayoutNode;
+      rawSrcH: number;
+      rawTgtH: number;
+    }> = [];
+    const srcRawSum = new Map<string, number>();
+    const tgtRawSum = new Map<string, number>();
 
-    const laidOutLinks: LayoutLink[] = [];
     for (const link of sankey.links) {
       const src = layoutNodesById.get(link.source);
       const tgt = layoutNodesById.get(link.target);
@@ -170,9 +185,22 @@ export function RevenueSankeyChart({
       if (!src || !tgt || val <= 0 || src.valueNum <= 0 || tgt.valueNum <= 0) {
         continue;
       }
+      const rawSrcH = Math.max(2, (val / src.valueNum) * src.h);
+      const rawTgtH = Math.max(2, (val / tgt.valueNum) * tgt.h);
+      rawLinks.push({ link, src, tgt, rawSrcH, rawTgtH });
+      srcRawSum.set(src.id, (srcRawSum.get(src.id) ?? 0) + rawSrcH);
+      tgtRawSum.set(tgt.id, (tgtRawSum.get(tgt.id) ?? 0) + rawTgtH);
+    }
 
-      const srcH = Math.max(2, (val / src.valueNum) * src.h);
-      const tgtH = Math.max(2, (val / tgt.valueNum) * tgt.h);
+    const srcOffsets = new Map<string, number>();
+    const tgtOffsets = new Map<string, number>();
+    const laidOutLinks: LayoutLink[] = [];
+
+    for (const { link, src, tgt, rawSrcH, rawTgtH } of rawLinks) {
+      const srcScale = Math.min(1, src.h / Math.max(1e-6, srcRawSum.get(src.id) ?? src.h));
+      const tgtScale = Math.min(1, tgt.h / Math.max(1e-6, tgtRawSum.get(tgt.id) ?? tgt.h));
+      const srcH = rawSrcH * srcScale;
+      const tgtH = rawTgtH * tgtScale;
 
       const sOff = srcOffsets.get(src.id) ?? 0;
       const tOff = tgtOffsets.get(tgt.id) ?? 0;
@@ -270,7 +298,7 @@ export function RevenueSankeyChart({
               aria-label="Revenue flow Sankey diagram"
             >
               <defs>
-                <pattern id="sankey-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+                <pattern id={gridId} width="20" height="20" patternUnits="userSpaceOnUse">
                   <path
                     d="M 20 0 L 0 0 0 20"
                     fill="none"
@@ -280,12 +308,12 @@ export function RevenueSankeyChart({
                 </pattern>
               </defs>
               <rect width={layout.width} height={layout.height} fill="#f5f5f1" rx="6" />
-              <rect width={layout.width} height={layout.height} fill="url(#sankey-grid)" rx="6" />
+              <rect width={layout.width} height={layout.height} fill={`url(#${gridId})`} rx="6" />
 
               {/* Column headers */}
               <text
                 x={162}
-                y={16}
+                y={15}
                 textAnchor="middle"
                 className="fill-[#4e5258] font-mono text-[10px] font-bold uppercase"
               >
@@ -293,7 +321,7 @@ export function RevenueSankeyChart({
               </text>
               <text
                 x={340}
-                y={16}
+                y={15}
                 textAnchor="middle"
                 className="fill-[#4e5258] font-mono text-[10px] font-bold uppercase"
               >
@@ -301,7 +329,7 @@ export function RevenueSankeyChart({
               </text>
               <text
                 x={518}
-                y={16}
+                y={15}
                 textAnchor="middle"
                 className="fill-[#4e5258] font-mono text-[10px] font-bold uppercase"
               >
@@ -316,6 +344,18 @@ export function RevenueSankeyChart({
                 const isConnected =
                   activeSelection?.kind === "node" &&
                   (link.source === activeSelection.id || link.target === activeSelection.id);
+                const linkSelection = {
+                  kind: "link" as const,
+                  id: link.id,
+                  label:
+                    link.category === "fork_upstream"
+                      ? dict.analytics.forkRoyalties
+                      : link.category === "curator"
+                        ? dict.analytics.curatorPool
+                        : dict.analytics.directUsdc,
+                  amountUsdc: link.valueUsdc,
+                  sharePct: link.sharePct,
+                };
                 return (
                   <path
                     key={link.id}
@@ -326,50 +366,20 @@ export function RevenueSankeyChart({
                     strokeWidth={isSelected ? 1.5 : 0}
                     tabIndex={0}
                     role="button"
-                    aria-label={`${link.source} to ${link.target}: ${formatUsdc(link.valueUsdc)}`}
-                    className="cursor-pointer transition-opacity focus:outline-none"
-                    onMouseEnter={() =>
-                      setActiveSelection({
-                        kind: "link",
-                        id: link.id,
-                        label:
-                          link.category === "fork_upstream"
-                            ? dict.analytics.forkRoyalties
-                            : link.category === "curator"
-                              ? dict.analytics.curatorPool
-                              : dict.analytics.directUsdc,
-                        amountUsdc: link.valueUsdc,
-                        sharePct: link.sharePct,
-                      })
-                    }
-                    onFocus={() =>
-                      setActiveSelection({
-                        kind: "link",
-                        id: link.id,
-                        label:
-                          link.category === "fork_upstream"
-                            ? dict.analytics.forkRoyalties
-                            : link.category === "curator"
-                              ? dict.analytics.curatorPool
-                              : dict.analytics.directUsdc,
-                        amountUsdc: link.valueUsdc,
-                        sharePct: link.sharePct,
-                      })
-                    }
+                    aria-label={`${link.source} to ${link.target}: ${formatUsdc(link.valueUsdc, 2, locale)}`}
+                    className="cursor-pointer transition-opacity focus-visible:outline-2 focus-visible:outline-[#c93b00]"
+                    onMouseEnter={() => setActiveSelection(linkSelection)}
+                    onFocus={() => setActiveSelection(linkSelection)}
                     onClick={() => {
                       playKeyClick();
-                      setActiveSelection({
-                        kind: "link",
-                        id: link.id,
-                        label:
-                          link.category === "fork_upstream"
-                            ? dict.analytics.forkRoyalties
-                            : link.category === "curator"
-                              ? dict.analytics.curatorPool
-                              : dict.analytics.directUsdc,
-                        amountUsdc: link.valueUsdc,
-                        sharePct: link.sharePct,
-                      });
+                      setActiveSelection(linkSelection);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        playKeyClick();
+                        setActiveSelection(linkSelection);
+                      }
                     }}
                   />
                 );
@@ -382,41 +392,33 @@ export function RevenueSankeyChart({
                   activeSelection?.kind === "node" && activeSelection.id === node.id;
                 const centerY = node.y + node.h / 2;
                 const displayLabel = getNodeLabel(node);
+                const nodeSelection = {
+                  kind: "node" as const,
+                  id: node.id,
+                  label: displayLabel,
+                  amountUsdc: node.amountUsdc,
+                  sharePct: node.sharePct ?? 0,
+                };
 
                 return (
                   <g
                     key={node.id}
                     tabIndex={0}
                     role="button"
-                    aria-label={`${displayLabel}: ${formatUsdc(node.amountUsdc)}`}
-                    className="cursor-pointer focus:outline-none"
-                    onMouseEnter={() =>
-                      setActiveSelection({
-                        kind: "node",
-                        id: node.id,
-                        label: displayLabel,
-                        amountUsdc: node.amountUsdc,
-                        sharePct: node.sharePct ?? 0,
-                      })
-                    }
-                    onFocus={() =>
-                      setActiveSelection({
-                        kind: "node",
-                        id: node.id,
-                        label: displayLabel,
-                        amountUsdc: node.amountUsdc,
-                        sharePct: node.sharePct ?? 0,
-                      })
-                    }
+                    aria-label={`${displayLabel}: ${formatUsdc(node.amountUsdc, 2, locale)}`}
+                    className="cursor-pointer focus-visible:outline-2 focus-visible:outline-[#c93b00]"
+                    onMouseEnter={() => setActiveSelection(nodeSelection)}
+                    onFocus={() => setActiveSelection(nodeSelection)}
                     onClick={() => {
                       playKeyClick();
-                      setActiveSelection({
-                        kind: "node",
-                        id: node.id,
-                        label: displayLabel,
-                        amountUsdc: node.amountUsdc,
-                        sharePct: node.sharePct ?? 0,
-                      });
+                      setActiveSelection(nodeSelection);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        playKeyClick();
+                        setActiveSelection(nodeSelection);
+                      }
                     }}
                   >
                     <rect
@@ -445,7 +447,7 @@ export function RevenueSankeyChart({
                           textAnchor="end"
                           className="fill-[#45494f] font-mono text-[10px]"
                         >
-                          {formatUsdc(node.amountUsdc, 2)}
+                          {formatUsdc(node.amountUsdc, 2, locale)}
                         </text>
                       </>
                     ) : node.column === 1 ? (
@@ -473,7 +475,7 @@ export function RevenueSankeyChart({
                           textAnchor="start"
                           className="fill-[#0b6b49] font-mono text-[10px] font-bold"
                         >
-                          {formatUsdc(node.amountUsdc, 2)}
+                          {formatUsdc(node.amountUsdc, 2, locale)}
                         </text>
                       </>
                     )}
@@ -512,7 +514,7 @@ export function RevenueSankeyChart({
                         active && "ring-2 ring-[#181a1d]",
                       )}
                     >
-                      {truncateLabel(displayLabel, 16)} · {formatUsdc(node.amountUsdc, 2)}
+                      {truncateLabel(displayLabel, 16)} · {formatUsdc(node.amountUsdc, 2, locale)}
                     </button>
                   );
                 })}
@@ -521,11 +523,13 @@ export function RevenueSankeyChart({
             {displayed ? (
               <div className="hw-lcd px-3 py-1.5 font-mono text-xs" aria-live="polite">
                 <span className="font-bold uppercase text-[#1f422c]">{displayed.label}: </span>
-                <strong className="text-[#112418]">{formatUsdc(displayed.amountUsdc, 2)}</strong>
+                <strong className="text-[#112418]">
+                  {formatUsdc(displayed.amountUsdc, 2, locale)}
+                </strong>
                 <span className="ml-1.5 text-[#1f422c]">({displayed.sharePct.toFixed(1)}%)</span>
                 {curatorReferredGrossUsdc && Number(curatorReferredGrossUsdc) > 0 ? (
                   <span className="ml-2 border-l border-[#96ab9c] pl-2 text-[11px] text-[#1f422c]">
-                    Referred Gross: {formatUsdc(curatorReferredGrossUsdc, 2)}
+                    Referred Gross: {formatUsdc(curatorReferredGrossUsdc, 2, locale)}
                   </span>
                 ) : null}
               </div>

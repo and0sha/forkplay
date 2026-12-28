@@ -13,7 +13,6 @@ export const TRUSTED_ASSET_HOSTS = [
   "github.com",
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
-  "itch.io",
 ] as const;
 
 export const DANGEROUS_EXECUTABLE_EXTENSIONS = [
@@ -33,6 +32,13 @@ export const DANGEROUS_EXECUTABLE_EXTENSIONS = [
   ".hta",
   ".iso",
   ".lnk",
+  ".com",
+  ".pif",
+  ".wsf",
+  ".vbe",
+  ".cpl",
+  ".reg",
+  ".jse",
 ] as const;
 
 const SHA256_HEX_REGEX = /^[a-fA-F0-9]{64}$/;
@@ -51,10 +57,16 @@ export interface SsrfSafetyOptions {
   requireHttps?: boolean;
 }
 
+export interface VerifiedRepoRef {
+  owner: string;
+  repo: string;
+}
+
 export interface ValidateAssetUrlOptions extends SsrfSafetyOptions {
   kind?: AssetKind;
   sha256?: string | null;
   isCommunityVerified?: boolean;
+  verifiedRepo?: VerifiedRepoRef | null;
 }
 
 export interface ValidateAssetUrlInput extends ValidateAssetUrlOptions {
@@ -301,7 +313,7 @@ function matchDangerousSuffix(candidate: string, stripMatrixParams = false): str
   const clean = decoded
     .trim()
     .toLowerCase()
-    .replace(/["';/]+$/g, "");
+    .replace(/["';/. ]+$/g, "");
   for (const ext of DANGEROUS_EXECUTABLE_EXTENSIONS) {
     if (clean.endsWith(ext)) {
       return ext;
@@ -570,6 +582,99 @@ export async function ssrfSafeFetch(
   });
 }
 
+const REPO_SCOPED_GITHUB_HOSTS = new Set(["github.com", "www.github.com", "codeload.github.com"]);
+
+export function matchesVerifiedGithubRepo(
+  parsedUrl: URL,
+  hostname: string,
+  verifiedRepo?: VerifiedRepoRef | null,
+): boolean {
+  if (!verifiedRepo) return false;
+  const expectedOwner = verifiedRepo.owner?.trim().toLowerCase();
+  const expectedRepo = verifiedRepo.repo?.trim().toLowerCase();
+  if (!expectedOwner || !expectedRepo) return false;
+  if (!REPO_SCOPED_GITHUB_HOSTS.has(hostname)) return false;
+
+  const segments = parsedUrl.pathname.split("/").filter(Boolean);
+  if (segments.length < 2) return false;
+
+  const [urlOwner, urlRepo] = segments;
+  if (!urlOwner || !urlRepo) return false;
+
+  return urlOwner.toLowerCase() === expectedOwner && urlRepo.toLowerCase() === expectedRepo;
+}
+
+export interface DownloadTrustInput {
+  parsedUrl: URL;
+  hostname: string;
+  dangerousExtension: string | null;
+  containsNullByte: boolean;
+  isCommunityVerified?: boolean;
+  verifiedRepo?: VerifiedRepoRef | null;
+}
+
+export interface DownloadTrustClassification {
+  urlSafe: boolean;
+  trustTier: TrustTier;
+  isTrustedHost: boolean;
+  warnings: string[];
+  reasons: string[];
+}
+
+export function classifyDownloadTrust(input: DownloadTrustInput): DownloadTrustClassification {
+  const hostAllowlisted = isTrustedHost(input.hostname);
+  const repoVerified = matchesVerifiedGithubRepo(
+    input.parsedUrl,
+    input.hostname,
+    input.verifiedRepo,
+  );
+  const isOfficialVerified = hostAllowlisted && repoVerified;
+
+  const warnings: string[] = [];
+  const reasons: string[] = [];
+
+  let urlSafe = true;
+  let trustTier: TrustTier;
+
+  if (input.containsNullByte) {
+    urlSafe = false;
+    trustTier = "BLOCKED";
+    reasons.push("Null byte detected in URL path or query parameters");
+  } else if (input.dangerousExtension) {
+    if (isOfficialVerified) {
+      warnings.push(
+        `Executable suffix (${input.dangerousExtension}) detected on verified repository; verify SHA-256 before running`,
+      );
+      trustTier = "UNVERIFIED_WARNING";
+    } else {
+      urlSafe = false;
+      trustTier = "BLOCKED";
+      reasons.push(
+        `Dangerous executable suffix (${input.dangerousExtension}) is blocked on unverified host ${input.hostname}`,
+      );
+    }
+  } else if (isOfficialVerified) {
+    trustTier = "TRUSTED_OFFICIAL";
+  } else if (input.isCommunityVerified) {
+    trustTier = "COMMUNITY_VERIFIED";
+  } else {
+    warnings.push(
+      hostAllowlisted
+        ? `Host ${input.hostname} URL is not verified against the project's GitHub repository`
+        : `Host ${input.hostname} is outside the trusted release allowlist`,
+    );
+    trustTier = "UNVERIFIED_WARNING";
+  }
+
+  return {
+    urlSafe,
+    trustTier,
+    isTrustedHost: isOfficialVerified,
+    warnings,
+    reasons,
+  };
+}
+
 /**
  * Validates a release/build/asset URL for SSRF safety, allowlist trust tier,
  * dangerous executable suffixes, and SHA-256 checksum requirements.
@@ -600,41 +705,20 @@ export function validateAssetUrl(
 
   const normalizedUrl = ssrf.parsed.toString();
   const hostname = ssrf.hostname;
-  const trusted = isTrustedHost(hostname);
   const dangerousExtension = getDangerousExecutableExtension(ssrf.parsed);
   const containsNullByte = hasNullByte(ssrf.parsed.pathname) || hasNullByte(ssrf.parsed.search);
 
-  const warnings: string[] = [];
-  const reasons: string[] = [];
+  const trust = classifyDownloadTrust({
+    parsedUrl: ssrf.parsed,
+    hostname,
+    dangerousExtension,
+    containsNullByte,
+    isCommunityVerified: input.isCommunityVerified,
+    verifiedRepo: input.verifiedRepo,
+  });
 
-  let urlSafe = true;
-  let trustTier: TrustTier;
-
-  if (containsNullByte) {
-    urlSafe = false;
-    trustTier = "BLOCKED";
-    reasons.push("Null byte detected in URL path or query parameters");
-  } else if (dangerousExtension) {
-    if (trusted) {
-      warnings.push(
-        `Executable suffix (${dangerousExtension}) detected on trusted host; verify SHA-256 before running`,
-      );
-      trustTier = "UNVERIFIED_WARNING";
-    } else {
-      urlSafe = false;
-      trustTier = "BLOCKED";
-      reasons.push(
-        `Dangerous executable suffix (${dangerousExtension}) is blocked on untrusted host ${hostname}`,
-      );
-    }
-  } else if (trusted) {
-    trustTier = "TRUSTED_OFFICIAL";
-  } else if (input.isCommunityVerified) {
-    trustTier = "COMMUNITY_VERIFIED";
-  } else {
-    warnings.push(`Host ${hostname} is outside the trusted release allowlist`);
-    trustTier = "UNVERIFIED_WARNING";
-  }
+  const warnings = [...trust.warnings];
+  const reasons = [...trust.reasons];
 
   let sha256Valid = true;
   if (input.kind === "BUILD_BINARY") {
@@ -644,17 +728,17 @@ export function validateAssetUrl(
     }
   }
 
-  const safe = urlSafe && sha256Valid;
+  const safe = trust.urlSafe && sha256Valid;
 
   return {
     safe,
     valid: safe,
-    urlSafe,
+    urlSafe: trust.urlSafe,
     sha256Valid,
     normalizedUrl,
     hostname,
-    trustTier,
-    isTrustedHost: trusted,
+    trustTier: trust.trustTier,
+    isTrustedHost: trust.isTrustedHost,
     dangerousExtension,
     warnings,
     reasons,

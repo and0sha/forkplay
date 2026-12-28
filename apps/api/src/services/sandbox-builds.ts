@@ -1,5 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { inflateRaw, inflateRawSync } from "node:zlib";
@@ -557,8 +557,37 @@ export async function readSandboxBundleBuffer(bundleStorageKey: string): Promise
     throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Invalid bundle storage key path");
   }
 
+  let st;
   try {
-    return await readFile(candidate);
+    st = await lstat(candidate);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new AppError(
+      400,
+      ApiErrorCode.UNSAFE_LINK,
+      "Symlinks and non-regular files are forbidden in sandbox bundle storage",
+    );
+  }
+
+  const realRoot = await realpath(uploadRoot);
+  const realCandidate = await realpath(candidate);
+  if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + path.sep)) {
+    throw new AppError(
+      400,
+      ApiErrorCode.UNSAFE_LINK,
+      "Sandbox bundle path resolves outside upload root",
+    );
+  }
+
+  try {
+    return await readFile(realCandidate);
   } catch {
     return null;
   }

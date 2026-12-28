@@ -122,6 +122,7 @@ export function GameCartridge({
   title,
   engine,
   language,
+  coverMediaUrl,
   active = false,
   badgeText,
   onClick,
@@ -130,11 +131,12 @@ export function GameCartridge({
   title: string;
   engine: string;
   language: string;
+  coverMediaUrl?: string | null;
   active?: boolean;
   badgeText?: string;
   onClick?: () => void;
 }) {
-  const coverUrl = getProjectCoverUrl(slug);
+  const coverUrl = getProjectCoverUrl(slug, coverMediaUrl);
 
   const hash = [...slug].reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) % 360, 17);
   const fallbackBg = `linear-gradient(135deg, hsl(${hash} 78% 22%) 0%, hsl(${(hash + 55) % 360} 82% 16%) 100%)`;

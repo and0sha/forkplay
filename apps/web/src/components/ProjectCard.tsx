@@ -4,23 +4,18 @@ import type { ProjectListItem } from "@/lib/api";
 import { cn, formatBps, formatPlaytime, formatUsdc, getLineageBadgeMeta } from "@/lib/utils";
 import { GameCartridge } from "@/components/HardwarePrimitives";
 
-const BUILTIN_SANDBOX_SLUGS = new Set([
-  "coral-drift",
-  "whale-slam",
-  "juniwick-planets",
-  "eyes-of-a-squirrel",
-]);
-
 export function ProjectCard({
   project,
   hasSandbox,
+  locale,
 }: {
   project: ProjectListItem;
   hasSandbox?: boolean;
+  locale?: string | null;
 }) {
   const edge = project.forkEdge ?? project.parentEdge ?? null;
   const lineageMeta = edge ? getLineageBadgeMeta(edge.badge) : null;
-  const sandboxReady = hasSandbox ?? BUILTIN_SANDBOX_SLUGS.has(project.slug);
+  const sandboxReady = hasSandbox ?? project.hasSandbox ?? false;
 
   return (
     <article className="hw-plate group flex min-w-0 flex-col justify-between p-4 transition-transform duration-150 hover:-translate-y-0.5">
@@ -34,6 +29,7 @@ export function ProjectCard({
             title={project.title}
             engine={project.engine}
             language={project.language}
+            coverMediaUrl={project.coverMediaUrl}
             badgeText={`RANK ${Math.round(project.discoveryScore)}`}
           />
         </Link>
@@ -90,7 +86,7 @@ export function ProjectCard({
               Playtime
             </dt>
             <dd className="mt-0.5 font-mono font-bold text-[#112418]">
-              {formatPlaytime(project.verifiedPlaytimeSeconds)}
+              {formatPlaytime(project.verifiedPlaytimeSeconds, locale)}
             </dd>
           </div>
           <div>
@@ -108,7 +104,7 @@ export function ProjectCard({
               Patrons
             </dt>
             <dd className="mt-0.5 font-mono font-bold text-[#112418]">
-              {project.activePatronsCount} ({formatUsdc(project.totalRaisedUsdc, 0)})
+              {project.activePatronsCount} ({formatUsdc(project.totalRaisedUsdc, 0, locale)})
             </dd>
           </div>
         </dl>

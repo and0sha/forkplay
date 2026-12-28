@@ -23,7 +23,7 @@ import {
 } from "../services/blockchain/client.js";
 import { recalculateProjectDiscoveryScore } from "../services/discovery.js";
 import { AppError } from "../utils/errors.js";
-import { getProjectBySlugOrThrow } from "./helpers.js";
+import { assertProjectVisibleToCaller, getProjectBySlugOrThrow } from "./helpers.js";
 
 const MIN_CURATION_STAKE_USDC = 5;
 
@@ -61,7 +61,12 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
             })
             .from(curationEntries)
             .innerJoin(projects, eq(curationEntries.projectId, projects.id))
-            .where(inArray(curationEntries.listId, publicListIds))
+            .where(
+              and(
+                inArray(curationEntries.listId, publicListIds),
+                eq(projects.discoveryStatus, "PUBLIC"),
+              ),
+            )
             .orderBy(desc(curationEntries.createdAt))
         : [];
 
@@ -136,6 +141,7 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const project = await getProjectBySlugOrThrow(body.projectSlug);
+    assertProjectVisibleToCaller(project, user);
 
     const [existingEntry] = await db
       .select({ id: curationEntries.id })

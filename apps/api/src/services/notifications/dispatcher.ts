@@ -28,6 +28,30 @@ export interface ExternalNotificationJobData {
 }
 
 const MAX_OUTBOX_ITEMS = 200;
+export const MAX_CONCURRENT_EXTERNAL_DELIVERIES = 5;
+const MAX_QUEUED_EXTERNAL_DELIVERIES = 500;
+
+const SINGLE_EMAIL_REGEX =
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+export function isValidSingleEmail(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length < 3 || trimmed.length > 254) {
+    return false;
+  }
+  if (/[\r\n\0,<>;\s"']/.test(trimmed)) {
+    return false;
+  }
+  return SINGLE_EMAIL_REGEX.test(trimmed);
+}
+
+export function isValidTelegramTarget(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (/[\r\n\0\s]/.test(trimmed)) {
+    return false;
+  }
+  return /^@[a-zA-Z0-9_]{5,32}$/.test(trimmed) || /^-?\d{5,20}$/.test(trimmed);
+}
 
 const localOutbox: Array<{
   channel: "TELEGRAM" | "EMAIL" | "WEBHOOK";
@@ -233,6 +257,24 @@ export async function deliverExternalNotification(
   }
 
   if (channel === "EMAIL") {
+    if (!isValidSingleEmail(endpointOrTarget)) {
+      await executor.insert(notifications).values({
+        userId,
+        projectId,
+        type,
+        title,
+        body,
+        payloadJson: {
+          ...payload,
+          channelError: "Invalid single email target",
+        },
+        channel: "EMAIL",
+        deliveryStatus: "FAILED",
+        isRead: true,
+      });
+      return;
+    }
+
     const transporter = getSmtpTransporter();
     let deliveryStatus: "DELIVERED" | "FAILED" = "DELIVERED";
     let mode: "smtp" | "local_outbox" = "local_outbox";
@@ -273,6 +315,105 @@ export async function deliverExternalNotification(
   }
 }
 
+export async function sendChannelVerificationChallenge(params: {
+  channel: "EMAIL" | "TELEGRAM";
+  endpointOrTarget: string;
+  token: string;
+}): Promise<void> {
+  const title = `${env.branding.appName} ${params.channel} Verification`;
+  const body = `Your ${params.channel} notification verification token is: ${params.token}`;
+
+  if (params.channel === "EMAIL") {
+    if (!isValidSingleEmail(params.endpointOrTarget)) return;
+    const transporter = getSmtpTransporter();
+    if (transporter) {
+      await transporter
+        .sendMail({
+          from: env.SMTP_FROM,
+          to: params.endpointOrTarget,
+          subject: `[${env.branding.appName}] Verify notification channel`,
+          text: body,
+        })
+        .catch(() => undefined);
+    } else {
+      pushOutboxItem({
+        channel: "EMAIL",
+        target: params.endpointOrTarget,
+        title,
+        body,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    return;
+  }
+
+  if (params.channel === "TELEGRAM") {
+    if (!isValidTelegramTarget(params.endpointOrTarget)) return;
+    const botToken = env.TELEGRAM_BOT_TOKEN.trim();
+    if (botToken) {
+      await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          chat_id: params.endpointOrTarget,
+          text: `${title}\n\n${body}`,
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => undefined);
+    } else {
+      pushOutboxItem({
+        channel: "TELEGRAM",
+        target: params.endpointOrTarget,
+        title,
+        body,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+}
+
+let activeExternalDeliveries = 0;
+const pendingExternalDeliveries: ExternalNotificationJobData[] = [];
+
+function drainExternalDeliveryQueue(): void {
+  while (
+    activeExternalDeliveries < MAX_CONCURRENT_EXTERNAL_DELIVERIES &&
+    pendingExternalDeliveries.length > 0
+  ) {
+    const nextJob = pendingExternalDeliveries.shift()!;
+    activeExternalDeliveries += 1;
+    void deliverExternalNotification(nextJob)
+      .catch((err) => {
+        console.error("[notifications] Async external delivery error:", err);
+      })
+      .finally(() => {
+        activeExternalDeliveries = Math.max(0, activeExternalDeliveries - 1);
+        drainExternalDeliveryQueue();
+      });
+  }
+}
+
+export function enqueueInProcessExternalDelivery(jobData: ExternalNotificationJobData): boolean {
+  if (pendingExternalDeliveries.length >= MAX_QUEUED_EXTERNAL_DELIVERIES) {
+    return false;
+  }
+  pendingExternalDeliveries.push(jobData);
+  setImmediate(drainExternalDeliveryQueue);
+  return true;
+}
+
+export function getExternalDeliveryConcurrencyStats(): {
+  active: number;
+  queued: number;
+  maxConcurrent: number;
+} {
+  return {
+    active: activeExternalDeliveries,
+    queued: pendingExternalDeliveries.length,
+    maxConcurrent: MAX_CONCURRENT_EXTERNAL_DELIVERIES,
+  };
+}
+
 export async function dispatchNotification(
   input: DispatchNotificationInput,
   executor: DbExecutor = db,
@@ -305,6 +446,9 @@ export async function dispatchNotification(
 
   for (const cfg of channelConfigs) {
     if (cfg.channel === "IN_APP") continue;
+    if ((cfg.channel === "EMAIL" || cfg.channel === "TELEGRAM") && !cfg.verifiedAt) {
+      continue;
+    }
 
     const jobData: ExternalNotificationJobData = {
       userId: input.userId,
@@ -326,11 +470,7 @@ export async function dispatchNotification(
     if (env.NODE_ENV === "test") {
       await deliverExternalNotification(jobData, executor);
     } else {
-      setImmediate(() => {
-        void deliverExternalNotification(jobData).catch((err) => {
-          console.error("[notifications] Async external delivery error:", err);
-        });
-      });
+      enqueueInProcessExternalDelivery(jobData);
     }
   }
 }

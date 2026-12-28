@@ -1040,6 +1040,7 @@ describe("ForkPlay API Integration Suite", () => {
     const forkGraphRes = await app.inject({
       method: "GET",
       url: `/api/projects/${parasiteSlug}/fork-graph`,
+      headers: { authorization: `Bearer ${eveAuth.token}` },
     });
     expect(forkGraphRes.statusCode).toBe(200);
     expect(forkGraphRes.json().nodes.some((n: { slug: string }) => n.slug === "coral-drift")).toBe(

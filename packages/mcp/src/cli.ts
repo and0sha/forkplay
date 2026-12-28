@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { lstat, open, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { BountyStatus, ForkType } from "@forkplay/shared";
+import { ForkPlayManifestSchema, type BountyStatus, type ForkType } from "@forkplay/shared";
 import type { Hex } from "viem";
 import { z } from "zod";
 import {
@@ -31,12 +31,22 @@ interface ParsedArgs {
   flags: Record<string, string | boolean>;
 }
 
+const BOOLEAN_CLI_FLAGS = new Set(["submit", "ai", "force", "write-manifest", "help", "h"]);
+
 export function parseCliArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]!;
+    if (token === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (token === "-h") {
+      flags.help = true;
+      continue;
+    }
     if (!token.startsWith("--")) {
       positionals.push(token);
       continue;
@@ -44,15 +54,31 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
 
     const eqIdx = token.indexOf("=");
     if (eqIdx !== -1) {
-      const key = token.slice(2, eqIdx);
+      const rawKey = token.slice(2, eqIdx);
+      const key = rawKey === "h" ? "help" : rawKey;
       const val = token.slice(eqIdx + 1);
-      flags[key] = val;
+      if (BOOLEAN_CLI_FLAGS.has(rawKey)) {
+        const lower = val.trim().toLowerCase();
+        if (lower === "false" || lower === "0" || lower === "no") {
+          flags[key] = false;
+        } else {
+          flags[key] = true;
+        }
+      } else {
+        flags[key] = val;
+      }
       continue;
     }
 
-    const key = token.slice(2);
+    const rawKey = token.slice(2);
+    const key = rawKey === "h" ? "help" : rawKey;
+    if (BOOLEAN_CLI_FLAGS.has(rawKey)) {
+      flags[key] = true;
+      continue;
+    }
+
     const next = argv[i + 1];
-    if (next !== undefined && !next.startsWith("--")) {
+    if (next !== undefined && !next.startsWith("--") && next !== "-h") {
       flags[key] = next;
       i += 1;
     } else {
@@ -115,7 +141,7 @@ function printHelp(io: CliIo): void {
       "",
       "Usage:",
       "  forkplay bounties [--project <slug>] [--status OPEN] [--api <url>] [--token-file <path>]",
-      "  forkplay context <slug> [--write-manifest] [--out <path>] [--api <url>] [--token-file <path>]",
+      "  forkplay context <slug> [--write-manifest] [--out <path>] [--force] [--api <url>] [--token-file <path>]",
       "  forkplay check [dir] [--parent <slug>] [--api <url>] [--token-file <path>]",
       "  forkplay sign-pr --bounty <uuid> --pr <num> [--url <prUrl>] [--submit] [--ai] [--key-file <path>] [--token-file <path>]",
       "  forkplay fork --parent <slug> --owner <ghOwner> --repo <ghRepo> [--manifest forkplay.json] [--bps <num>] [--key-file <path>] [--token-file <path>]",
@@ -200,13 +226,43 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           return 1;
         }
         const ctx = await client.getProjectContext(slug);
-        if (flags["write-manifest"]) {
-          const outPath = path.resolve(getStringFlag(flags, "out") ?? "forkplay.json");
-          await writeFile(
-            outPath,
-            `${JSON.stringify(ctx.forkManifestTemplate, null, 2)}\n`,
-            "utf8",
-          );
+        const hasOutFlag = Object.prototype.hasOwnProperty.call(flags, "out");
+        if (flags["write-manifest"] || hasOutFlag) {
+          const explicitOut = getStringFlag(flags, "out");
+          if (hasOutFlag && !explicitOut) {
+            io.stderr("Error: --out requires a valid file path");
+            return 1;
+          }
+          const rawOut = explicitOut ?? "forkplay.json";
+          if (rawOut.includes("\0")) {
+            io.stderr("Error: invalid --out file path");
+            return 1;
+          }
+          const outPath = path.resolve(rawOut);
+          const validatedManifest = ForkPlayManifestSchema.parse(ctx.forkManifestTemplate);
+          try {
+            const existingStat = await lstat(outPath);
+            if (existingStat.isSymbolicLink()) {
+              io.stderr(`Error: refusing to write manifest through symbolic link "${outPath}"`);
+              return 1;
+            }
+          } catch (statErr) {
+            if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+              throw statErr;
+            }
+          }
+          try {
+            await writeFile(outPath, `${JSON.stringify(validatedManifest, null, 2)}\n`, {
+              encoding: "utf8",
+              flag: flags.force === true ? "w" : "wx",
+            });
+          } catch (writeErr) {
+            if ((writeErr as NodeJS.ErrnoException)?.code === "EEXIST") {
+              io.stderr(`Error: refusing to overwrite existing file "${outPath}" without --force.`);
+              return 1;
+            }
+            throw writeErr;
+          }
           io.stderr(`Wrote fork manifest template to ${outPath}`);
         }
         io.stdout(JSON.stringify(ctx, null, 2));

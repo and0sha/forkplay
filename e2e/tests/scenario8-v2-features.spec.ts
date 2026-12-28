@@ -101,6 +101,23 @@ function createMinimalValidZipBuffer(filename: string, content: string): Buffer 
   return Buffer.concat([localHeader, dataBuf, centralHeader, eocd]);
 }
 
+async function getCookieCsrfHeaders(page: Page): Promise<Record<string, string>> {
+  const origin = new URL(WEB_BASE_URL).origin;
+  const cookies = await page.context().cookies(WEB_BASE_URL);
+  let csrfToken = cookies.find((c) => c.name === "forkplay_csrf")?.value ?? "";
+  if (!csrfToken) {
+    const csrfRes = await page.request.get(`${WEB_BASE_URL}/api/auth/csrf`);
+    if (csrfRes.ok()) {
+      const json = (await csrfRes.json().catch(() => null)) as { csrfToken?: string } | null;
+      csrfToken = json?.csrfToken ?? "";
+    }
+  }
+  return {
+    Origin: origin,
+    ...(csrfToken ? { "X-CSRF-Token": csrfToken } : {}),
+  };
+}
+
 test.describe("Scenario 8 — Platform v2 Features (Sandbox, Media, Social, Fork-Diff, Uploads, Visual Search, i18n)", () => {
   test("Play Now sandbox launches with strict CSP, renders canvas, and starts playtime telemetry", async ({
     page,
@@ -203,10 +220,12 @@ test.describe("Scenario 8 — Platform v2 Features (Sandbox, Media, Social, Fork
       data: { walletAddress: ANVIL_ACCOUNTS[2].address },
     });
     expect(bobLogin.ok()).toBe(true);
+    const bobCsrfHeaders = await getCookieCsrfHeaders(page);
 
     const lowPlaytimeRes = await page.request.post(
       `${WEB_BASE_URL}/api/projects/coral-drift/reviews`,
       {
+        headers: bobCsrfHeaders,
         data: {
           rating: 5,
           title: "Unplayed review",
@@ -273,10 +292,12 @@ test.describe("Scenario 8 — Platform v2 Features (Sandbox, Media, Social, Fork
       data: { walletAddress: ANVIL_ACCOUNTS[1].address },
     });
     expect(noraLogin.ok()).toBe(true);
+    const noraCsrfHeaders = await getCookieCsrfHeaders(page);
 
     // 1. EICAR test string rejected (422)
     const eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
     const eicarRes = await page.request.post(`${WEB_BASE_URL}/api/uploads/direct`, {
+      headers: noraCsrfHeaders,
       data: {
         filename: "eicar.txt",
         mimeType: "text/plain",
@@ -290,6 +311,7 @@ test.describe("Scenario 8 — Platform v2 Features (Sandbox, Media, Social, Fork
     // 2. Windows PE MZ header rejected (422)
     const peBytes = Buffer.concat([Buffer.from("MZ"), Buffer.alloc(64, 0)]);
     const peRes = await page.request.post(`${WEB_BASE_URL}/api/uploads/direct`, {
+      headers: noraCsrfHeaders,
       data: {
         filename: "payload.exe",
         mimeType: "application/octet-stream",

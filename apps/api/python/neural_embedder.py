@@ -34,7 +34,15 @@ import re
 import sys
 import time
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from typing import Any
+
+try:
+    import defusedxml.ElementTree as DefusedET
+    from defusedxml import DefusedXmlException as _DefusedXmlException
+except ImportError:  # pragma: no cover
+    DefusedET = None  # type: ignore[assignment]
+    _DefusedXmlException = Exception  # type: ignore[assignment,misc]
 
 import numpy as np
 import torch
@@ -367,8 +375,258 @@ def _parse_svg_path(
     return subpaths
 
 
+ALLOWED_SVG_TAGS = frozenset({
+    "svg",
+    "g",
+    "defs",
+    "lineargradient",
+    "radialgradient",
+    "stop",
+    "clippath",
+    "mask",
+    "pattern",
+    "symbol",
+    "title",
+    "desc",
+    "metadata",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polygon",
+    "polyline",
+    "path",
+    "text",
+    "tspan",
+})
+
+ALLOWED_SVG_ATTRIBUTES = frozenset({
+    "id",
+    "class",
+    "version",
+    "viewbox",
+    "preserveaspectratio",
+    "width",
+    "height",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "d",
+    "points",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-miterlimit",
+    "opacity",
+    "transform",
+    "offset",
+    "stop-color",
+    "stop-opacity",
+    "gradientunits",
+    "gradienttransform",
+    "spreadmethod",
+    "patternunits",
+    "patterntransform",
+    "clippathunits",
+    "maskunits",
+    "style",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "letter-spacing",
+    "text-anchor",
+    "dominant-baseline",
+    "dx",
+    "dy",
+    "space",
+})
+
+ALLOWED_SVG_XMLNS = frozenset({"", "http://www.w3.org/2000/svg"})
+
+_XML_NAMED_ENTITIES: dict[str, str] = {
+    "lt": "<",
+    "gt": ">",
+    "amp": "&",
+    "quot": '"',
+    "apos": "'",
+    "colon": ":",
+    "tab": "\t",
+    "newline": "\n",
+}
+
+
+def _decode_svg_entities_iteratively(raw: str) -> str:
+    current = raw
+    for _ in range(6):
+        nxt = re.sub(
+            r"&#x0*([0-9a-fA-F]{1,8});?",
+            lambda m: chr(int(m.group(1), 16)) if 0 < int(m.group(1), 16) <= 0x10FFFF else "",
+            current,
+        )
+        nxt = re.sub(
+            r"&#0*(\d{1,8});?",
+            lambda m: chr(int(m.group(1), 10)) if 0 < int(m.group(1), 10) <= 0x10FFFF else "",
+            nxt,
+        )
+        nxt = re.sub(
+            r"&([a-zA-Z_][a-zA-Z0-9._-]*);",
+            lambda m: _XML_NAMED_ENTITIES.get(m.group(1).lower(), m.group(0)),
+            nxt,
+        )
+        if nxt == current:
+            break
+        current = nxt
+    return current
+
+
+def _skip_xml_prologue(text: str) -> int:
+    idx = 1 if text.startswith("\ufeff") else 0
+    n = len(text)
+    while idx < n:
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if text.startswith("<!--", idx):
+            end = text.find("-->", idx + 4)
+            if end == -1:
+                return idx
+            idx = end + 3
+            continue
+        if text.startswith("<?", idx):
+            end = text.find("?>", idx + 2)
+            if end == -1:
+                return idx
+            idx = end + 2
+            continue
+        break
+    return idx
+
+
+def _looks_like_svg(raw_bytes: bytes, mime_type: str | None = None) -> bool:
+    if mime_type and "svg" in mime_type.lower():
+        return True
+    if not raw_bytes:
+        return False
+
+    pos = 3 if raw_bytes.startswith(b"\xef\xbb\xbf") else 0
+    n = len(raw_bytes)
+    while pos < n and raw_bytes[pos] in (0x20, 0x09, 0x0A, 0x0D):
+        pos += 1
+    if pos >= n or raw_bytes[pos] != 0x3C:  # '<'
+        return False
+
+    text = raw_bytes.decode("utf-8", errors="ignore")
+    start_idx = _skip_xml_prologue(text)
+    rest = text[start_idx:]
+    if re.match(r"^<!(?:doctype|entity)\b", rest, re.IGNORECASE) and re.search(
+        r"<(?:[a-zA-Z0-9_-]+:)?svg\b", rest, re.IGNORECASE
+    ):
+        return True
+    return bool(re.match(r"^<(?:[a-zA-Z0-9_-]+:)?svg(?:\s|>|/|$)", rest, re.IGNORECASE))
+
+
+def _parse_svg_xml_safe(text: str, use_defused: bool = True) -> ET.Element:
+    if use_defused and DefusedET is not None:
+        try:
+            return DefusedET.fromstring(
+                text,
+                forbid_dtd=True,
+                forbid_entities=True,
+                forbid_external=True,
+            )
+        except _DefusedXmlException as exc:
+            raise ValueError(f"Unsafe SVG declaration rejected: {exc}") from exc
+        except ET.ParseError as exc:
+            raise ValueError(f"Malformed SVG XML: {exc}") from exc
+
+    # Strict fail-closed expat fallback when defusedxml is unavailable
+    def _reject_dtd(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError("Unsafe SVG declaration rejected (DTD/entity forbidden)")
+
+    def _reject_external(*_args: Any, **_kwargs: Any) -> int:
+        raise ValueError("Unsafe SVG external entity reference rejected")
+
+    et_parser = ET.XMLParser(target=ET.TreeBuilder())
+    raw_expat = getattr(et_parser, "parser", None)
+    if raw_expat is None:
+        raise ValueError("XML parser unavailable for safe SVG parsing")
+
+    raw_expat.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    raw_expat.StartDoctypeDeclHandler = _reject_dtd
+    raw_expat.EntityDeclHandler = _reject_dtd
+    raw_expat.UnparsedEntityDeclHandler = _reject_dtd
+    raw_expat.NotationDeclHandler = _reject_dtd
+    raw_expat.ElementDeclHandler = _reject_dtd
+    raw_expat.AttlistDeclHandler = _reject_dtd
+    raw_expat.ExternalEntityRefHandler = _reject_external
+
+    try:
+        et_parser.feed(text)
+        return et_parser.close()
+    except ValueError:
+        raise
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed SVG XML: {exc}") from exc
+
+
+def _decode_css_escapes_iteratively(raw: str) -> str:
+    current = raw
+    for _ in range(6):
+        nxt = re.sub(r"\\(?:\r\n|[\r\n\f])", "", current)
+
+        def _repl_hex(m: re.Match[str]) -> str:
+            cp = int(m.group(1), 16)
+            if cp <= 0 or cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+                return "\ufffd"
+            return chr(cp)
+
+        nxt = re.sub(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?", _repl_hex, nxt)
+        nxt = re.sub(r"\\([^\r\n\f])", r"\1", nxt)
+        if nxt == current:
+            break
+        current = nxt
+    return current
+
+
+def _assert_safe_svg_attribute_value(attr_name: str, attr_val: str) -> None:
+    decoded = _decode_svg_entities_iteratively(attr_val)
+    css_from_raw = _decode_css_escapes_iteratively(attr_val)
+    css_from_decoded = _decode_css_escapes_iteratively(decoded)
+    nested_entity = _decode_svg_entities_iteratively(css_from_decoded)
+    for raw_candidate in (attr_val, decoded, css_from_raw, css_from_decoded, nested_entity):
+        compact = re.sub(r"[\x00-\x20\x7f]+", "", raw_candidate).lower()
+        if (
+            re.search(r"(?:javascript|vbscript|data):", compact)
+            or re.search(r"(?:https?|file|ftp|ws|wss):", compact)
+            or "//" in compact
+            or "expression(" in compact
+            or "@import" in compact
+            or "-moz-binding" in compact
+            or "behavior:" in compact
+        ):
+            raise ValueError(f"Unsafe SVG attribute URI rejected: {attr_name}")
+        for m in re.finditer(r"url\(([^)]*)\)", compact):
+            target = m.group(1).strip("'\" ")
+            if not target.startswith("#"):
+                raise ValueError(f"Unsafe external SVG url() rejected in {attr_name}")
+
+
 def _validate_svg_tree(root: ET.Element) -> None:
-    forbidden_tags = {"script", "foreignobject", "iframe", "object", "embed"}
     stack: list[tuple[ET.Element, int]] = [(root, 0)]
     elem_count = 0
     while stack:
@@ -378,13 +636,36 @@ def _validate_svg_tree(root: ET.Element) -> None:
         elem_count += 1
         if elem_count > MAX_SVG_ELEMENTS:
             raise ValueError(f"SVG element count exceeds limit ({MAX_SVG_ELEMENTS})")
-        local_tag = elem.tag.split("}")[-1].lower()
-        if local_tag in forbidden_tags:
+
+        if elem.tag.startswith("{"):
+            ns_uri, local_raw = elem.tag[1:].split("}", 1)
+            if ns_uri not in ALLOWED_SVG_XMLNS:
+                raise ValueError(f"Unsafe SVG XML namespace rejected: {ns_uri}")
+            local_tag = local_raw.lower()
+        else:
+            local_tag = elem.tag.lower()
+
+        if local_tag not in ALLOWED_SVG_TAGS:
             raise ValueError(f"Unsafe SVG element rejected: {local_tag}")
+
         for attr_name, attr_val in elem.attrib.items():
-            local_attr = attr_name.split("}")[-1].lower()
-            if local_attr.startswith("on") or "javascript:" in attr_val.lower():
+            if attr_name.startswith("{"):
+                attr_ns, attr_local_raw = attr_name[1:].split("}", 1)
+                if attr_ns not in (
+                    "http://www.w3.org/2000/svg",
+                    "http://www.w3.org/XML/1998/namespace",
+                ):
+                    raise ValueError(f"Unsafe SVG attribute namespace rejected: {attr_name}")
+                local_attr = attr_local_raw.lower()
+            else:
+                local_attr = attr_name.lower()
+
+            if local_attr.startswith("on"):
+                raise ValueError(f"Unsafe SVG event attribute rejected: {local_attr}")
+            if local_attr not in ALLOWED_SVG_ATTRIBUTES:
                 raise ValueError(f"Unsafe SVG attribute rejected: {local_attr}")
+            _assert_safe_svg_attribute_value(local_attr, attr_val)
+
         for child in elem:
             stack.append((child, depth + 1))
 
@@ -398,23 +679,18 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
     except UnicodeDecodeError as exc:
         raise ValueError("Invalid UTF-8 in SVG payload") from exc
 
-    if re.search(
-        r"<(?:[a-z0-9_-]+:)?(?:script|foreignobject|iframe|object|embed)\b",
-        text,
-        re.IGNORECASE,
-    ):
-        raise ValueError("Unsafe SVG tag rejected")
-    if re.search(r"<!(?:entity|doctype)\b", text, re.IGNORECASE):
-        raise ValueError("Unsafe SVG declaration rejected")
-    if re.search(r"javascript\s*:", text, re.IGNORECASE) or re.search(
-        r"[\s\"'/]on[a-z]+\s*=", text, re.IGNORECASE
-    ):
-        raise ValueError("Unsafe SVG script URI or event handler rejected")
+    if "\x00" in text:
+        raise ValueError("Malformed SVG payload (null byte)")
 
-    try:
-        root = ET.fromstring(text)
-    except ET.ParseError as exc:
-        raise ValueError(f"Malformed SVG XML: {exc}") from exc
+    if text.startswith("\ufeff"):
+        text = text[1:]
+
+    if re.search(r"<!(?:entity|doctype|element|attlist|notation)\b", text, re.IGNORECASE):
+        raise ValueError("Unsafe SVG declaration rejected")
+    if "<![CDATA[" in text:
+        raise ValueError("Unsafe SVG CDATA section rejected")
+
+    root = _parse_svg_xml_safe(text)
 
     if _strip_ns(root.tag).lower() != "svg":
         raise ValueError("Root element is not <svg>")
@@ -601,9 +877,7 @@ def decode_image_bytes(raw_bytes: bytes, mime_type: str | None = None) -> Image.
     if len(raw_bytes) == 0 or len(raw_bytes) > MAX_RASTER_BYTES:
         raise ValueError(f"Image byte length must be 1..{MAX_RASTER_BYTES}")
 
-    head = raw_bytes[:512].decode("utf-8", errors="ignore").lower()
-    is_svg = (mime_type and "svg" in mime_type.lower()) or ("<svg" in head)
-    if is_svg:
+    if _looks_like_svg(raw_bytes, mime_type):
         return rasterize_svg_bytes(raw_bytes)
 
     try:
@@ -943,6 +1217,43 @@ def run_self_test() -> int:
     if too_big2 or not line2 or json.loads(line2).get("id") != "ok":
         raise AssertionError("Expected subsequent valid RPC line to parse cleanly after draining oversized line")
 
+    # 6. MED-06 SVG comment-padding (>512 bytes), DOCTYPE/ENTITY, defusedxml + fallback, and allowlist probes
+    padded_evil_svg = (
+        b"\xef\xbb\xbf   <?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        + b"<!-- " + b"P" * 1024 + b" -->\n"
+        + b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
+    )
+    if not _looks_like_svg(padded_evil_svg, "image/png"):
+        raise AssertionError("Comment-padded SVG (>512 bytes) was not detected as SVG")
+    try:
+        decode_image_bytes(padded_evil_svg, "image/png")
+        raise AssertionError("Comment-padded malicious SVG should have been rejected")
+    except ValueError:
+        pass
+
+    doctype_svg = '<!DOCTYPE svg [<!ENTITY xxe "boom">]><svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>'
+    for use_defused_flag in (True, False):
+        try:
+            _parse_svg_xml_safe(doctype_svg, use_defused=use_defused_flag)
+            raise AssertionError(f"DOCTYPE/ENTITY SVG should have been rejected (use_defused={use_defused_flag})")
+        except ValueError:
+            pass
+
+    for probe_name, bad_svg in [
+        ("use_tag", '<svg xmlns="http://www.w3.org/2000/svg"><use href="data:image/svg+xml;base64,PHN2Zz4="/></svg>'),
+        ("animate_tag", '<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href" values="javascript:alert(1)"/></svg>'),
+        ("set_tag", '<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="onmouseover" to="alert(1)"/></svg>'),
+        ("image_tag", '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.example/a.png"/></svg>'),
+        ("external_url_attr", '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" fill="url(https://evil.example/g)"/></svg>'),
+        ("entity_js_uri", '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="fill:&#x6a;avascript:alert(1)"/></svg>'),
+        ("css_escape_url", '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="fill:\\75rl(\\68\\74\\74\\70\\73\\3a\\2f\\2fevil.com/x)"/></svg>'),
+    ]:
+        try:
+            rasterize_svg_bytes(bad_svg.encode("utf-8"))
+            raise AssertionError(f"Unsafe SVG probe {probe_name} should have been rejected")
+        except ValueError:
+            pass
+
     report = {
         "ok": True,
         "health": health,
@@ -960,6 +1271,9 @@ def run_self_test() -> int:
             "negativeScaleSafe": True,
             "excessVerticesRejected": True,
             "oversizedRpcLineRejected": True,
+            "commentPaddedSvgRejected": True,
+            "doctypeEntityRejectedBothParsers": True,
+            "svgAllowlistEnforced": True,
         },
     }
     print(json.dumps(report, ensure_ascii=False))

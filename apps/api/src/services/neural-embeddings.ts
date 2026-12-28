@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { ApiErrorCode } from "@forkplay/shared";
-import { computeVisualEmbeddingFromBytes } from "@forkplay/provenance";
+import {
+  checkSsrfSafety,
+  computeVisualEmbeddingFromBytes,
+  ssrfSafeFetch,
+} from "@forkplay/provenance";
 import { env } from "../config/env.js";
 import { AppError } from "../utils/errors.js";
 
@@ -39,11 +43,311 @@ export interface NeuralWorkerHealthInfo {
 }
 
 export const STARTUP_TIMEOUT_MS = 150_000;
-export const REQUEST_TIMEOUT_MS = 20_000;
+export const REQUEST_TIMEOUT_MS = 45_000;
 export const MAX_QUEUE_DEPTH = 16;
 const MAX_RESTARTS = 3;
 const MAX_SVG_BYTES = 6 * 1024 * 1024;
+const MAX_SVG_ELEMENTS = 2_000;
+const MAX_SVG_DEPTH = 32;
 const GEMINI_OUTPUT_DIM = 768;
+
+const ALLOWED_SVG_TAGS = new Set([
+  "svg",
+  "g",
+  "defs",
+  "lineargradient",
+  "radialgradient",
+  "stop",
+  "clippath",
+  "mask",
+  "pattern",
+  "symbol",
+  "title",
+  "desc",
+  "metadata",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polygon",
+  "polyline",
+  "path",
+  "text",
+  "tspan",
+]);
+
+const ALLOWED_SVG_ATTRIBUTES = new Set([
+  "id",
+  "class",
+  "version",
+  "viewbox",
+  "preserveaspectratio",
+  "width",
+  "height",
+  "x",
+  "y",
+  "x1",
+  "y1",
+  "x2",
+  "y2",
+  "cx",
+  "cy",
+  "r",
+  "rx",
+  "ry",
+  "d",
+  "points",
+  "fill",
+  "fill-opacity",
+  "fill-rule",
+  "stroke",
+  "stroke-width",
+  "stroke-opacity",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-miterlimit",
+  "opacity",
+  "transform",
+  "offset",
+  "stop-color",
+  "stop-opacity",
+  "gradientunits",
+  "gradienttransform",
+  "spreadmethod",
+  "patternunits",
+  "patterntransform",
+  "clippathunits",
+  "maskunits",
+  "style",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "letter-spacing",
+  "text-anchor",
+  "dominant-baseline",
+  "dx",
+  "dy",
+  "xml:space",
+]);
+
+const ALLOWED_SVG_XMLNS_URIS = new Set([
+  "http://www.w3.org/2000/svg",
+  "http://www.w3.org/1999/xlink",
+  "http://www.w3.org/XML/1998/namespace",
+]);
+
+const XML_NAMED_ENTITIES: Record<string, string> = {
+  lt: "<",
+  gt: ">",
+  amp: "&",
+  quot: '"',
+  apos: "'",
+  colon: ":",
+  tab: "\t",
+  newline: "\n",
+};
+
+const STRICT_XML_STANDARD_ENTITIES = new Set(["lt", "gt", "amp", "quot", "apos"]);
+
+export function decodeSvgEntitiesIteratively(input: string): {
+  decoded: string;
+  hasUndeclaredEntity: boolean;
+} {
+  let current = input;
+  let hasUndeclaredEntity = false;
+
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = current
+      .replace(/&#x0*([0-9a-fA-F]{1,8});?/gi, (_m, hex: string) => {
+        const cp = Number.parseInt(hex, 16);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&#0*(\d{1,8});?/g, (_m, dec: string) => {
+        const cp = Number.parseInt(dec, 10);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&([a-zA-Z_][a-zA-Z0-9._-]*);/g, (_m, name: string) => {
+        const lower = name.toLowerCase();
+        if (lower in XML_NAMED_ENTITIES) {
+          if (!STRICT_XML_STANDARD_ENTITIES.has(lower)) {
+            hasUndeclaredEntity = true;
+          }
+          return XML_NAMED_ENTITIES[lower]!;
+        }
+        hasUndeclaredEntity = true;
+        return "";
+      });
+
+    if (next === current) break;
+    current = next;
+  }
+
+  return { decoded: current, hasUndeclaredEntity };
+}
+
+function skipXmlPrologue(text: string): number {
+  let idx = 0;
+  if (text.charCodeAt(0) === 0xfeff) {
+    idx = 1;
+  }
+  while (idx < text.length) {
+    // Skip whitespace
+    while (idx < text.length && /\s/.test(text[idx]!)) {
+      idx += 1;
+    }
+    if (text.startsWith("<!--", idx)) {
+      const endComment = text.indexOf("-->", idx + 4);
+      if (endComment === -1) return idx;
+      idx = endComment + 3;
+      continue;
+    }
+    if (text.startsWith("<?", idx)) {
+      const endPi = text.indexOf("?>", idx + 2);
+      if (endPi === -1) return idx;
+      idx = endPi + 2;
+      continue;
+    }
+    break;
+  }
+  return idx;
+}
+
+function isSvgPayload(bytes: Buffer, mimeType?: string): boolean {
+  if (mimeType?.toLowerCase().includes("svg")) {
+    return true;
+  }
+  if (bytes.length === 0) return false;
+
+  // Quick check: raster images (PNG/JPEG/GIF/WEBP) never start with BOM/whitespace + '<'
+  let start = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    start = 3;
+  }
+  while (
+    start < bytes.length &&
+    (bytes[start] === 0x20 ||
+      bytes[start] === 0x09 ||
+      bytes[start] === 0x0a ||
+      bytes[start] === 0x0d)
+  ) {
+    start += 1;
+  }
+  if (start >= bytes.length || bytes[start] !== 0x3c /* '<' */) {
+    return false;
+  }
+
+  const text = bytes.toString("utf8");
+  const pos = skipXmlPrologue(text);
+  const rest = text.slice(pos);
+  if (/^<!(?:doctype|entity)\b/i.test(rest) && /<(?:[a-zA-Z0-9_-]+:)?svg\b/i.test(rest)) {
+    return true;
+  }
+  return /^<(?:[a-zA-Z0-9_-]+:)?svg(?:\s|>|\/|$)/i.test(rest);
+}
+
+function stripAsciiControlAndWhitespace(input: string): string {
+  let out = "";
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code > 0x20 && code !== 0x7f) {
+      out += input[i]!;
+    }
+  }
+  return out;
+}
+
+export function decodeCssEscapesIteratively(input: string): string {
+  let current = input;
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = current
+      .replace(/\\(?:\r\n|[\r\n\f])/g, "")
+      .replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?/g, (_m, hex: string) => {
+        const cp = Number.parseInt(hex, 16);
+        if (cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          return "\uFFFD";
+        }
+        return String.fromCodePoint(cp);
+      })
+      .replace(/\\([^\r\n\f])/g, "$1");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function assertSafeSvgAttributeValue(attrName: string, rawVal: string): void {
+  if (rawVal.includes("<")) {
+    throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG attribute value");
+  }
+  const { decoded, hasUndeclaredEntity } = decodeSvgEntitiesIteratively(rawVal);
+  if (hasUndeclaredEntity) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      `Unsafe SVG entity reference in attribute: ${attrName}`,
+    );
+  }
+
+  const attrLower = attrName.toLowerCase();
+  if (attrLower === "xmlns" || attrLower.startsWith("xmlns:")) {
+    const uri = decoded.trim();
+    if (!ALLOWED_SVG_XMLNS_URIS.has(uri)) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Unsafe SVG namespace URI rejected in ${attrName}`,
+      );
+    }
+    return;
+  }
+
+  const cssDecodedFromRaw = decodeCssEscapesIteratively(rawVal);
+  const cssDecodedFromEntities = decodeCssEscapesIteratively(decoded);
+  const nestedEntityAfterCss = decodeSvgEntitiesIteratively(cssDecodedFromEntities).decoded;
+
+  // Strip ASCII control chars & whitespace to catch obfuscated URIs (e.g. java\tscript:, &#x6a;avascript:, \75rl(\68\74\74\70\73...))
+  const candidates = [
+    stripAsciiControlAndWhitespace(rawVal).toLowerCase(),
+    stripAsciiControlAndWhitespace(decoded).toLowerCase(),
+    stripAsciiControlAndWhitespace(cssDecodedFromRaw).toLowerCase(),
+    stripAsciiControlAndWhitespace(cssDecodedFromEntities).toLowerCase(),
+    stripAsciiControlAndWhitespace(nestedEntityAfterCss).toLowerCase(),
+  ];
+
+  for (const candidate of candidates) {
+    if (
+      /(?:javascript|vbscript|data):/i.test(candidate) ||
+      /(?:https?|file|ftp|ws|wss):/i.test(candidate) ||
+      candidate.includes("//") ||
+      candidate.includes("expression(") ||
+      candidate.includes("@import") ||
+      candidate.includes("-moz-binding") ||
+      candidate.includes("behavior:")
+    ) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Unsafe SVG script URI or external reference rejected",
+      );
+    }
+
+    // Check url(...) references — only local fragment references url(#id) are permitted
+    const urlRefs = candidate.matchAll(/url\(([^)]*)\)/gi);
+    for (const match of urlRefs) {
+      const target = (match[1] ?? "").replace(/^['"]|['"]$/g, "").trim();
+      if (!target.startsWith("#")) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Unsafe external or non-fragment SVG url() reference rejected",
+        );
+      }
+    }
+  }
+}
 
 export function l2NormalizeVector(vec: readonly number[]): number[] {
   let sumSq = 0;
@@ -102,9 +406,7 @@ export function assertValidUnitVector(vec: readonly number[], label = "embedding
 }
 
 export function validateSvgSafety(bytes: Buffer, mimeType?: string): void {
-  const head = bytes.subarray(0, Math.min(bytes.length, 512)).toString("utf8").toLowerCase();
-  const isSvg = Boolean(mimeType?.toLowerCase().includes("svg")) || head.includes("<svg");
-  if (!isSvg) return;
+  if (!isSvgPayload(bytes, mimeType)) return;
 
   if (bytes.length === 0 || bytes.length > MAX_SVG_BYTES) {
     throw new AppError(
@@ -114,35 +416,229 @@ export function validateSvgSafety(bytes: Buffer, mimeType?: string): void {
     );
   }
 
-  const text = bytes.toString("utf8");
-  const lower = text.toLowerCase();
-  if (!lower.includes("<svg") || !lower.includes("</svg>")) {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed UTF-8 SVG payload");
+  }
+
+  if (text.includes("\0")) {
+    throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG payload (null byte)");
+  }
+
+  let pos = 0;
+  if (text.charCodeAt(0) === 0xfeff) {
+    pos = 1;
+  }
+
+  const stack: string[] = [];
+  let seenRootSvg = false;
+  let rootClosed = false;
+  let elementCount = 0;
+
+  while (pos < text.length) {
+    const ltIdx = text.indexOf("<", pos);
+    const textChunk = ltIdx === -1 ? text.slice(pos) : text.slice(pos, ltIdx);
+
+    if (textChunk.length > 0) {
+      if (stack.length === 0 && textChunk.trim().length > 0) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG payload");
+      }
+      const decodedText = decodeSvgEntitiesIteratively(textChunk);
+      if (decodedText.hasUndeclaredEntity) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Unsafe SVG undeclared entity reference rejected",
+        );
+      }
+    }
+
+    if (ltIdx === -1) break;
+    pos = ltIdx;
+
+    if (text.startsWith("<!--", pos)) {
+      const endComment = text.indexOf("-->", pos + 4);
+      if (endComment === -1) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG XML comment");
+      }
+      pos = endComment + 3;
+      continue;
+    }
+
+    if (text.startsWith("<?", pos)) {
+      const endPi = text.indexOf("?>", pos + 2);
+      if (endPi === -1) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Malformed SVG processing instruction",
+        );
+      }
+      const piBody = text.slice(pos + 2, endPi);
+      if (seenRootSvg || !/^xml(?:\s|$)/i.test(piBody.trim())) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Unsafe SVG processing instruction rejected",
+        );
+      }
+      pos = endPi + 2;
+      continue;
+    }
+
+    if (text.startsWith("<![CDATA[", pos)) {
+      throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Unsafe SVG CDATA section rejected");
+    }
+
+    if (text.startsWith("<!", pos)) {
+      const declMatch = text.slice(pos, pos + 32).match(/^<!([a-zA-Z0-9_-]+)/);
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Unsafe SVG declaration rejected: <!${declMatch?.[1] ?? ""}`,
+      );
+    }
+
+    if (text.startsWith("</", pos)) {
+      const closeMatch = text.slice(pos).match(/^<\/([a-zA-Z_][a-zA-Z0-9_.:-]*)\s*>/);
+      if (!closeMatch || !closeMatch[1]) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG closing tag");
+      }
+      const rawTag = closeMatch[1];
+      const localTag = (rawTag.includes(":") ? rawTag.split(":").pop()! : rawTag).toLowerCase();
+      const top = stack.pop();
+      if (!top || top !== localTag) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG element nesting");
+      }
+      if (stack.length === 0) {
+        rootClosed = true;
+      }
+      pos += closeMatch[0].length;
+      continue;
+    }
+
+    // Opening or self-closing tag
+    if (rootClosed) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Malformed SVG payload (trailing elements after root)",
+      );
+    }
+
+    const tagNameMatch = text.slice(pos).match(/^<([a-zA-Z_][a-zA-Z0-9_.:-]*)(?=[\s/>])/);
+    if (!tagNameMatch || !tagNameMatch[1]) {
+      throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG opening tag");
+    }
+    const rawTag = tagNameMatch[1];
+    const localTag = (rawTag.includes(":") ? rawTag.split(":").pop()! : rawTag).toLowerCase();
+
+    if (!seenRootSvg) {
+      if (localTag !== "svg") {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG root element");
+      }
+      seenRootSvg = true;
+    }
+
+    if (!ALLOWED_SVG_TAGS.has(localTag)) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Unsafe SVG tag rejected: <${rawTag}>`,
+      );
+    }
+
+    elementCount += 1;
+    if (elementCount > MAX_SVG_ELEMENTS || stack.length + 1 > MAX_SVG_DEPTH) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "SVG complexity exceeds depth or element limit",
+      );
+    }
+
+    pos += tagNameMatch[0].length;
+    const seenAttrs = new Set<string>();
+    let selfClosing = false;
+
+    while (pos < text.length) {
+      while (pos < text.length && /\s/.test(text[pos]!)) {
+        pos += 1;
+      }
+      if (pos >= text.length) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed unclosed SVG tag");
+      }
+      if (text.startsWith("/>", pos)) {
+        selfClosing = true;
+        pos += 2;
+        break;
+      }
+      if (text[pos] === ">") {
+        pos += 1;
+        break;
+      }
+
+      const attrMatch = text.slice(pos).match(/^([a-zA-Z_][a-zA-Z0-9_.:-]*)\s*=\s*(['"])/);
+      if (!attrMatch || !attrMatch[1] || !attrMatch[2]) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG attribute syntax");
+      }
+      const attrName = attrMatch[1];
+      const quoteChar = attrMatch[2];
+      pos += attrMatch[0].length;
+
+      const closeQuoteIdx = text.indexOf(quoteChar, pos);
+      if (closeQuoteIdx === -1) {
+        throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Unterminated SVG attribute value");
+      }
+      const attrVal = text.slice(pos, closeQuoteIdx);
+      pos = closeQuoteIdx + 1;
+
+      const attrLower = attrName.toLowerCase();
+      if (seenAttrs.has(attrLower)) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `Duplicate SVG attribute rejected: ${attrName}`,
+        );
+      }
+      seenAttrs.add(attrLower);
+
+      const localAttr = attrLower.includes(":")
+        ? attrLower.split(":").slice(1).join(":")
+        : attrLower;
+      if (localAttr.startsWith("on")) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `Unsafe SVG script URI or event handler rejected: ${attrName}`,
+        );
+      }
+
+      const isXmlnsAttr = attrLower === "xmlns" || /^xmlns:[a-z0-9_-]+$/.test(attrLower);
+      if (!isXmlnsAttr && !ALLOWED_SVG_ATTRIBUTES.has(attrLower)) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `Unsafe SVG attribute rejected: ${attrName}`,
+        );
+      }
+
+      assertSafeSvgAttributeValue(attrName, attrVal);
+    }
+
+    if (selfClosing) {
+      if (stack.length === 0) {
+        rootClosed = true;
+      }
+    } else {
+      stack.push(localTag);
+    }
+  }
+
+  if (!seenRootSvg || !rootClosed || stack.length !== 0) {
     throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Malformed SVG payload");
-  }
-  const dangerousTagMatch = text.match(
-    /<(?:[a-z0-9_-]+:)?(?:script|foreignobject|iframe|object|embed)\b/i,
-  );
-  if (dangerousTagMatch) {
-    throw new AppError(
-      400,
-      ApiErrorCode.VALIDATION_ERROR,
-      `Unsafe SVG tag rejected: ${dangerousTagMatch[0]}`,
-    );
-  }
-  const dangerousDeclMatch = text.match(/<!(?:entity|doctype)\b/i);
-  if (dangerousDeclMatch) {
-    throw new AppError(
-      400,
-      ApiErrorCode.VALIDATION_ERROR,
-      `Unsafe SVG declaration rejected: ${dangerousDeclMatch[0]}`,
-    );
-  }
-  if (/javascript\s*:/i.test(text) || /[\s"'/]on[a-z]+\s*=/i.test(text)) {
-    throw new AppError(
-      400,
-      ApiErrorCode.VALIDATION_ERROR,
-      "Unsafe SVG script URI or event handler rejected",
-    );
   }
 }
 
@@ -752,10 +1248,115 @@ export function resolveGeminiApiKey(): string {
   return env.GEMINI_API_KEY.trim() || env.EMBEDDING_API_KEY.trim();
 }
 
+function isLocalLoopbackHostname(hostname: string): boolean {
+  const clean = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  return clean === "127.0.0.1" || clean === "localhost" || clean === "::1";
+}
+
+export function validateEmbeddingBaseUrl(rawUrl: string, defaultBaseUrl: string): string {
+  const candidate = rawUrl.trim() || defaultBaseUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new AppError(400, ApiErrorCode.UNSAFE_LINK, "Invalid external embedding base URL");
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new AppError(
+      400,
+      ApiErrorCode.UNSAFE_LINK,
+      "External embedding base URL must not contain credentials",
+    );
+  }
+  if (parsed.search || parsed.hash) {
+    throw new AppError(
+      400,
+      ApiErrorCode.UNSAFE_LINK,
+      "External embedding base URL must not contain query or hash components",
+    );
+  }
+
+  const isProd = env.NODE_ENV === "production";
+  if (isProd && parsed.protocol !== "https:") {
+    throw new AppError(
+      400,
+      ApiErrorCode.UNSAFE_LINK,
+      "External embedding base URL must use HTTPS in production",
+    );
+  }
+
+  if (!isProd && isLocalLoopbackHostname(parsed.hostname)) {
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new AppError(
+        400,
+        ApiErrorCode.UNSAFE_LINK,
+        "External embedding base URL must use http or https",
+      );
+    }
+    return parsed.toString().replace(/\/+$/, "");
+  }
+
+  const ssrf = checkSsrfSafety(parsed.toString(), { requireHttps: isProd });
+  if (!ssrf.ok || !ssrf.parsed) {
+    throw new AppError(
+      400,
+      ApiErrorCode.UNSAFE_LINK,
+      ssrf.reason ?? "External embedding base URL blocked by SSRF policy",
+    );
+  }
+
+  return ssrf.parsed.toString().replace(/\/+$/, "");
+}
+
+export async function safeExternalApiFetch(
+  targetUrl: string,
+  init: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  } = {},
+): Promise<{
+  ok: boolean;
+  status: number;
+  json: () => Promise<unknown>;
+}> {
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    throw new AppError(400, ApiErrorCode.UNSAFE_LINK, "Invalid external API URL");
+  }
+
+  const isProd = env.NODE_ENV === "production";
+  if (!isProd && isLocalLoopbackHostname(parsed.hostname)) {
+    return fetch(parsed.toString(), {
+      method: init.method,
+      headers: init.headers,
+      body: init.body,
+      signal: init.signal,
+      redirect: "error",
+    });
+  }
+
+  return ssrfSafeFetch(parsed.toString(), {
+    method: init.method,
+    headers: init.headers,
+    body: init.body,
+    signal: init.signal,
+    requireHttps: isProd,
+    redirect: "error",
+  });
+}
+
 function resolveGeminiBaseUrl(): string {
-  return (env.EMBEDDING_BASE_URL.trim() || "https://generativelanguage.googleapis.com").replace(
-    /\/+$/,
-    "",
+  return validateEmbeddingBaseUrl(
+    env.EMBEDDING_BASE_URL,
+    "https://generativelanguage.googleapis.com",
   );
 }
 
@@ -789,14 +1390,17 @@ async function callGeminiEmbedContent(params: {
   }
 
   const baseUrl = resolveGeminiBaseUrl();
-  const url = `${baseUrl}/v1beta/models/${encodeURIComponent(params.model)}:embedContent?key=${encodeURIComponent(apiKey)}`;
+  const url = `${baseUrl}/v1beta/models/${encodeURIComponent(params.model)}:embedContent`;
 
   const startedAt = performance.now();
-  let res: Response;
+  let res: Awaited<ReturnType<typeof safeExternalApiFetch>>;
   try {
-    res = await fetch(url, {
+    res = await safeExternalApiFetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
       body: JSON.stringify({
         content: { parts: params.parts },
         outputDimensionality: GEMINI_OUTPUT_DIM,
@@ -804,21 +1408,17 @@ async function callGeminiEmbedContent(params: {
       signal: AbortSignal.timeout(12_000),
     });
   } catch (err) {
-    throw new AppError(
-      502,
-      ApiErrorCode.INTERNAL_ERROR,
-      `Gemini embedding request failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    if (err instanceof AppError) throw err;
+    throw new AppError(502, ApiErrorCode.INTERNAL_ERROR, "Gemini embedding API request failed");
   }
 
   if (!res.ok) {
-    const bodyText = await res.text().catch(() => "");
     throw new AppError(
       res.status >= 400 && res.status < 500 ? res.status : 502,
       res.status === 401 || res.status === 403
         ? ApiErrorCode.INVALID_SIGNATURE
         : ApiErrorCode.INTERNAL_ERROR,
-      `Gemini embedding API returned HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ""}`,
+      `Gemini embedding API returned HTTP ${res.status}`,
     );
   }
 

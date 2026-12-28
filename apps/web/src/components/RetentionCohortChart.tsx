@@ -190,12 +190,19 @@ export function RetentionCohortChart({ retention }: { retention: RetentionAnalyt
                     tabIndex={0}
                     role="button"
                     aria-label={`${pt.label}: ${formatPct(pt.rate)} (${pt.retained} of ${pt.eligible})`}
-                    className="cursor-pointer focus:outline-none"
+                    className="cursor-pointer focus-visible:outline-2 focus-visible:outline-[#c93b00]"
                     onMouseEnter={() => setSelectedDay(pt.day)}
                     onFocus={() => setSelectedDay(pt.day)}
                     onClick={() => {
                       playKeyClick();
                       setSelectedDay(pt.day);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        playKeyClick();
+                        setSelectedDay(pt.day);
+                      }
                     }}
                   >
                     <circle

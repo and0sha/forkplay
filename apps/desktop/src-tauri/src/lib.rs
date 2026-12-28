@@ -13,8 +13,9 @@ use url::Url;
 use crate::error::DesktopError;
 use crate::installer::{
     install_native_game as run_install, list_installed_games as scan_installed_games,
-    validate_cli_args, validate_entrypoint_for_runtime, validate_mandatory_asset_id, validate_slug,
-    verify_installed_game_integrity, InstallGameRequest,
+    validate_cli_args, validate_entrypoint_for_runtime, validate_mandatory_asset_id,
+    validate_resolved_url, validate_slug, verify_installed_game_integrity, InstallGameRequest,
+    SsrfSafeDnsResolver,
 };
 use crate::launcher::{
     launch_native_game as run_launch, stop_native_game as run_stop, validate_launch_extra_args,
@@ -22,7 +23,7 @@ use crate::launcher::{
 };
 use crate::state::{
     ActiveSessionInfo, DesktopConfig, DesktopState, DesktopStatus, GameExitedEvent, InstallReceipt,
-    InstalledGameSummary, PlaytimeUpdateEvent,
+    InstalledGameSummary, PlaytimeUpdateEvent, ZeroizingToken,
 };
 use crate::telemetry::{TelemetryEventSink, TelemetryIntervals};
 
@@ -287,14 +288,17 @@ impl TelemetryEventSink for TauriTelemetrySink {
     }
 }
 
-pub async fn probe_url_online(base_url: &str) -> bool {
-    let Ok(parsed) = Url::parse(base_url.trim()) else {
+async fn probe_url_with_policy(target_url: &str, allowed_origin: &Url) -> bool {
+    let Ok(parsed) = Url::parse(target_url.trim()) else {
         return false;
     };
-    if !matches!(parsed.scheme(), "http" | "https") {
+    if validate_resolved_url(&parsed, allowed_origin).is_err() {
         return false;
     }
+    let resolver = Arc::new(SsrfSafeDnsResolver::from_api_base(allowed_origin));
     let Ok(client) = reqwest::Client::builder()
+        .dns_resolver(resolver)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1500))
         .build()
     else {
@@ -306,6 +310,23 @@ pub async fn probe_url_online(base_url: &str) -> bool {
     }
 }
 
+pub async fn probe_url_online(base_url: &str) -> bool {
+    let Ok(strict_origin) = Url::parse("https://public-probe.forkplay.invalid") else {
+        return false;
+    };
+    probe_url_with_policy(base_url, &strict_origin).await
+}
+
+pub async fn probe_configured_web_online(target_url: &str, web_base_url: &str) -> bool {
+    let Ok(allowed_origin) = Url::parse(web_base_url.trim()) else {
+        return false;
+    };
+    if !matches!(allowed_origin.scheme(), "http" | "https") {
+        return false;
+    }
+    probe_url_with_policy(target_url, &allowed_origin).await
+}
+
 #[tauri::command]
 async fn check_platform_online(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -314,7 +335,7 @@ async fn check_platform_online(
         let cfg = state.config.read().await;
         cfg.web_base_url.clone()
     };
-    Ok(probe_url_online(&web_url).await)
+    Ok(probe_configured_web_online(&web_url, &web_url).await)
 }
 
 #[tauri::command]
@@ -338,7 +359,7 @@ async fn get_desktop_status(
         (running.len(), running.keys().cloned().collect())
     };
     let installed_count = scan_installed_games(&install_root, &running_slugs)?.len();
-    let platform_online = probe_url_online(&web_base_url).await;
+    let platform_online = probe_configured_web_online(&web_base_url, &web_base_url).await;
 
     Ok(DesktopStatus {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -355,11 +376,11 @@ async fn get_desktop_status(
 pub async fn update_desktop_auth_token(state: &DesktopState, token: Option<String>) -> bool {
     let mut cfg = state.config.write().await;
     cfg.auth_token = token.and_then(|t| {
-        let trimmed = t.trim().to_string();
+        let trimmed = t.trim();
         if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed)
+            Some(ZeroizingToken::new(trimmed))
         }
     });
     cfg.auth_token.is_some()
@@ -500,7 +521,7 @@ async fn open_platform_view(
         )));
     }
 
-    if !probe_url_online(target.as_str()).await {
+    if !probe_configured_web_online(target.as_str(), &web_base).await {
         return Ok(false);
     }
 
@@ -554,7 +575,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let nav_web_url = initial_web_url;
             tauri::async_runtime::spawn(async move {
-                if probe_url_online(&nav_web_url).await {
+                if probe_configured_web_online(&nav_web_url, &nav_web_url).await {
                     if let (Ok(parsed), Some(win)) =
                         (Url::parse(&nav_web_url), handle.get_webview_window("main"))
                     {
@@ -750,5 +771,81 @@ mod tests {
             assert!(cfg.auth_token.is_none());
             assert_eq!(cfg.api_base_url, "https://api.forkplay.example");
         }
+    }
+
+    #[tokio::test]
+    async fn probe_url_online_rejects_private_and_ssrf_urls_and_does_not_follow_redirects() {
+        use axum::{response::Redirect, routing::get, Router};
+
+        let ssrf_target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = ssrf_target_hits.clone();
+        let target_app = Router::new().route(
+            "/secret",
+            get(move || {
+                let hits = target_hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "secret"
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_handle = tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+
+        let redirect_url = format!("http://{target_addr}/secret");
+        let redirect_url_clone = redirect_url.clone();
+        let source_app = Router::new().route(
+            "/",
+            get(move || {
+                let loc = redirect_url_clone.clone();
+                async move { Redirect::temporary(&loc) }
+            }),
+        );
+        let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind source");
+        let source_addr = source_listener.local_addr().expect("source addr");
+        let source_handle = tokio::spawn(async move {
+            let _ = axum::serve(source_listener, source_app).await;
+        });
+
+        // probe_url_online MUST reject private, loopback, metadata, internal, single-label, and file URLs
+        let source_http = format!("http://{source_addr}/");
+        for blocked in [
+            source_http.as_str(),
+            redirect_url.as_str(),
+            "http://127.0.0.1:8080/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://[::1]:3000/",
+            "http://localhost:3000/",
+            "http://metadata/",
+            "http://internal.local/",
+            "file:///etc/passwd",
+            "ftp://example.com/",
+        ] {
+            assert!(
+                !probe_url_online(blocked).await,
+                "probe_url_online must reject '{blocked}'"
+            );
+        }
+
+        // Configured origin probe may reach the explicitly configured origin,
+        // but MUST NOT follow HTTP redirects to a different/SSRF target.
+        assert!(probe_configured_web_online(&source_http, &source_http).await);
+        assert_eq!(
+            ssrf_target_hits.load(Ordering::SeqCst),
+            0,
+            "Redirect target must never be contacted"
+        );
+
+        target_handle.abort();
+        source_handle.abort();
     }
 }

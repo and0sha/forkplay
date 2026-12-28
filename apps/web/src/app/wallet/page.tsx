@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useId, useMemo, useState } from "react";
 import {
   ArrowRightLeft,
   Check,
@@ -32,6 +32,7 @@ import { api, type ProjectListItem } from "@/lib/api";
 import { cn, formatRelativeDate, shortenAddress, shortenTonAddress } from "@/lib/utils";
 import { playKeyClick } from "@/lib/sfx";
 import { HardwarePanel, LcdReadout } from "@/components/HardwarePrimitives";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 import { useTelegramWallet } from "@/components/TelegramWalletProvider";
 
@@ -107,6 +108,8 @@ function WalletPageInner() {
   const searchParams = useSearchParams();
   const initialTo = searchParams.get("to") ?? "";
   const initialProject = searchParams.get("project") ?? "";
+  const { locale, dict } = useT();
+  const historyTabBaseId = useId();
 
   const { user, contracts, features, openAuthModal, refreshNotifications, refreshChainBalances } =
     useAuth();
@@ -188,8 +191,14 @@ function WalletPageInner() {
     };
   }, []);
 
-  // Search recipients (works for both guests and signed-in users)
+  // Search recipients (authenticated only; avoids 401s for guests)
   useEffect(() => {
+    if (!user) {
+      setRecipientResults([]);
+      setSearchingRecipients(false);
+      return;
+    }
+
     let cancelled = false;
     const timer = setTimeout(async () => {
       setSearchingRecipients(true);
@@ -221,7 +230,7 @@ function WalletPageInner() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [recipientQuery, initialTo, selectedRecipient]);
+  }, [user, recipientQuery, initialTo, selectedRecipient]);
 
   const loadTransfers = useCallback(async () => {
     // Strictly skip /api/transfers when logged out (zero guest 401s!)
@@ -409,7 +418,7 @@ function WalletPageInner() {
           </div>
           <h1 className="flex items-center gap-2.5 text-2xl font-bold tracking-tight text-[#181a1d] sm:text-3xl">
             <Send className="h-6 w-6 shrink-0 text-[#b83600]" aria-hidden="true" />
-            <span>Wallet</span>
+            <span>{dict.wallet.title}</span>
           </h1>
           <p className="max-w-xl text-sm text-[#45494f]">
             Send TON, USDT, USDC or support creators via Telegram{" "}
@@ -446,7 +455,7 @@ function WalletPageInner() {
             className="hw-btn-dark inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase"
           >
             <RefreshCw className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
-            Refresh
+            {dict.common.refresh}
           </button>
         </div>
       </section>
@@ -538,7 +547,7 @@ function WalletPageInner() {
                   className="hw-btn-orange inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
                 >
                   <Wallet className="h-4 w-4" aria-hidden="true" />
-                  Connect
+                  {dict.wallet.connect}
                 </button>
                 {isTelegramMiniApp ? (
                   <button
@@ -564,7 +573,7 @@ function WalletPageInner() {
                     className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#841426]"
                   >
                     <Unplug className="h-3.5 w-3.5" aria-hidden="true" />
-                    Unlink
+                    {dict.wallet.unlink}
                   </button>
                 ) : null}
               </div>
@@ -892,7 +901,7 @@ function WalletPageInner() {
                   className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
                 >
                   <Send className="h-4 w-4" aria-hidden="true" />
-                  {submitting ? "Sending…" : "Send"}
+                  {submitting ? dict.common.loading : dict.wallet.send}
                 </button>
               </div>
             </form>
@@ -968,15 +977,17 @@ function WalletPageInner() {
       {/* Bottom Hardware Panel: HISTORY */}
       <HardwarePanel
         rivets
-        header="HISTORY"
+        header={dict.wallet.history.toUpperCase()}
         rightSlot={
           <div className="flex items-center gap-1" role="tablist" aria-label="Transfer direction">
             {(["all", "sent", "received"] as const).map((dir) => (
               <button
                 key={dir}
+                id={`${historyTabBaseId}-tab-${dir}`}
                 type="button"
                 role="tab"
                 aria-selected={direction === dir}
+                aria-controls={`${historyTabBaseId}-panel`}
                 data-active={direction === dir ? "true" : undefined}
                 onClick={() => {
                   playKeyClick();
@@ -984,161 +995,169 @@ function WalletPageInner() {
                 }}
                 className="hw-btn-pill rounded-full px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
               >
-                {dir}
+                {dict.wallet[dir]}
               </button>
             ))}
           </div>
         }
       >
-        {!user ? (
-          <div className="hw-well flex flex-wrap items-center justify-between gap-3 p-5">
-            <div className="space-y-1">
-              <p className="text-sm font-bold text-[#181a1d]">Sign in to view history</p>
-              <p className="text-xs text-[#45494f]">
-                Sent and received transfers appear here once authenticated.
-              </p>
+        <div
+          id={`${historyTabBaseId}-panel`}
+          role="tabpanel"
+          aria-labelledby={`${historyTabBaseId}-tab-${direction}`}
+        >
+          {!user ? (
+            <div className="hw-well flex flex-wrap items-center justify-between gap-3 p-5">
+              <div className="space-y-1">
+                <p className="text-sm font-bold text-[#181a1d]">Sign in to view history</p>
+                <p className="text-xs text-[#45494f]">
+                  Sent and received transfers appear here once authenticated.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={openAuthModal}
+                className="hw-btn-orange inline-flex min-h-9 items-center gap-1.5 rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
+              >
+                {dict.nav.signIn}
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={openAuthModal}
-              className="hw-btn-orange inline-flex min-h-9 items-center gap-1.5 rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
+          ) : loadingTransfers ? (
+            <div className="h-32 animate-pulse rounded-lg bg-[#dcdcd5]" />
+          ) : transfers.length === 0 ? (
+            <div className="hw-well p-6 text-center text-sm text-[#45494f]">
+              No crypto transfers recorded in this view yet.
+            </div>
+          ) : (
+            <div
+              className="table-wrapper"
+              role="region"
+              aria-label="Crypto transfer history"
+              tabIndex={0}
             >
-              Sign In
-            </button>
-          </div>
-        ) : loadingTransfers ? (
-          <div className="h-32 animate-pulse rounded-lg bg-[#dcdcd5]" />
-        ) : transfers.length === 0 ? (
-          <div className="hw-well p-6 text-center text-sm text-[#45494f]">
-            No crypto transfers recorded in this view yet.
-          </div>
-        ) : (
-          <div
-            className="table-wrapper"
-            role="region"
-            aria-label="Crypto transfer history"
-            tabIndex={0}
-          >
-            <table>
-              <thead>
-                <tr className="text-left font-mono text-[11px] font-bold uppercase tracking-wider text-[#2d3138]">
-                  <th scope="col" className="px-4 py-3">
-                    Status
-                  </th>
-                  <th scope="col" className="px-4 py-3">
-                    Rail / Asset
-                  </th>
-                  <th scope="col" className="px-4 py-3">
-                    Amount
-                  </th>
-                  <th scope="col" className="px-4 py-3">
-                    Counterparty
-                  </th>
-                  <th scope="col" className="px-4 py-3">
-                    Project / Memo
-                  </th>
-                  <th scope="col" className="px-4 py-3">
-                    Tx / Action
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#d4d4cc] text-xs">
-                {transfers.map((tx) => {
-                  const statusMeta = getTransferStatusStyle(tx.status);
-                  const isOutgoing = tx.senderId === user.id;
-                  const counterparty = isOutgoing ? tx.recipient : tx.sender;
-                  const counterpartyLabel = counterparty?.telegramUsername
-                    ? `@${counterparty.telegramUsername}`
-                    : counterparty?.displayName ||
-                      (tx.recipientTelegramUsername ? `@${tx.recipientTelegramUsername}` : null) ||
-                      (isOutgoing
-                        ? shortenTonAddress(tx.recipientAddress)
-                        : shortenTonAddress(tx.senderAddress));
+              <table>
+                <thead>
+                  <tr className="text-left font-mono text-[11px] font-bold uppercase tracking-wider text-[#2d3138]">
+                    <th scope="col" className="px-4 py-3">
+                      Status
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      Rail / Asset
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      Amount
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      Counterparty
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      Project / Memo
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      Tx / Action
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#d4d4cc] text-xs">
+                  {transfers.map((tx) => {
+                    const statusMeta = getTransferStatusStyle(tx.status);
+                    const isOutgoing = tx.senderId === user.id;
+                    const counterparty = isOutgoing ? tx.recipient : tx.sender;
+                    const counterpartyLabel = counterparty?.telegramUsername
+                      ? `@${counterparty.telegramUsername}`
+                      : counterparty?.displayName ||
+                        (tx.recipientTelegramUsername
+                          ? `@${tx.recipientTelegramUsername}`
+                          : null) ||
+                        (isOutgoing
+                          ? shortenTonAddress(tx.recipientAddress)
+                          : shortenTonAddress(tx.senderAddress));
 
-                  return (
-                    <tr key={tx.id}>
-                      <th scope="row" className="px-4 py-3 text-left font-normal">
-                        <span
-                          className={cn(
-                            "inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[10px] font-bold uppercase",
-                            statusMeta.pill,
-                          )}
-                        >
+                    return (
+                      <tr key={tx.id}>
+                        <th scope="row" className="px-4 py-3 text-left font-normal">
                           <span
-                            className={cn("h-1.5 w-1.5 rounded-full", statusMeta.led)}
-                            aria-hidden="true"
-                          />
-                          {statusMeta.label}
-                        </span>
-                        <div className="mt-1 font-mono text-[10px] text-[#4e5258]">
-                          {formatRelativeDate(tx.createdAt)}
-                        </div>
-                      </th>
-                      <td className="px-4 py-3 font-mono">
-                        <div className="font-bold text-[#181a1d]">{tx.asset}</div>
-                        <div className="text-[10px] text-[#4e5258]">{tx.rail}</div>
-                      </td>
-                      <td className="px-4 py-3 font-mono font-bold">
-                        <span className={isOutgoing ? "text-[#b83600]" : "text-[#0b6b49]"}>
-                          {isOutgoing ? "−" : "+"}
-                          {tx.amount} {tx.asset}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="font-semibold text-[#181a1d]">
-                          {isOutgoing ? "To " : "From "}
-                          {counterpartyLabel}
-                        </div>
-                        {tx.recipientAddress ? (
-                          <div className="font-mono text-[10px] text-[#4e5258]">
-                            {shortenTonAddress(tx.recipientAddress, 5)}
-                          </div>
-                        ) : null}
-                      </td>
-                      <td className="px-4 py-3">
-                        {tx.projectSlug ? (
-                          <Link
-                            href={`/projects/${encodeURIComponent(tx.projectSlug)}`}
-                            className="inline-flex items-center gap-1 rounded border border-[#7cb0c4] bg-[#d7edf5] px-2 py-0.5 font-mono text-[10px] font-bold text-[#094359] hover:underline"
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[10px] font-bold uppercase",
+                              statusMeta.pill,
+                            )}
                           >
-                            <ArrowRightLeft className="h-3 w-3" aria-hidden="true" />
-                            {tx.projectTitle || tx.projectSlug}
-                          </Link>
-                        ) : null}
-                        {tx.memo ? (
-                          <div className="mt-1 max-w-xs truncate text-[#45494f]">{tx.memo}</div>
-                        ) : !tx.projectSlug ? (
-                          <span className="text-[#4e5258]">—</span>
-                        ) : null}
-                      </td>
-                      <td className="px-4 py-3 font-mono">
-                        {tx.txHash ? (
-                          <span className="inline-flex items-center gap-1 text-[#114429]">
-                            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                            {shortenAddress(tx.txHash, 5)}
+                            <span
+                              className={cn("h-1.5 w-1.5 rounded-full", statusMeta.led)}
+                              aria-hidden="true"
+                            />
+                            {statusMeta.label}
                           </span>
-                        ) : tx.status === "PENDING" &&
-                          isOutgoing &&
-                          features.telegramWalletDemoEnabled ? (
-                          <button
-                            type="button"
-                            disabled={confirmingId === tx.id}
-                            onClick={() => void handleConfirmDemo(tx.id)}
-                            className="hw-btn-yellow rounded-md px-2.5 py-1 text-[10px] font-bold uppercase"
-                          >
-                            {confirmingId === tx.id ? "Confirming…" : "Confirm"}
-                          </button>
-                        ) : (
-                          <span className="text-[#4e5258]">Awaiting tx</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
+                          <div className="mt-1 font-mono text-[10px] text-[#4e5258]">
+                            {formatRelativeDate(tx.createdAt, locale)}
+                          </div>
+                        </th>
+                        <td className="px-4 py-3 font-mono">
+                          <div className="font-bold text-[#181a1d]">{tx.asset}</div>
+                          <div className="text-[10px] text-[#4e5258]">{tx.rail}</div>
+                        </td>
+                        <td className="px-4 py-3 font-mono font-bold">
+                          <span className={isOutgoing ? "text-[#b83600]" : "text-[#0b6b49]"}>
+                            {isOutgoing ? "−" : "+"}
+                            {tx.amount} {tx.asset}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-[#181a1d]">
+                            {isOutgoing ? "To " : "From "}
+                            {counterpartyLabel}
+                          </div>
+                          {tx.recipientAddress ? (
+                            <div className="font-mono text-[10px] text-[#4e5258]">
+                              {shortenTonAddress(tx.recipientAddress, 5)}
+                            </div>
+                          ) : null}
+                        </td>
+                        <td className="px-4 py-3">
+                          {tx.projectSlug ? (
+                            <Link
+                              href={`/projects/${encodeURIComponent(tx.projectSlug)}`}
+                              className="inline-flex items-center gap-1 rounded border border-[#7cb0c4] bg-[#d7edf5] px-2 py-0.5 font-mono text-[10px] font-bold text-[#094359] hover:underline"
+                            >
+                              <ArrowRightLeft className="h-3 w-3" aria-hidden="true" />
+                              {tx.projectTitle || tx.projectSlug}
+                            </Link>
+                          ) : null}
+                          {tx.memo ? (
+                            <div className="mt-1 max-w-xs truncate text-[#45494f]">{tx.memo}</div>
+                          ) : !tx.projectSlug ? (
+                            <span className="text-[#4e5258]">—</span>
+                          ) : null}
+                        </td>
+                        <td className="px-4 py-3 font-mono">
+                          {tx.txHash ? (
+                            <span className="inline-flex items-center gap-1 text-[#114429]">
+                              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                              {shortenAddress(tx.txHash, 5)}
+                            </span>
+                          ) : tx.status === "PENDING" &&
+                            isOutgoing &&
+                            features.telegramWalletDemoEnabled ? (
+                            <button
+                              type="button"
+                              disabled={confirmingId === tx.id}
+                              onClick={() => void handleConfirmDemo(tx.id)}
+                              className="hw-btn-yellow rounded-md px-2.5 py-1 text-[10px] font-bold uppercase"
+                            >
+                              {confirmingId === tx.id ? dict.common.loading : dict.wallet.confirm}
+                            </button>
+                          ) : (
+                            <span className="text-[#4e5258]">Awaiting tx</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       </HardwarePanel>
     </div>
   );

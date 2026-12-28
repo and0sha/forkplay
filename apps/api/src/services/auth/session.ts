@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { and, eq, gt, lt } from "drizzle-orm";
 import { getAddress, verifyMessage } from "viem";
@@ -9,7 +9,19 @@ import { db, siweNonces, users } from "../../db/index.js";
 import { AppError } from "../../utils/errors.js";
 
 export const SESSION_COOKIE_NAME = "forkplay_session";
+export const CSRF_COOKIE_NAME = "forkplay_csrf";
 export const SIWE_NONCE_COOKIE_NAME = "forkplay_siwe_nonce";
+
+export function constantTimeTokenEqual(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const digestA = createHash("sha256").update(a, "utf8").digest();
+  const digestB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(digestA, digestB);
+}
+
+export function generateCsrfToken(): string {
+  return randomBytes(32).toString("hex");
+}
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 const DESKTOP_TOKEN_TTL_SECONDS = 24 * 60 * 60;
 const NONCE_TTL_MS = 10 * 60 * 1000;
@@ -139,7 +151,7 @@ export async function verifySiweSignature(params: {
     );
   }
 
-  if (!params.cookieNonce || params.cookieNonce !== parsed.nonce) {
+  if (!params.cookieNonce || !constantTimeTokenEqual(params.cookieNonce, parsed.nonce)) {
     throw new AppError(
       401,
       ApiErrorCode.INVALID_SIGNATURE,
@@ -288,6 +300,17 @@ export function isDesktopTokenAllowedPath(method: string, rawUrl: string): boole
   return false;
 }
 
+export function setCsrfCookie(reply: FastifyReply, token: string = generateCsrfToken()): string {
+  reply.setCookie(CSRF_COOKIE_NAME, token, {
+    httpOnly: false,
+    sameSite: "lax",
+    path: "/",
+    secure: env.NODE_ENV === "production",
+    maxAge: SESSION_TTL_SECONDS,
+  });
+  return token;
+}
+
 export function setSessionCookie(reply: FastifyReply, token: string): void {
   reply.setCookie(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
@@ -296,10 +319,15 @@ export function setSessionCookie(reply: FastifyReply, token: string): void {
     secure: env.NODE_ENV === "production",
     maxAge: SESSION_TTL_SECONDS,
   });
+  setCsrfCookie(reply);
 }
 
 export function clearSessionCookie(reply: FastifyReply): void {
   reply.clearCookie(SESSION_COOKIE_NAME, {
+    path: "/",
+    sameSite: "lax",
+  });
+  reply.clearCookie(CSRF_COOKIE_NAME, {
     path: "/",
     sameSite: "lax",
   });
@@ -323,9 +351,13 @@ export function toUserSummary(row: typeof users.$inferSelect): UserSummary {
 
 export function extractTokenFromRequest(request: FastifyRequest): string | null {
   const authHeader = request.headers.authorization;
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    const bearer = authHeader.slice("Bearer ".length).trim();
-    if (bearer) return bearer;
+  if (authHeader !== undefined) {
+    const normalized = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+    if (typeof normalized === "string") {
+      const match = /^Bearer\s+(\S+)$/i.exec(normalized.trim());
+      return match?.[1] ?? null;
+    }
+    return null;
   }
   const cookieToken = request.cookies?.[SESSION_COOKIE_NAME];
   if (cookieToken) return cookieToken;

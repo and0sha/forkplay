@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, gt, ilike, inArray, isNotNull, or } from "drizzle-orm";
+import { and, desc, eq, gte, gt, ilike, inArray, isNotNull, notExists, or, sql } from "drizzle-orm";
 import {
   ApiErrorCode,
   formatBaseUnitsToUsdc,
@@ -26,6 +26,7 @@ import {
   splitLedgerEntries,
   splitRecipients,
   sql as pgSql,
+  subscriptionPayments,
   subscriptions,
   users,
 } from "../db/index.js";
@@ -395,7 +396,52 @@ async function computeCuratorReferredGrossMicro(params: {
     }
   }
 
-  // 2. Subscriptions with curatorRefId or sibling CURATOR_POOL ledger entry
+  // 2a. Append-only subscription_payments with curatorRefId (accurate across renewals & windows)
+  const coveredSubIds = new Set<string>();
+  const subPaymentOrConds = [];
+  if (scopeProjectIds.length > 0) {
+    subPaymentOrConds.push(
+      and(
+        inArray(subscriptionPayments.projectId, scopeProjectIds),
+        isNotNull(subscriptionPayments.curatorRefId),
+      ),
+    );
+  }
+  if (curatorUserIdFilter) {
+    subPaymentOrConds.push(eq(subscriptionPayments.curatorRefId, curatorUserIdFilter));
+  }
+  if (subIdsFromLedger.length > 0) {
+    subPaymentOrConds.push(
+      and(
+        inArray(subscriptionPayments.subscriptionId, subIdsFromLedger),
+        isNotNull(subscriptionPayments.curatorRefId),
+      ),
+    );
+  }
+
+  if (subPaymentOrConds.length > 0) {
+    const spRows = await db
+      .select({
+        id: subscriptionPayments.id,
+        subscriptionId: subscriptionPayments.subscriptionId,
+        amountUsdc: subscriptionPayments.amountUsdc,
+      })
+      .from(subscriptionPayments)
+      .innerJoin(projects, eq(subscriptionPayments.projectId, projects.id))
+      .where(
+        and(
+          projectVisibilityCond,
+          sinceDate ? gte(subscriptionPayments.createdAt, sinceDate) : undefined,
+          or(...subPaymentOrConds),
+        ),
+      );
+    for (const sp of spRows) {
+      coveredSubIds.add(sp.subscriptionId);
+      referredPayments.set(`SUB_PAYMENT:${sp.id}`, parseUsdcToBaseUnits(sp.amountUsdc));
+    }
+  }
+
+  // 2b. Legacy/seeded subscriptions that have no rows in subscription_payments
   const subOrConds = [];
   if (scopeProjectIds.length > 0) {
     subOrConds.push(
@@ -422,9 +468,16 @@ async function computeCuratorReferredGrossMicro(params: {
           projectVisibilityCond,
           sinceDate ? gte(subscriptions.createdAt, sinceDate) : undefined,
           or(...subOrConds),
+          notExists(
+            db
+              .select({ one: sql`1` })
+              .from(subscriptionPayments)
+              .where(eq(subscriptionPayments.subscriptionId, subscriptions.id)),
+          ),
         ),
       );
     for (const s of subRows) {
+      coveredSubIds.add(s.id);
       referredPayments.set(`SUBSCRIPTION:${s.id}`, parseUsdcToBaseUnits(s.amountUsdc));
     }
   }
@@ -433,6 +486,9 @@ async function computeCuratorReferredGrossMicro(params: {
   const missingPayments: Array<{ paymentType: string; paymentId: string }> = [];
   for (const e of curatorLedgerEntries) {
     const key = `${e.paymentType}:${e.paymentId}`;
+    if (e.paymentType === "SUBSCRIPTION" && coveredSubIds.has(e.paymentId)) {
+      continue;
+    }
     if (!referredPayments.has(key)) {
       missingPayments.push({ paymentType: e.paymentType, paymentId: e.paymentId });
     }
@@ -447,7 +503,14 @@ async function computeCuratorReferredGrossMicro(params: {
         amountUsdc: splitLedgerEntries.amountUsdc,
       })
       .from(splitLedgerEntries)
-      .where(inArray(splitLedgerEntries.paymentId, missingPaymentIds));
+      .innerJoin(projects, eq(splitLedgerEntries.projectId, projects.id))
+      .where(
+        and(
+          inArray(splitLedgerEntries.paymentId, missingPaymentIds),
+          projectVisibilityCond,
+          sinceDate ? gte(splitLedgerEntries.createdAt, sinceDate) : undefined,
+        ),
+      );
 
     const seenSiblingIds = new Set<string>();
     const missingKeys = new Set(missingPayments.map((p) => `${p.paymentType}:${p.paymentId}`));
@@ -795,7 +858,7 @@ export async function getProjectAnalytics(params: {
       totalCreatorNetUsdc: formatBaseUnitsToUsdc(totalCreatorNetMicro),
       curatorFeeUsdc: formatBaseUnitsToUsdc(curatorFeeMicro),
       curatorReferredGrossUsdc: formatBaseUnitsToUsdc(curatorReferredGrossMicro),
-      totalEntriesCount: creatorIncomeEntries.length + curatorFeeEntries.length,
+      totalEntriesCount: seenIds.size,
     },
     sankey,
     railBreakdown,
@@ -804,11 +867,18 @@ export async function getProjectAnalytics(params: {
   };
 }
 
+export interface CreatorAnalyticsWithCuratorBreakdown extends CreatorAnalyticsResponse {
+  summary: CreatorAnalyticsResponse["summary"] & {
+    earnedCuratorFeesUsdc: string;
+    paidOutCuratorFeesUsdc: string;
+  };
+}
+
 export async function getCreatorAnalytics(params: {
   handleOrId: string;
   window: AnalyticsWindow;
   caller: { id: string; isModerator: boolean } | null;
-}): Promise<CreatorAnalyticsResponse> {
+}): Promise<CreatorAnalyticsWithCuratorBreakdown> {
   const clean = params.handleOrId.trim();
 
   let user: typeof users.$inferSelect | undefined;
@@ -912,9 +982,11 @@ export async function getCreatorAnalytics(params: {
   const rawRows = joinedRows.map((r) => r.entry);
 
   const seenIds = new Set<string>();
+  const ecosystemProjectSet = new Set(ecosystemProjectIds);
   const directEntries: Array<typeof splitLedgerEntries.$inferSelect> = [];
   const upstreamEntries: Array<typeof splitLedgerEntries.$inferSelect> = [];
-  const curatorFeeEntries: Array<typeof splitLedgerEntries.$inferSelect> = [];
+  const paidOutCuratorEntries: Array<typeof splitLedgerEntries.$inferSelect> = [];
+  const earnedCuratorEntries: Array<typeof splitLedgerEntries.$inferSelect> = [];
 
   for (const row of rawRows) {
     if (seenIds.has(row.id)) continue;
@@ -927,7 +999,12 @@ export async function getCreatorAnalytics(params: {
     } else if (row.role === "UPSTREAM" && isRecipientMatch) {
       upstreamEntries.push(row);
     } else if (row.role === "CURATOR_POOL") {
-      curatorFeeEntries.push(row);
+      if (ecosystemProjectSet.has(row.projectId)) {
+        paidOutCuratorEntries.push(row);
+      }
+      if (isRecipientMatch) {
+        earnedCuratorEntries.push(row);
+      }
     }
   }
 
@@ -960,14 +1037,19 @@ export async function getCreatorAnalytics(params: {
 
   const totalCreatorNetMicro = directCreatorMicro + forkUpstreamMicro;
 
-  let curatorFeeMicro = 0n;
-  for (const e of curatorFeeEntries) {
-    curatorFeeMicro += parseUsdcToBaseUnits(e.amountUsdc);
+  let paidOutCuratorMicro = 0n;
+  for (const e of paidOutCuratorEntries) {
+    paidOutCuratorMicro += parseUsdcToBaseUnits(e.amountUsdc);
   }
+  let earnedCuratorMicro = 0n;
+  for (const e of earnedCuratorEntries) {
+    earnedCuratorMicro += parseUsdcToBaseUnits(e.amountUsdc);
+  }
+  const curatorFeeMicro = paidOutCuratorMicro;
 
   const curatorReferredGrossMicro = await computeCuratorReferredGrossMicro({
     scopeProjectIds: ecosystemProjectIds,
-    curatorLedgerEntries: curatorFeeEntries,
+    curatorLedgerEntries: paidOutCuratorEntries,
     curatorUserIdFilter: user.id,
     publicOnly: !includeNonPublic,
     caller: params.caller ?? null,
@@ -1084,8 +1166,10 @@ export async function getCreatorAnalytics(params: {
       forkUpstreamUsdc: formatBaseUnitsToUsdc(forkUpstreamMicro),
       totalCreatorNetUsdc: formatBaseUnitsToUsdc(totalCreatorNetMicro),
       curatorFeeUsdc: formatBaseUnitsToUsdc(curatorFeeMicro),
+      earnedCuratorFeesUsdc: formatBaseUnitsToUsdc(earnedCuratorMicro),
+      paidOutCuratorFeesUsdc: formatBaseUnitsToUsdc(paidOutCuratorMicro),
       curatorReferredGrossUsdc: formatBaseUnitsToUsdc(curatorReferredGrossMicro),
-      totalEntriesCount: creatorIncomeEntries.length + curatorFeeEntries.length,
+      totalEntriesCount: seenIds.size,
     },
     sankey,
     railBreakdown,

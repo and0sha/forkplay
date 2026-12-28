@@ -38,7 +38,10 @@ import { startRoomCleanupLoop, stopRoomCleanupLoop } from "./services/multiplaye
 import { shutdownNeuralWorker } from "./services/neural-embeddings.js";
 import {
   assertTokenScopeAllowed,
+  constantTimeTokenEqual,
+  CSRF_COOKIE_NAME,
   extractTokenFromRequest,
+  SESSION_COOKIE_NAME,
   verifySessionToken,
 } from "./services/auth/session.js";
 import { AppError, sendError } from "./utils/errors.js";
@@ -93,6 +96,67 @@ function parseTrustProxy(
       .filter(Boolean);
   }
   return trimmed;
+}
+
+const CSRF_MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function isCsrfExemptPath(pathOnly: string): boolean {
+  return (
+    pathOnly.startsWith("/api/webhooks/") ||
+    pathOnly.startsWith("/api/auth/siwe/") ||
+    pathOnly === "/api/auth/dev-login" ||
+    pathOnly === "/api/auth/telegram/webapp" ||
+    pathOnly === "/api/auth/telegram/ton-connect"
+  );
+}
+
+function parseCsrfOrigin(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function getAllowedCsrfOrigins(): Set<string> {
+  const allowed = new Set<string>();
+  const addOrigins = (raw: string | undefined) => {
+    if (!raw) return;
+    for (const part of raw.split(",")) {
+      const origin = parseCsrfOrigin(part.trim());
+      if (origin) allowed.add(origin);
+    }
+  };
+  addOrigins(env.CORS_ORIGIN);
+  addOrigins(env.WEB_PUBLIC_URL);
+  addOrigins(env.API_PUBLIC_URL);
+  return allowed;
+}
+
+function isAllowedCsrfOrigin(origin: string, allowedOrigins: Set<string>): boolean {
+  if (allowedOrigins.has(origin)) {
+    return true;
+  }
+  if (env.NODE_ENV !== "production") {
+    try {
+      const parsed = new URL(origin);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        (host === "localhost" || host === "127.0.0.1")
+      ) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function isSensitiveRateLimitRequest(method: string, url: string): boolean {
@@ -199,6 +263,65 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   app.addHook("preHandler", async (request) => {
+    if (CSRF_MUTATING_METHODS.has(request.method.toUpperCase())) {
+      const hasSessionCookie = Boolean(request.cookies?.[SESSION_COOKIE_NAME]);
+      const rawAuthHeader = Array.isArray(request.headers.authorization)
+        ? request.headers.authorization[0]
+        : request.headers.authorization;
+      const hasAuthHeader =
+        typeof rawAuthHeader === "string" && /^Bearer\s+\S+/i.test(rawAuthHeader.trim());
+      const pathOnly = (request.url.split("?")[0] ?? request.url).replace(/\/+$/, "") || "/";
+
+      if (hasSessionCookie && !hasAuthHeader && !isCsrfExemptPath(pathOnly)) {
+        const rawSecFetchSite = request.headers["sec-fetch-site"];
+        const secFetchSite = (Array.isArray(rawSecFetchSite) ? rawSecFetchSite[0] : rawSecFetchSite)
+          ?.trim()
+          .toLowerCase();
+        if (secFetchSite === "cross-site") {
+          throw new AppError(
+            403,
+            ApiErrorCode.FORBIDDEN,
+            "Cross-site state-changing request rejected",
+          );
+        }
+
+        const allowedOrigins = getAllowedCsrfOrigins();
+        const rawOrigin = Array.isArray(request.headers.origin)
+          ? request.headers.origin[0]
+          : request.headers.origin;
+        const rawReferer = Array.isArray(request.headers.referer)
+          ? request.headers.referer[0]
+          : request.headers.referer;
+
+        if (rawOrigin !== undefined) {
+          const origin = parseCsrfOrigin(rawOrigin);
+          if (!origin || !isAllowedCsrfOrigin(origin, allowedOrigins)) {
+            throw new AppError(
+              403,
+              ApiErrorCode.FORBIDDEN,
+              "Invalid request Origin for CSRF check",
+            );
+          }
+        } else if (rawReferer !== undefined) {
+          const refererOrigin = parseCsrfOrigin(rawReferer);
+          if (!refererOrigin || !isAllowedCsrfOrigin(refererOrigin, allowedOrigins)) {
+            throw new AppError(
+              403,
+              ApiErrorCode.FORBIDDEN,
+              "Invalid request Referer for CSRF check",
+            );
+          }
+        }
+
+        const csrfCookie = request.cookies?.[CSRF_COOKIE_NAME];
+        const rawHeader = request.headers["x-csrf-token"];
+        const csrfHeader = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+        if (!csrfCookie || !csrfHeader || !constantTimeTokenEqual(csrfCookie, csrfHeader.trim())) {
+          throw new AppError(403, ApiErrorCode.FORBIDDEN, "Invalid or missing CSRF token");
+        }
+      }
+    }
+
     const token = extractTokenFromRequest(request);
     if (!token) return;
     const payload = verifySessionToken(token);

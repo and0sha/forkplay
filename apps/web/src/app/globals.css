@@ -724,19 +724,32 @@ input[type="range"].hw-fader:focus-visible {
    NATIVE <dialog> TOP-LAYER HARDWARE MODAL
    ============================================================================ */
 
-dialog.fp-dialog {
-  margin: auto;
-  max-inline-size: min(94dvw, 42rem);
-  inline-size: 100%;
-  max-block-size: min(90dvh, 48rem);
-  border: 1px solid #a6a69c;
-  border-radius: 16px;
-  background: linear-gradient(to bottom var(--in-oklab), #f4f4f0, #e6e6e0);
-  color: var(--hw-ink);
-  padding: 0;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.9),
-    0 28px 64px rgba(18, 20, 23, 0.35);
+@layer components {
+  dialog.fp-dialog {
+    margin: auto;
+    max-inline-size: 94dvw;
+    inline-size: 100%;
+    max-block-size: 92dvh;
+    border: 1px solid #a6a69c;
+    border-radius: 16px;
+    background: linear-gradient(to bottom var(--in-oklab), #f4f4f0, #e6e6e0);
+    color: var(--hw-ink);
+    padding: 0;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.9),
+      0 28px 64px rgba(18, 20, 23, 0.35);
+  }
+
+  dialog.fp-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.fp-dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: rgba(24, 26, 29, 0.56);
+    backdrop-filter: blur(5px);
+  }
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -744,17 +757,6 @@ dialog.fp-dialog {
     animation: hw-dialog-in 220ms ease-out both;
     animation-timing-function: linear(0, 0.45 18%, 1.05 48%, 0.99 74%, 1);
   }
-}
-
-dialog.fp-dialog:modal {
-  overscroll-behavior: contain;
-}
-
-dialog.fp-dialog::backdrop {
-  overflow: hidden;
-  overscroll-behavior: contain;
-  background: rgba(24, 26, 29, 0.56);
-  backdrop-filter: blur(5px);
 }
 
 /* Popover fallback */

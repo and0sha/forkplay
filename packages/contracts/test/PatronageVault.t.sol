@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {MockUSDC} from "../src/MockUSDC.sol";
 import {RevenueSplitDAG} from "../src/RevenueSplitDAG.sol";
 import {PatronageVault} from "../src/PatronageVault.sol";
@@ -210,9 +211,7 @@ contract PatronageVaultTest is Test {
         vm.expectRevert(PatronageVault.ZeroAmount.selector);
         vault.donate(FORK_B, 0, address(0), 0);
 
-        vm.expectRevert(
-            abi.encodeWithSelector(RevenueSplitDAG.CuratorBpsTooHigh.selector, 201)
-        );
+        vm.expectRevert(abi.encodeWithSelector(RevenueSplitDAG.CuratorBpsTooHigh.selector, 201));
         vault.donate(FORK_B, 10e6, curator, 201);
         vm.stopPrank();
     }
@@ -227,19 +226,9 @@ contract PatronageVaultTest is Test {
         uint256 nonce
     ) internal view returns (bytes memory) {
         bytes32 structHash = keccak256(
-            abi.encode(
-                vault.TIER_QUOTE_TYPEHASH(),
-                projectId,
-                tierId,
-                minAmount,
-                durationSeconds,
-                sigExpiry,
-                nonce
-            )
+            abi.encode(vault.TIER_QUOTE_TYPEHASH(), projectId, tierId, minAmount, durationSeconds, sigExpiry, nonce)
         );
-        bytes32 digest = keccak256(
-            abi.encodePacked("\x19\x01", vault.domainSeparator(), structHash)
-        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", vault.domainSeparator(), structHash));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerPk, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -249,9 +238,7 @@ contract PatronageVaultTest is Test {
         usdc.approve(address(vault), 100e6);
 
         // 1 micro-USDC rejected with valid billing period
-        vm.expectRevert(
-            abi.encodeWithSelector(PatronageVault.AmountBelowMinimum.selector, 1, 1e6)
-        );
+        vm.expectRevert(abi.encodeWithSelector(PatronageVault.AmountBelowMinimum.selector, 1, 1e6));
         vault.subscribe(FORK_B, 1, 1, 30 days, address(0), 0);
 
         // 3650 days (and 365 days + 1) rejected as InvalidDuration
@@ -273,15 +260,11 @@ contract PatronageVaultTest is Test {
 
         vm.startPrank(patron);
         // Underpaying configured tier reverts
-        vm.expectRevert(
-            abi.encodeWithSelector(PatronageVault.AmountBelowMinimum.selector, 10e6, 15e6)
-        );
+        vm.expectRevert(abi.encodeWithSelector(PatronageVault.AmountBelowMinimum.selector, 10e6, 15e6));
         vault.subscribe(FORK_B, 3, 10e6, 30 days, address(0), 0);
 
         // Duration mismatch reverts
-        vm.expectRevert(
-            abi.encodeWithSelector(PatronageVault.TierDurationMismatch.selector, 60 days, 30 days)
-        );
+        vm.expectRevert(abi.encodeWithSelector(PatronageVault.TierDurationMismatch.selector, 60 days, 30 days));
         vault.subscribe(FORK_B, 3, 15e6, 60 days, address(0), 0);
 
         // Exact tier config succeeds
@@ -304,118 +287,85 @@ contract PatronageVaultTest is Test {
         uint256 minAmount = 12e6;
         uint64 duration = 30 days;
 
-        bytes memory validSig = _signTierQuote(
-            quotePk,
-            FORK_B,
-            4,
-            minAmount,
-            duration,
-            sigExpiry,
-            nonce
-        );
-        bytes memory badSig = _signTierQuote(
-            0xBAD,
-            FORK_B,
-            4,
-            minAmount,
-            duration,
-            sigExpiry,
-            nonce
-        );
+        bytes memory validSig = _signTierQuote(quotePk, FORK_B, 4, minAmount, duration, sigExpiry, nonce);
+        bytes memory badSig = _signTierQuote(0xBAD, FORK_B, 4, minAmount, duration, sigExpiry, nonce);
 
         vm.startPrank(patron);
         usdc.approve(address(vault), 100e6);
 
         // Wrong signer reverts
         vm.expectRevert(PatronageVault.InvalidQuoteSignature.selector);
-        vault.subscribeWithSig(
-            FORK_B,
-            4,
-            12e6,
-            minAmount,
-            duration,
-            address(0),
-            0,
-            sigExpiry,
-            nonce,
-            badSig
-        );
+        vault.subscribeWithSig(FORK_B, 4, 12e6, minAmount, duration, address(0), 0, sigExpiry, nonce, badSig);
 
         // Underpaying quote minAmount reverts
-        vm.expectRevert(
-            abi.encodeWithSelector(PatronageVault.AmountBelowMinimum.selector, 5e6, minAmount)
-        );
-        vault.subscribeWithSig(
-            FORK_B,
-            4,
-            5e6,
-            minAmount,
-            duration,
-            address(0),
-            0,
-            sigExpiry,
-            nonce,
-            validSig
-        );
+        vm.expectRevert(abi.encodeWithSelector(PatronageVault.AmountBelowMinimum.selector, 5e6, minAmount));
+        vault.subscribeWithSig(FORK_B, 4, 5e6, minAmount, duration, address(0), 0, sigExpiry, nonce, validSig);
 
         // Valid quote succeeds (even when paying >= minAmount)
-        vault.subscribeWithSig(
-            FORK_B,
-            4,
-            15e6,
-            minAmount,
-            duration,
-            curator,
-            200,
-            sigExpiry,
-            nonce,
-            validSig
-        );
+        vault.subscribeWithSig(FORK_B, 4, 15e6, minAmount, duration, curator, 200, sigExpiry, nonce, validSig);
         assertEq(vault.subscriptionTier(FORK_B, patron), 4);
         assertEq(vault.totalFundedUsdc(FORK_B), 15e6);
 
         // Replaying same nonce reverts
         vm.expectRevert(abi.encodeWithSelector(PatronageVault.NonceAlreadyUsed.selector, nonce));
-        vault.subscribeWithSig(
-            FORK_B,
-            4,
-            15e6,
-            minAmount,
-            duration,
-            address(0),
-            0,
-            sigExpiry,
-            nonce,
-            validSig
-        );
+        vault.subscribeWithSig(FORK_B, 4, 15e6, minAmount, duration, address(0), 0, sigExpiry, nonce, validSig);
         vm.stopPrank();
 
         // Expired signature reverts
         uint256 expiredAt = 100;
         vm.warp(expiredAt + 1);
-        bytes memory expiredSig = _signTierQuote(
-            quotePk,
-            FORK_B,
-            4,
-            minAmount,
-            duration,
-            expiredAt,
-            nonce + 1
-        );
+        bytes memory expiredSig = _signTierQuote(quotePk, FORK_B, 4, minAmount, duration, expiredAt, nonce + 1);
         vm.prank(patron);
         vm.expectRevert(PatronageVault.SignatureExpired.selector);
-        vault.subscribeWithSig(
-            FORK_B,
-            4,
-            12e6,
-            minAmount,
-            duration,
-            address(0),
-            0,
-            expiredAt,
-            nonce + 1,
-            expiredSig
-        );
+        vault.subscribeWithSig(FORK_B, 4, 12e6, minAmount, duration, address(0), 0, expiredAt, nonce + 1, expiredSig);
+    }
+
+    function test_Low02_SweepExcessRecoversAccidentalTokensAndDocumentsDustFeeTruncation() public {
+        address recovery = makeAddr("vaultRecovery");
+        address attacker = makeAddr("vaultAttacker");
+
+        // No balance -> InsufficientExcess
+        vm.expectRevert(PatronageVault.InsufficientExcess.selector);
+        vault.sweepExcess(address(usdc), recovery);
+
+        // Accidental USDC and non-USDC ERC-20 transfers to PatronageVault
+        MockUSDC otherToken = new MockUSDC();
+        otherToken.mint(address(vault), 42e6);
+        vm.prank(patron);
+        usdc.transfer(address(vault), 7e6);
+
+        // Non-owner reverts
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        vault.sweepExcess(address(usdc), attacker);
+
+        // Zero address guards
+        vm.expectRevert(PatronageVault.ZeroAddress.selector);
+        vault.sweepExcess(address(usdc), address(0));
+        vm.expectRevert(PatronageVault.ZeroAddress.selector);
+        vault.sweepExcess(address(0), recovery);
+
+        // Sweep both accidental tokens cleanly
+        vault.sweepExcess(address(usdc), recovery);
+        vault.sweepExcess(address(otherToken), recovery);
+        assertEq(usdc.balanceOf(recovery), 7e6);
+        assertEq(otherToken.balanceOf(recovery), 42e6);
+        assertEq(usdc.balanceOf(address(vault)), 0);
+        assertEq(otherToken.balanceOf(address(vault)), 0);
+
+        // Re-sweep reverts
+        vm.expectRevert(PatronageVault.InsufficientExcess.selector);
+        vault.sweepExcess(address(usdc), recovery);
+
+        // Micro-fee truncation: at 250 bps, dust donation < 40 micro-USDC yields fee = 0 and 100% net
+        vault.setProtocolFee(treasury, 250);
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 39);
+        vault.donate(FORK_B, 39, address(0), 0);
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(treasury), 0);
+        assertEq(dag.accountedBalances(address(usdc)), 39);
+        assertEq(usdc.balanceOf(address(vault)), 0);
     }
 }
 
@@ -442,16 +392,7 @@ contract PatronageVaultDAGInvariantTest is Test {
         dag.registerProject(GAME_A, creatorA, bytes32(0), 0, 1500);
         dag.registerProject(FORK_B, creatorB, GAME_A, 3750, 1500);
 
-        handler = new VaultDAGHandler(
-            usdc,
-            dag,
-            vault,
-            GAME_A,
-            FORK_B,
-            creatorA,
-            creatorB,
-            treasury
-        );
+        handler = new VaultDAGHandler(usdc, dag, vault, GAME_A, FORK_B, creatorA, creatorB, treasury);
         targetContract(address(handler));
     }
 
@@ -459,10 +400,7 @@ contract PatronageVaultDAGInvariantTest is Test {
         assertEq(usdc.balanceOf(address(vault)), 0);
         uint256 dagBalance = usdc.balanceOf(address(dag));
         uint256 treasuryBalance = usdc.balanceOf(treasury);
-        assertEq(
-            dag.claimable(creatorA, address(usdc)) + dag.claimable(creatorB, address(usdc)),
-            dagBalance
-        );
+        assertEq(dag.claimable(creatorA, address(usdc)) + dag.claimable(creatorB, address(usdc)), dagBalance);
         assertEq(dagBalance + treasuryBalance + handler.totalWithdrawn(), handler.totalPaid());
     }
 }

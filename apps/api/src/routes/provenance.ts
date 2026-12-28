@@ -55,17 +55,25 @@ import {
 
 async function wouldCreateCycle(childId: string, parentId: string): Promise<boolean> {
   if (childId === parentId) return true;
-  const allEdges = await db.select().from(forkEdges);
-  const parentByChild = new Map(allEdges.map((e) => [e.childProjectId, e.parentProjectId]));
   let cursor: string | undefined = parentId;
   const visited = new Set<string>();
-  while (cursor && !visited.has(cursor)) {
+  for (let depth = 0; depth < 32 && cursor && !visited.has(cursor); depth += 1) {
     if (cursor === childId) return true;
     visited.add(cursor);
-    cursor = parentByChild.get(cursor);
+    const [edge] = await db
+      .select({ parentProjectId: forkEdges.parentProjectId })
+      .from(forkEdges)
+      .where(eq(forkEdges.childProjectId, cursor))
+      .limit(1);
+    cursor = edge?.parentProjectId;
   }
   return false;
 }
+
+const DisputesListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).max(10_000).default(0),
+});
 
 export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/provenance/scan", async (request) => {
@@ -93,7 +101,8 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
     });
   });
 
-  app.get("/api/disputes", async () => {
+  app.get("/api/disputes", async (request) => {
+    const query = DisputesListQuerySchema.parse(request.query ?? {});
     const rows = await db
       .select({
         dispute: disputes,
@@ -111,9 +120,20 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       .innerJoin(projects, eq(disputes.projectId, projects.id))
       .innerJoin(users, eq(disputes.reporterId, users.id))
       .orderBy(desc(disputes.createdAt))
-      .limit(100);
+      .limit(query.limit)
+      .offset(query.offset);
 
-    const reports = await db.select().from(provenanceReports);
+    const reportIds = Array.from(
+      new Set(
+        rows
+          .map((r) => r.dispute.provenanceReportId)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      ),
+    );
+    const reports =
+      reportIds.length > 0
+        ? await db.select().from(provenanceReports).where(inArray(provenanceReports.id, reportIds))
+        : [];
     const reportById = new Map(reports.map((r) => [r.id, r]));
 
     return {
@@ -133,6 +153,23 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
     const body = CreateDisputeRequestSchema.parse(request.body);
     const project = await getProjectBySlugOrThrow(body.projectSlug);
 
+    let verifiedReport: typeof provenanceReports.$inferSelect | null = null;
+    if (body.provenanceReportId) {
+      const [foundReport] = await db
+        .select()
+        .from(provenanceReports)
+        .where(eq(provenanceReports.id, body.provenanceReportId))
+        .limit(1);
+      if (!foundReport || foundReport.candidateProjectId !== project.id) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "provenanceReportId does not match target project",
+        );
+      }
+      verifiedReport = foundReport;
+    }
+
     const [dispute] = await db
       .insert(disputes)
       .values({
@@ -145,24 +182,73 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       })
       .returning();
 
-    // Lock active listing bond and curation stakes while dispute is pending
-    const [activeOnChainStake] = await db
-      .select({ id: curationEntries.id })
-      .from(curationEntries)
-      .where(
-        and(
-          eq(curationEntries.projectId, project.id),
-          inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
-          isNotNull(curationEntries.onChainStakeId),
-        ),
-      )
-      .limit(1);
+    // Only moderators, active bond/stake holders, or server-verified high-confidence detector matches
+    // may trigger on-chain bond/stake locking (prevents griefing DoS on-chain locks).
+    let callerAuthorizedToLock =
+      user.isModerator || (project.creatorId === user.id && project.listingBondStatus === "BONDED");
 
-    if (project.listingBondStatus === "BONDED" || activeOnChainStake) {
-      await lockProjectStakesAndBond(project.id);
+    if (!callerAuthorizedToLock) {
+      const [callerStake] = await db
+        .select({ id: curationEntries.id })
+        .from(curationEntries)
+        .where(
+          and(
+            eq(curationEntries.curatorId, user.id),
+            inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+            isNotNull(curationEntries.onChainStakeId),
+          ),
+        )
+        .limit(1);
+      if (callerStake) {
+        callerAuthorizedToLock = true;
+      }
     }
 
-    return reply.status(201).send({ dispute });
+    if (!callerAuthorizedToLock) {
+      const candidateReport =
+        verifiedReport ??
+        (
+          await db
+            .select()
+            .from(provenanceReports)
+            .where(eq(provenanceReports.candidateProjectId, project.id))
+            .orderBy(desc(provenanceReports.createdAt))
+            .limit(1)
+        )[0] ??
+        null;
+
+      if (
+        candidateReport &&
+        (candidateReport.verdict === "SUSPECTED_PARASITE" ||
+          candidateReport.verdict === "CONFIRMED_PARASITE" ||
+          candidateReport.jaccardScore >= 0.45 ||
+          (candidateReport.jaccardScore >= 0.25 && candidateReport.simhashDistance <= 12))
+      ) {
+        callerAuthorizedToLock = true;
+      }
+    }
+
+    let onChainLocked = false;
+    if (callerAuthorizedToLock) {
+      const [activeOnChainStake] = await db
+        .select({ id: curationEntries.id })
+        .from(curationEntries)
+        .where(
+          and(
+            eq(curationEntries.projectId, project.id),
+            inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+            isNotNull(curationEntries.onChainStakeId),
+          ),
+        )
+        .limit(1);
+
+      if (project.listingBondStatus === "BONDED" || activeOnChainStake) {
+        await lockProjectStakesAndBond(project.id);
+        onChainLocked = true;
+      }
+    }
+
+    return reply.status(201).send({ dispute, onChainLocked });
   });
 
   app.post("/api/projects/:slug/bond-release", async (request) => {

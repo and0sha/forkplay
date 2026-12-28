@@ -76,6 +76,7 @@ import {
   getProjectCoverUrl,
   getTrustTierMeta,
   shortenAddress,
+  toSafeHref,
 } from "@/lib/utils";
 import { playKeyClick } from "@/lib/sfx";
 import { AssetUploader } from "@/components/AssetUploader";
@@ -92,6 +93,15 @@ import { NativeDeckPanel } from "@/components/NativeDeckPanel";
 import { PlaySandboxModal } from "@/components/PlaySandboxModal";
 import { useAuth } from "@/components/Providers";
 import { ReviewsPanel } from "@/components/ReviewsPanel";
+
+function CountdownText({ targetIso }: { targetIso: string }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return <strong>{formatCountdown(targetIso, nowMs)}</strong>;
+}
 
 function ProjectHubInner() {
   const params = useParams<{ slug: string }>();
@@ -116,7 +126,6 @@ function ProjectHubInner() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [actionBusy, setActionBusy] = useState(false);
 
   // Checkout modal state
@@ -198,13 +207,23 @@ function ProjectHubInner() {
   const [bookmarked, setBookmarked] = useState(false);
   const [interactionBusy, setInteractionBusy] = useState(false);
   const viewRecordedSlugRef = useRef<string | null>(null);
+  const playAutoOpenedSlugRef = useRef<string | null>(null);
   const curatorInitRef = useRef(false);
   const patronGithubInitRef = useRef(false);
 
   useEffect(() => {
     curatorInitRef.current = false;
+    patronGithubInitRef.current = false;
+    playAutoOpenedSlugRef.current = null;
     setLiked(false);
     setBookmarked(false);
+    setUnlockedAsset(null);
+    setTelemetryStatus(null);
+    setPlaySessionToken(null);
+    setPlayModalOpen(false);
+    setInitialRoomSession(null);
+    setFeedback(null);
+    setError(null);
   }, [slug]);
 
   useEffect(() => {
@@ -230,7 +249,8 @@ function ProjectHubInner() {
       setSimilarProjects(similarRes.results ?? []);
       setSandboxInfo(sandboxRes.sandbox);
       setMediaItems(mediaRes);
-      if (playParam && sandboxRes.sandbox) {
+      if (playParam && sandboxRes.sandbox && playAutoOpenedSlugRef.current !== slug) {
+        playAutoOpenedSlugRef.current = slug;
         setPlayModalOpen(true);
       }
 
@@ -255,16 +275,11 @@ function ProjectHubInner() {
     } finally {
       setLoading(false);
     }
-  }, [slug, refParam]);
+  }, [slug, refParam, playParam]);
 
   useEffect(() => {
     void loadProject();
   }, [loadProject]);
-
-  useEffect(() => {
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   useEffect(() => {
     if (user?.githubLogin && !patronGithubInitRef.current) {
@@ -996,6 +1011,9 @@ setInterval(() => {
               title={project.title}
               engine={project.engine}
               language={project.language}
+              coverMediaUrl={
+                project.coverMediaUrl ?? mediaItems.find((m) => m.kind === "COVER")?.url
+              }
               active
             />
           </div>
@@ -1105,7 +1123,9 @@ setInterval(() => {
                 {detail.creatorProfile?.tributeUrl || detail.creatorProfile?.tributeDonateUrl ? (
                   <a
                     href={
-                      detail.creatorProfile.tributeDonateUrl || detail.creatorProfile.tributeUrl!
+                      toSafeHref(
+                        detail.creatorProfile.tributeDonateUrl || detail.creatorProfile.tributeUrl,
+                      ) ?? "#"
                     }
                     target="_blank"
                     rel="noreferrer"
@@ -1184,11 +1204,11 @@ setInterval(() => {
 
             {/* Key LCD Stats */}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <LcdReadout label="RAISED" value={formatUsdc(project.totalRaisedUsdc)} />
+              <LcdReadout label="RAISED" value={formatUsdc(project.totalRaisedUsdc, 2, locale)} />
               <LcdReadout label="PATRONS" value={String(project.activePatronsCount)} />
               <LcdReadout
                 label="PLAYTIME"
-                value={formatPlaytime(project.verifiedPlaytimeSeconds)}
+                value={formatPlaytime(project.verifiedPlaytimeSeconds, locale)}
               />
               <LcdReadout
                 label="RETENTION"
@@ -1207,7 +1227,10 @@ setInterval(() => {
           <MediaGallery
             projectTitle={project.title}
             items={mediaItems}
-            fallbackCoverUrl={getProjectCoverUrl(project.slug)}
+            fallbackCoverUrl={getProjectCoverUrl(
+              project.slug,
+              project.coverMediaUrl ?? mediaItems.find((m) => m.kind === "COVER")?.url,
+            )}
             canManage={isCreator || Boolean(user?.isModerator)}
             onDeleteMedia={handleDeleteMedia}
             locale={locale}
@@ -1232,7 +1255,7 @@ setInterval(() => {
               <div className="flex items-center gap-2">
                 {detail.creatorProfile?.tributeUrl ? (
                   <a
-                    href={detail.creatorProfile.tributeUrl}
+                    href={toSafeHref(detail.creatorProfile.tributeUrl) ?? "#"}
                     target="_blank"
                     rel="noreferrer"
                     className="hw-btn-pill inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold uppercase"
@@ -1354,7 +1377,7 @@ setInterval(() => {
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[#181a1d]">
                   <a
-                    href={unlockedAsset.url}
+                    href={toSafeHref(unlockedAsset.url) ?? "#"}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 break-all font-bold text-[#0b5e7a] underline"
@@ -1448,7 +1471,7 @@ setInterval(() => {
                               <Clock className="h-3.5 w-3.5 text-[#0b6b49]" aria-hidden="true" />
                               <span>
                                 Public Source Unlock in:{" "}
-                                <strong>{formatCountdown(asset.unlockAt, nowMs)}</strong>
+                                <CountdownText targetIso={asset.unlockAt} />
                               </span>
                             </div>
                           ) : null}
@@ -1912,9 +1935,11 @@ setInterval(() => {
                     </Link>
                     <div className="mt-1 flex justify-between font-mono">
                       <span className="font-bold text-[#0b6b49]">
-                        {formatUsdc(b.totalEscrowedUsdc)}
+                        {formatUsdc(b.totalEscrowedUsdc, 2, locale)}
                       </span>
-                      <span className="text-[#45494f]">{formatRelativeDate(b.deadline)}</span>
+                      <span className="text-[#45494f]">
+                        {formatRelativeDate(b.deadline, locale)}
+                      </span>
                     </div>
                   </li>
                 ))}
@@ -2235,11 +2260,13 @@ setInterval(() => {
                 </span>
                 <a
                   href={
-                    checkoutMode === "subscribe"
-                      ? detail.creatorProfile?.tributeUrl || "https://t.me/tribute/app"
-                      : detail.creatorProfile?.tributeDonateUrl ||
-                        detail.creatorProfile?.tributeUrl ||
-                        "https://t.me/tribute/app"
+                    toSafeHref(
+                      checkoutMode === "subscribe"
+                        ? detail.creatorProfile?.tributeUrl || "https://t.me/tribute/app"
+                        : detail.creatorProfile?.tributeDonateUrl ||
+                            detail.creatorProfile?.tributeUrl ||
+                            "https://t.me/tribute/app",
+                    ) ?? "https://t.me/tribute/app"
                   }
                   target="_blank"
                   rel="noreferrer"

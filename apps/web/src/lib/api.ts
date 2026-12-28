@@ -115,8 +115,61 @@ export class ApiClientError extends Error {
   }
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+const CSRF_COOKIE_NAME = "forkplay_csrf";
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const CSRF_EXEMPT_PREFIXES = ["/api/auth/csrf", "/api/auth/dev-login", "/api/auth/siwe/"];
+
+export function readCsrfCookie(): string | null {
+  if (typeof document === "undefined") return null;
+  const parts = document.cookie.split(";");
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (!part.startsWith(`${CSRF_COOKIE_NAME}=`)) continue;
+    const rawVal = part.slice(CSRF_COOKIE_NAME.length + 1).trim();
+    if (!rawVal) return null;
+    try {
+      return decodeURIComponent(rawVal);
+    } catch {
+      return rawVal;
+    }
+  }
+  return null;
+}
+
+export async function ensureCsrfToken(): Promise<string | null> {
+  const existing = readCsrfCookie();
+  if (existing) return existing;
+  if (typeof window === "undefined") return null;
+  try {
+    const res = await fetch("/api/auth/csrf", {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+    });
+    if (!res.ok) return readCsrfCookie();
+    const json = (await res.json().catch(() => null)) as { csrfToken?: string } | null;
+    return json?.csrfToken || readCsrfCookie();
+  } catch {
+    return readCsrfCookie();
+  }
+}
+
+export async function withCsrfHeaders(init?: RequestInit, path?: string): Promise<Headers> {
   const headers = new Headers(init?.headers);
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (MUTATING_METHODS.has(method) && !headers.has("X-CSRF-Token")) {
+    const cleanPath = path ? (path.split("?")[0] ?? path) : "";
+    const exempt = CSRF_EXEMPT_PREFIXES.some((prefix) => cleanPath.startsWith(prefix));
+    const token = exempt ? readCsrfCookie() : await ensureCsrfToken();
+    if (token) {
+      headers.set("X-CSRF-Token", token);
+    }
+  }
+  return headers;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = await withCsrfHeaders(init, path);
   if (init?.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -209,6 +262,15 @@ export interface CheckoutSessionResponse {
   amountUsdc: string;
 }
 
+type ProjectMediaFlags = {
+  coverMediaUrl?: string | null;
+  hasSandbox?: boolean;
+};
+
+type WithProjectMedia<T extends { project: object }> = Omit<T, "project"> & {
+  project: T["project"] & ProjectMediaFlags;
+};
+
 export interface ProjectListItem {
   id: string;
   creatorId: string;
@@ -234,6 +296,8 @@ export interface ProjectListItem {
   totalRaisedUsdc: string;
   githubCommits30d: number;
   onChainProjectId: string | null;
+  coverMediaUrl?: string | null;
+  hasSandbox?: boolean;
   createdAt: string;
   updatedAt: string;
   creator?: UserSummary | null;
@@ -1387,7 +1451,11 @@ export const api = {
     if (params?.diversity !== undefined) sp.set("diversity", String(params.diversity));
     if (params?.context) sp.set("context", params.context);
     const qs = sp.toString();
-    return requestJson<RecommendationResponse>(`/api/recommendations${qs ? `?${qs}` : ""}`);
+    return requestJson<
+      Omit<RecommendationResponse, "items"> & {
+        items: Array<WithProjectMedia<RecommendationResponse["items"][number]>>;
+      }
+    >(`/api/recommendations${qs ? `?${qs}` : ""}`);
   },
 
   getTasteProfile: () => requestJson<TasteProfileResponse>("/api/users/me/taste-profile"),
@@ -1404,11 +1472,19 @@ export const api = {
     if (params.engine?.trim()) sp.set("engine", params.engine.trim());
     if (params.language?.trim()) sp.set("language", params.language.trim());
     if (params.genre?.trim()) sp.set("genre", params.genre.trim());
-    return requestJson<SemanticSearchResponse>(`/api/search/semantic?${sp.toString()}`);
+    return requestJson<
+      Omit<SemanticSearchResponse, "results"> & {
+        results: Array<WithProjectMedia<SemanticSearchResponse["results"][number]>>;
+      }
+    >(`/api/search/semantic?${sp.toString()}`);
   },
 
   getSimilarProjects: (slug: string, limit = 6) =>
-    requestJson<SimilarProjectsResponse>(
+    requestJson<
+      Omit<SimilarProjectsResponse, "results"> & {
+        results: Array<WithProjectMedia<SimilarProjectsResponse["results"][number]>>;
+      }
+    >(
       `/api/projects/${encodeURIComponent(slug)}/similar?limit=${encodeURIComponent(String(limit))}`,
     ),
 
@@ -1572,7 +1648,11 @@ export const api = {
 
   // Visual Screenshot Search
   visualSearch: (payload: VisualSearchRequest) =>
-    requestJson<VisualSearchResponse>("/api/search/visual", {
+    requestJson<
+      Omit<VisualSearchResponse, "results"> & {
+        results: Array<WithProjectMedia<VisualSearchResponse["results"][number]>>;
+      }
+    >("/api/search/visual", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

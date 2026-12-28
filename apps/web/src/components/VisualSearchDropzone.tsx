@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRef, useState, type DragEvent } from "react";
 import { ImagePlus, Search, Sparkles, Upload } from "lucide-react";
 import type { VisualSearchResponse, VisualSearchResult } from "@forkplay/shared";
+import { withCsrfHeaders } from "@/lib/api";
 import { cn, getProjectCoverUrl } from "@/lib/utils";
 import { playKeyClick } from "@/lib/sfx";
 import { useT } from "./I18nProvider";
@@ -63,15 +64,19 @@ export function VisualSearchDropzone({
         if (payload.query?.trim()) {
           form.append("query", payload.query.trim());
         }
+        const headers = await withCsrfHeaders({ method: "POST" }, "/api/search/visual");
         res = await fetch("/api/search/visual", {
           method: "POST",
+          headers,
           body: form,
           credentials: "include",
         });
       } else {
+        const headers = await withCsrfHeaders({ method: "POST" }, "/api/search/visual");
+        headers.set("Content-Type", "application/json");
         res = await fetch("/api/search/visual", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           credentials: "include",
           body: JSON.stringify({
             ...(payload.imageDataUrl ? { imageDataUrl: payload.imageDataUrl } : {}),
@@ -304,7 +309,13 @@ export function VisualSearchDropzone({
       {response && response.results.length > 0 ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {response.results.map((item: VisualSearchResult) => {
-            const thumb = item.matchedMediaUrl || getProjectCoverUrl(item.project.slug);
+            const projectWithMedia = item.project as VisualSearchResult["project"] & {
+              coverMediaUrl?: string | null;
+              hasSandbox?: boolean;
+            };
+            const thumb =
+              item.matchedMediaUrl ||
+              getProjectCoverUrl(projectWithMedia.slug, projectWithMedia.coverMediaUrl);
             const pct = Math.round(item.visualSimilarity * 100);
             return (
               <article

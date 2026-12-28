@@ -8,7 +8,8 @@ import {
   fingerprintCodebase,
 } from "@forkplay/provenance";
 import { db, forkEdges, projectFingerprints, projects } from "../db/index.js";
-import { optionalAuth } from "../services/auth/session.js";
+import { optionalAuth, requireAuth } from "../services/auth/session.js";
+import { selectWinnowingPrefilterSamples } from "../services/provenance.js";
 import { AppError } from "../utils/errors.js";
 import { getProjectBySlugOrThrow } from "./helpers.js";
 
@@ -53,6 +54,7 @@ export async function provenanceCheckRoutes(app: FastifyInstance): Promise<void>
   });
 
   app.post("/api/provenance/check-local", async (request) => {
+    await requireAuth(request);
     const body = CheckLocalProvenanceRequestSchema.parse(request.body);
     const localFp = fingerprintCodebase(body.files);
 
@@ -64,11 +66,14 @@ export async function provenanceCheckRoutes(app: FastifyInstance): Promise<void>
       resolvedParentSlug = parentProject.slug;
       ancestorIds.add(parentProject.id);
 
-      const allEdges = await db.select().from(forkEdges);
-      const parentByChild = new Map(allEdges.map((e) => [e.childProjectId, e.parentProjectId]));
       let cursor: string | undefined = parentProject.id;
       for (let depth = 0; depth < 12 && cursor; depth += 1) {
-        const nextParent = parentByChild.get(cursor);
+        const edgeRows: Array<{ parentProjectId: string }> = await db
+          .select({ parentProjectId: forkEdges.parentProjectId })
+          .from(forkEdges)
+          .where(eq(forkEdges.childProjectId, cursor))
+          .limit(1);
+        const nextParent: string | undefined = edgeRows[0]?.parentProjectId;
         if (!nextParent || ancestorIds.has(nextParent)) break;
         ancestorIds.add(nextParent);
         cursor = nextParent;
@@ -88,14 +93,10 @@ export async function provenanceCheckRoutes(app: FastifyInstance): Promise<void>
     }
 
     const candidateBands = extractSimHashBuckets(localFp.simhash64);
-    const sampleHashes: string[] = [];
-    const totalHashes = localFp.winnowingHashes.length;
-    const maxSamples = Math.min(24, totalHashes);
-    for (let i = 0; i < maxSamples; i += 1) {
-      const idx = Math.floor((i * totalHashes) / maxSamples);
-      const h = localFp.winnowingHashes[idx];
-      if (h) sampleHashes.push(h);
-    }
+    const sampleHashes = selectWinnowingPrefilterSamples({
+      files: body.files,
+      fallbackHashes: localFp.winnowingHashes,
+    });
 
     const prefilterClauses = [
       eq(projectFingerprints.band0, candidateBands[0] ?? ""),

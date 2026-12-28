@@ -89,6 +89,23 @@ export function Navbar({ appName }: NavbarProps) {
     setSfxOn(isSfxEnabled());
   }, []);
 
+  useEffect(() => {
+    setMobileMenuOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileMenuOpen]);
+
   const isActive = (href: string) => {
     if (href === "/") return pathname === "/";
     return pathname.startsWith(href);
@@ -719,9 +736,15 @@ export function Navbar({ appName }: NavbarProps) {
                   disabled={tgBusy}
                   onClick={() => {
                     playKeyClick();
-                    void connectDemoWallet("nora_ton").then(() => {
-                      setStatusMessage("Connected @nora_ton");
-                    });
+                    void connectDemoWallet("nora_ton")
+                      .then(() => {
+                        setStatusMessage("Connected @nora_ton");
+                      })
+                      .catch((err) => {
+                        setErrorMessage(
+                          err instanceof Error ? err.message : "Failed to connect Demo @wallet",
+                        );
+                      });
                   }}
                   className="hw-btn-yellow inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
                 >

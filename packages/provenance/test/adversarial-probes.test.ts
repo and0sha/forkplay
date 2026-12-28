@@ -318,11 +318,18 @@ describe("Gate 2 Challenger: Extended SSRF, Executable Smuggling, Detector & Lic
     );
   });
 
-  it("blocks executable smuggling via matrix params, null bytes, and spaced Content-Disposition filenames", () => {
+  it("blocks executable smuggling via matrix params, null bytes, trailing dots/spaces, and unverified GitHub/itch.io hosts", () => {
     const smuggled = [
       "https://evil.com/dl/payload.exe;v=1",
       "https://evil.com/dl?file=payload.exe%00.txt",
       "https://evil.com/dl?response-content-disposition=attachment%3B%20filename%3D%22my%20payload.exe%22%3B%20size%3D100",
+      "https://evil.com/dl/payload.exe.",
+      "https://evil.com/dl/payload.exe%20",
+      "https://evil.com/dl/payload.wsf.",
+      "https://evil.com/dl/payload.pif%20",
+      "https://evil.com/dl/payload.com",
+      "https://github.com/attacker/malware/releases/download/v1/payload.exe",
+      "https://attacker.itch.io/payload.exe.",
     ];
 
     for (const url of smuggled) {
@@ -330,6 +337,28 @@ describe("Gate 2 Challenger: Extended SSRF, Executable Smuggling, Detector & Lic
       expect(asset.safe, `smuggled executable should be blocked: ${url}`).toBe(false);
       expect(asset.trustTier, `trustTier should be BLOCKED: ${url}`).toBe("BLOCKED");
     }
+
+    const unverifiedGithubZip = validateAssetUrl(
+      "https://github.com/attacker/clone/releases/download/v1/game.zip",
+      {
+        kind: "BUILD_BINARY",
+        sha256: VALID_SHA256,
+        verifiedRepo: { owner: "legit-org", repo: "real-game" },
+      },
+    );
+    expect(unverifiedGithubZip.safe).toBe(true);
+    expect(unverifiedGithubZip.trustTier).toBe("UNVERIFIED_WARNING");
+
+    const verifiedGithubZip = validateAssetUrl(
+      "https://github.com/legit-org/real-game/releases/download/v1/game.zip",
+      {
+        kind: "BUILD_BINARY",
+        sha256: VALID_SHA256,
+        verifiedRepo: { owner: "legit-org", repo: "real-game" },
+      },
+    );
+    expect(verifiedGithubZip.safe).toBe(true);
+    expect(verifiedGithubZip.trustTier).toBe("TRUSTED_OFFICIAL");
   });
 
   it("handles 0-byte files and huge repetitive inputs safely without false parasite flags", () => {

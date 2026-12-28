@@ -7,10 +7,12 @@ import { type ForkType } from "@forkplay/shared";
 import { api, type DisputeItem, type ProvenanceReportItem } from "@/lib/api";
 import { cn, formatBps, formatRelativeDate } from "@/lib/utils";
 import { DialogModal } from "@/components/DialogModal";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
 export default function ProvenanceQueuePage() {
   const { user, openAuthModal } = useAuth();
+  const { locale, dict } = useT();
   const [disputes, setDisputes] = useState<DisputeItem[]>([]);
   const [reports, setReports] = useState<ProvenanceReportItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -139,7 +141,7 @@ export default function ProvenanceQueuePage() {
       <div className="hw-plate p-5">
         <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
           <ShieldAlert className="h-6 w-6 text-[#b81d35]" aria-hidden="true" />
-          <span>Provenance</span>
+          <span>{dict.provenance.title}</span>
         </h1>
         <p className="mt-1 text-sm text-[#45494f]">
           Code lineage verification, clone detection, and open community disputes.
@@ -201,7 +203,7 @@ export default function ProvenanceQueuePage() {
               disabled={scanBusy || !user}
               className="hw-btn-orange min-h-10 rounded-lg px-4 font-mono text-xs font-bold uppercase"
             >
-              {scanBusy ? "Scanning…" : "Scan"}
+              {scanBusy ? dict.common.loading : dict.provenance.scan}
             </button>
           </form>
         </section>
@@ -210,7 +212,7 @@ export default function ProvenanceQueuePage() {
         <section className="hw-plate p-5">
           <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
             <Gavel className="h-4 w-4 text-[#b81d35]" aria-hidden="true" />
-            Open Dispute
+            {dict.provenance.openDispute}
           </h2>
           <form onSubmit={handleCreateDispute} className="mt-3 grid gap-2 sm:grid-cols-3">
             <input
@@ -235,7 +237,7 @@ export default function ProvenanceQueuePage() {
               disabled={disputeBusy || !user}
               className="hw-btn-dark min-h-10 rounded-lg px-3 font-mono text-xs font-bold uppercase"
             >
-              {disputeBusy ? "Filing…" : "File Dispute"}
+              {disputeBusy ? dict.common.loading : dict.provenance.fileDispute}
             </button>
           </form>
         </section>
@@ -281,7 +283,7 @@ export default function ProvenanceQueuePage() {
                           </Link>
                         ) : null}
                         <span className="font-mono text-xs text-[#45494f]">
-                          Filed {formatRelativeDate(d.createdAt)}
+                          Filed {formatRelativeDate(d.createdAt, locale)}
                         </span>
                       </div>
 
@@ -322,7 +324,7 @@ export default function ProvenanceQueuePage() {
                         className="hw-btn-yellow inline-flex min-h-10 items-center gap-1.5 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
                       >
                         <Gavel className="h-4 w-4" aria-hidden="true" />
-                        Resolve
+                        {dict.provenance.resolve}
                       </button>
                     ) : isOpen ? (
                       <span className="rounded border border-[#bdbdb4] bg-[#f7f7f4] px-3 py-1.5 font-mono text-[11px] text-[#45494f]">

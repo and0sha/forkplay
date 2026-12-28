@@ -188,8 +188,10 @@ export const lockerWalletClient: WalletClient<HttpTransport, Chain, PrivateKeyAc
 const signerTxTails = new Map<string, Promise<void>>();
 
 /**
- * Serializes transactions sent by a given signer address so concurrent webhooks
- * or dispute resolutions do not collide on EVM account nonces.
+ * Serializes transactions sent by a given signer address across both the local
+ * Node.js process (Promise queue) and multiple API instances (PostgreSQL
+ * session advisory lock keyed by `(chainId, signerAddress)`), preventing EVM
+ * account nonce collisions.
  */
 export async function withSignerTxLock<T>(address: string, fn: () => Promise<T>): Promise<T> {
   const key = address.toLowerCase();
@@ -207,7 +209,28 @@ export async function withSignerTxLock<T>(address: string, fn: () => Promise<T>)
   );
   await prev;
   try {
-    return await fn();
+    const lockChainId = env.CHAIN_ID & 0x7fffffff;
+    const lockTag = `forkplay:tx:${key}`;
+    let reserved: Awaited<ReturnType<typeof pgSql.reserve>> | null = null;
+    try {
+      reserved = await pgSql.reserve();
+    } catch {
+      // Fallback to in-process serialization if DB pool is unavailable
+      return await fn();
+    }
+    let lockAcquired = false;
+    try {
+      await reserved`SELECT pg_advisory_lock(${lockChainId}, hashtext(${lockTag}))`;
+      lockAcquired = true;
+      return await fn();
+    } finally {
+      if (lockAcquired) {
+        await reserved`SELECT pg_advisory_unlock(${lockChainId}, hashtext(${lockTag}))`.catch(
+          () => undefined,
+        );
+      }
+      reserved.release();
+    }
   } finally {
     release();
   }
@@ -318,14 +341,22 @@ export interface DecodedMatchedEvent {
   args: Record<string, unknown>;
 }
 
-function findMatchingEventInReceipt(params: {
+export type ReceiptEventPredicate = (
+  args: Record<string, unknown>,
+  eventName: string,
+  log: Log,
+) => boolean;
+
+export function findMatchingEventInReceipt(params: {
   receipt: TransactionReceipt;
   contractAddress: Address;
   abi: Abi;
   expectedEventNames: readonly string[];
+  predicate?: ReceiptEventPredicate;
 }): DecodedMatchedEvent | null {
   const targetAddr = params.contractAddress.toLowerCase();
-  for (const log of params.receipt.logs) {
+  const logs = Array.isArray(params.receipt?.logs) ? params.receipt.logs : [];
+  for (const log of logs) {
     if (log.address.toLowerCase() !== targetAddr) {
       continue;
     }
@@ -336,6 +367,10 @@ function findMatchingEventInReceipt(params: {
         topics: log.topics,
       });
       if (decoded.eventName && params.expectedEventNames.includes(decoded.eventName)) {
+        const args = (serializeJsonSafe(decoded.args ?? {}) ?? {}) as Record<string, unknown>;
+        if (params.predicate && !params.predicate(args, decoded.eventName, log)) {
+          continue;
+        }
         return {
           receipt: params.receipt,
           log,
@@ -343,7 +378,7 @@ function findMatchingEventInReceipt(params: {
           blockNumber: Number(params.receipt.blockNumber),
           contractAddress: params.contractAddress,
           eventName: decoded.eventName,
-          args: (serializeJsonSafe(decoded.args ?? {}) ?? {}) as Record<string, unknown>,
+          args,
         };
       }
     } catch {
@@ -351,6 +386,73 @@ function findMatchingEventInReceipt(params: {
     }
   }
   return null;
+}
+
+let cachedProtocolFeeCheck: {
+  checkedAt: number;
+  chainId: number;
+  contractAddress: string;
+  onChainBps: number | null;
+  mismatch: boolean;
+} | null = null;
+
+export async function verifyProtocolFeeCompatibility(options?: { force?: boolean }): Promise<{
+  ok: boolean;
+  onChainBps: number | null;
+  envBps: number;
+  mismatch: boolean;
+}> {
+  const now = Date.now();
+  const contractAddr = contractAddresses.patronageVault.toLowerCase();
+  if (
+    !options?.force &&
+    cachedProtocolFeeCheck &&
+    cachedProtocolFeeCheck.chainId === env.CHAIN_ID &&
+    cachedProtocolFeeCheck.contractAddress === contractAddr &&
+    now - cachedProtocolFeeCheck.checkedAt < 60_000
+  ) {
+    return {
+      ok: !cachedProtocolFeeCheck.mismatch,
+      onChainBps: cachedProtocolFeeCheck.onChainBps,
+      envBps: env.PROTOCOL_FEE_BPS,
+      mismatch: cachedProtocolFeeCheck.mismatch,
+    };
+  }
+
+  try {
+    const rawBps = (await publicClient.readContract({
+      address: contractAddresses.patronageVault,
+      abi: patronageVaultAbi,
+      functionName: "protocolFeeBps",
+    })) as bigint | number;
+    const onChainBps = Number(rawBps);
+    const mismatch = Number.isFinite(onChainBps) && onChainBps !== env.PROTOCOL_FEE_BPS;
+    if (mismatch) {
+      console.warn(
+        `[blockchain] PatronageVault.protocolFeeBps()=${onChainBps} differs from env.PROTOCOL_FEE_BPS=${env.PROTOCOL_FEE_BPS}; event protocolFee values will be used for ledger accuracy.`,
+      );
+    }
+    cachedProtocolFeeCheck = {
+      checkedAt: now,
+      chainId: env.CHAIN_ID,
+      contractAddress: contractAddr,
+      onChainBps,
+      mismatch,
+    };
+    return {
+      ok: !mismatch,
+      onChainBps,
+      envBps: env.PROTOCOL_FEE_BPS,
+      mismatch,
+    };
+  } catch {
+    return {
+      ok: true,
+      onChainBps: null,
+      envBps: env.PROTOCOL_FEE_BPS,
+      mismatch: false,
+    };
+  }
 }
 
 async function assertTxConfirmations(receipt: TransactionReceipt, txHash: Hex): Promise<void> {
@@ -419,6 +521,7 @@ export async function verifyTxEvent(params: {
   contractAddress: Address;
   abi: Abi;
   expectedEventName: string;
+  predicate?: ReceiptEventPredicate;
 }): Promise<DecodedMatchedEvent> {
   let receipt: TransactionReceipt;
   try {
@@ -446,6 +549,7 @@ export async function verifyTxEvent(params: {
     contractAddress: params.contractAddress,
     abi: params.abi,
     expectedEventNames: [params.expectedEventName],
+    predicate: params.predicate,
   });
 
   if (matched) {
@@ -464,6 +568,7 @@ export async function verifyTxAnyEvent(params: {
   contractAddress: Address;
   abi: Abi;
   expectedEventNames: readonly string[];
+  predicate?: ReceiptEventPredicate;
 }): Promise<DecodedMatchedEvent> {
   let receipt: TransactionReceipt;
   try {
@@ -491,6 +596,7 @@ export async function verifyTxAnyEvent(params: {
     contractAddress: params.contractAddress,
     abi: params.abi,
     expectedEventNames: params.expectedEventNames,
+    predicate: params.predicate,
   });
 
   if (matched) {
@@ -736,11 +842,14 @@ export async function executeSubmitBountyClaimWithSig(
     throw new Error(`submitBountyClaimWithSig transaction ${txHash} reverted on-chain`);
   }
 
+  const bountyIdLower = payload.bountyId.toLowerCase();
   const claimedEvt = findMatchingEventInReceipt({
     receipt,
     contractAddress: contractAddresses.bountyEscrow,
     abi: bountyEscrowAbi,
     expectedEventNames: ["BountyClaimed"],
+    predicate: (args) =>
+      typeof args.bountyId === "string" && args.bountyId.toLowerCase() === bountyIdLower,
   });
 
   if (claimedEvt) {
@@ -758,6 +867,8 @@ export async function executeSubmitBountyClaimWithSig(
     contractAddress: contractAddresses.bountyEscrow,
     abi: bountyEscrowAbi,
     expectedEventNames: ["BountyClaimSubmitted"],
+    predicate: (args) =>
+      typeof args.bountyId === "string" && args.bountyId.toLowerCase() === bountyIdLower,
   });
 
   if (submittedEvt) {
@@ -971,11 +1082,14 @@ export async function executeSlashCurationWithReceipt(params: {
     return { hash: txHash, rec: receipt };
   });
 
+  const stakeIdLower = params.onChainStakeId.toLowerCase();
   const evt = findMatchingEventInReceipt({
     receipt: rec,
     contractAddress: contractAddresses.listingAndCurationStake,
     abi: listingAndCurationStakeAbi,
     expectedEventNames: ["CurationSlashed"],
+    predicate: (args) =>
+      typeof args.stakeId === "string" && args.stakeId.toLowerCase() === stakeIdLower,
   });
 
   const curatorAddr =
@@ -1063,12 +1177,15 @@ export async function executeAttachUpstreamSplitWithReceipt(params: {
     return { hash: txHash, rec: receipt };
   });
 
+  const childIdLower = params.childId.toLowerCase();
   if (isScheduled) {
     const scheduledEvt = findMatchingEventInReceipt({
       receipt: rec,
       contractAddress: contractAddresses.revenueSplitDag,
       abi: revenueSplitDagAbi,
       expectedEventNames: ["UpstreamSplitScheduled"],
+      predicate: (args) =>
+        typeof args.childId === "string" && args.childId.toLowerCase() === childIdLower,
     });
     const rawExec = scheduledEvt?.args.executeAfter;
     const execSec =
@@ -1089,6 +1206,8 @@ export async function executeAttachUpstreamSplitWithReceipt(params: {
     contractAddress: contractAddresses.revenueSplitDag,
     abi: revenueSplitDagAbi,
     expectedEventNames: ["UpstreamSplitAttached"],
+    predicate: (args) =>
+      typeof args.childId === "string" && args.childId.toLowerCase() === childIdLower,
   });
   return {
     txHash: hash,
@@ -1129,11 +1248,14 @@ export async function executePendingUpstreamSplitOnChain(childId: Hex): Promise<
     return { hash: txHash, rec: receipt };
   });
 
+  const childIdLower = childId.toLowerCase();
   const evt = findMatchingEventInReceipt({
     receipt: rec,
     contractAddress: contractAddresses.revenueSplitDag,
     abi: revenueSplitDagAbi,
     expectedEventNames: ["UpstreamSplitAttached"],
+    predicate: (args) =>
+      typeof args.childId === "string" && args.childId.toLowerCase() === childIdLower,
   });
 
   return {
@@ -1194,11 +1316,14 @@ export async function executeFinalizeBountyClaim(bountyId: Hex): Promise<{
     return { hash: txHash, rec: receipt };
   });
 
+  const bountyIdLower = bountyId.toLowerCase();
   const evt = findMatchingEventInReceipt({
     receipt: rec,
     contractAddress: contractAddresses.bountyEscrow,
     abi: bountyEscrowAbi,
     expectedEventNames: ["BountyClaimed"],
+    predicate: (args) =>
+      typeof args.bountyId === "string" && args.bountyId.toLowerCase() === bountyIdLower,
   });
 
   return {
@@ -1222,6 +1347,23 @@ export async function applyUpstreamSplitAttachedTx(
   const { childProj, parentProj, upstreamBps, txHash } = params;
   const now = new Date();
   const effMin = Math.max(childProj.defaultMinUpstreamBps, parentProj.defaultMinUpstreamBps);
+
+  const preserveStatus =
+    childProj.discoveryStatus === "FROZEN" || childProj.discoveryStatus === "BANNED";
+  const nextDiscoveryStatus = preserveStatus
+    ? childProj.discoveryStatus
+    : childProj.listingBondStatus === "BONDED" || childProj.listingBondStatus === "VOUCHED"
+      ? "PUBLIC"
+      : "PENDING_BOND";
+
+  await tx
+    .update(projects)
+    .set({
+      discoveryStatus: nextDiscoveryStatus,
+      defaultMinUpstreamBps: effMin,
+      updatedAt: now,
+    })
+    .where(eq(projects.id, childProj.id));
 
   await tx
     .insert(forkEdges)
@@ -1301,23 +1443,6 @@ export async function applyUpstreamSplitAttachedTx(
       })),
     );
   }
-
-  const preserveStatus =
-    childProj.discoveryStatus === "FROZEN" || childProj.discoveryStatus === "BANNED";
-  const nextDiscoveryStatus = preserveStatus
-    ? childProj.discoveryStatus
-    : childProj.listingBondStatus === "BONDED" || childProj.listingBondStatus === "VOUCHED"
-      ? "PUBLIC"
-      : "PENDING_BOND";
-
-  await tx
-    .update(projects)
-    .set({
-      discoveryStatus: nextDiscoveryStatus,
-      defaultMinUpstreamBps: effMin,
-      updatedAt: now,
-    })
-    .where(eq(projects.id, childProj.id));
 
   await recomputeDescendantSplits(tx, childProj.id);
 
@@ -1408,6 +1533,8 @@ export async function pollChainEvents(): Promise<{
   if (!rpc.ok || rpc.blockNumber === undefined) {
     return { processedLogs: 0, latestBlock: null };
   }
+
+  await verifyProtocolFeeCompatibility();
 
   const confirmations = resolveConfirmations();
   const safeLatestBlock = rpc.blockNumber - confirmations;
@@ -2067,6 +2194,12 @@ export async function pollChainEvents(): Promise<{
                       .where(eq(splitConfigs.projectId, proj.id))
                       .limit(1);
                     const payoutAddr = await getProjectPayoutAddress(proj.id, proj.creatorId, tx);
+                    const eventProtocolFee =
+                      typeof args.protocolFee === "string" ||
+                      typeof args.protocolFee === "number" ||
+                      typeof args.protocolFee === "bigint"
+                        ? BigInt(args.protocolFee)
+                        : null;
                     await recordSplitLedgerEntries(tx, {
                       paymentType: "SUBSCRIPTION",
                       paymentId: subRow.id,
@@ -2078,6 +2211,7 @@ export async function pollChainEvents(): Promise<{
                       curatorAddress: curBps > 0 ? curAddr : null,
                       curatorUserId: curatorUser?.id ?? null,
                       curatorBps: curBps,
+                      protocolFeeBaseUnits: eventProtocolFee,
                       txHash: txHashLower,
                     });
                     await recalculateProjectDiscoveryScore(tx, proj.id);
@@ -2158,6 +2292,12 @@ export async function pollChainEvents(): Promise<{
                     .where(eq(splitConfigs.projectId, proj.id))
                     .limit(1);
                   const payoutAddr = await getProjectPayoutAddress(proj.id, proj.creatorId, tx);
+                  const eventProtocolFee =
+                    typeof args.protocolFee === "string" ||
+                    typeof args.protocolFee === "number" ||
+                    typeof args.protocolFee === "bigint"
+                      ? BigInt(args.protocolFee)
+                      : null;
                   await recordSplitLedgerEntries(tx, {
                     paymentType: "DONATION",
                     paymentId: donRow.id,
@@ -2169,6 +2309,7 @@ export async function pollChainEvents(): Promise<{
                     curatorAddress: curBps > 0 ? curAddr : null,
                     curatorUserId: curatorUser?.id ?? null,
                     curatorBps: curBps,
+                    protocolFeeBaseUnits: eventProtocolFee,
                     txHash: txHashLower,
                   });
                 }

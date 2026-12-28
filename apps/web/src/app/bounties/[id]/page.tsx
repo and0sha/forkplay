@@ -44,12 +44,15 @@ import {
   getBountyStatusMeta,
   getCiStatusMeta,
   shortenAddress,
+  toSafeHref,
 } from "@/lib/utils";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
 export default function BountyDetailPage() {
   const params = useParams<{ id: string }>();
   const bountyId = decodeURIComponent(params.id);
+  const { locale, dict } = useT();
 
   const {
     user,
@@ -622,7 +625,7 @@ export default function BountyDetailPage() {
             <div className="flex flex-wrap items-center gap-4 pt-1 font-mono text-xs text-[#45494f]">
               <span className="flex items-center gap-1">
                 <CalendarClock className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
-                Deadline: {formatRelativeDate(bounty.deadline)}
+                {dict.bounties.deadline}: {formatRelativeDate(bounty.deadline, locale)}
               </span>
               {bounty.payoutTxHash ? (
                 <span className="font-bold text-[#0b6b49]">
@@ -634,10 +637,10 @@ export default function BountyDetailPage() {
 
           <div className="hw-lcd shrink-0 px-5 py-4 text-right">
             <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#1f422c]">
-              REWARD POOL
+              {dict.bounties.pool}
             </div>
             <div className="mt-1 font-mono text-3xl font-bold text-[#112418]">
-              {formatUsdc(bounty.totalEscrowedUsdc)}
+              {formatUsdc(bounty.totalEscrowedUsdc, 2, locale)}
             </div>
             <div className="mt-2 flex flex-wrap justify-end gap-2">
               {bounty.status === "OPEN" && user?.id === bounty.creatorId ? (
@@ -716,7 +719,7 @@ export default function BountyDetailPage() {
                             className="px-4 py-3 text-left font-mono font-bold text-[#181a1d]"
                           >
                             <a
-                              href={sub.prUrl}
+                              href={toSafeHref(sub.prUrl) ?? "#"}
                               target="_blank"
                               rel="noreferrer"
                               className="inline-flex items-center gap-1 text-[#b83600] hover:underline"
@@ -791,7 +794,7 @@ export default function BountyDetailPage() {
             <section className="hw-plate p-5">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
                 <ShieldCheck className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
-                Submit Pull Request
+                {dict.bounties.submitPr}
               </h2>
               <p className="mt-1 text-xs text-[#45494f]">
                 Verify your payout wallet with a signature to attach your PR to this bounty.
@@ -964,7 +967,7 @@ export default function BountyDetailPage() {
             <section className="hw-plate p-5">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
                 <Coins className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                Fund Bounty
+                {dict.bounties.fund}
               </h2>
               <p className="mt-1 text-xs text-[#45494f]">
                 Add to the reward pool. Refundable if the deadline passes unclaimed.
@@ -1015,7 +1018,7 @@ export default function BountyDetailPage() {
                         c.refunded ? "text-[#8c2b00] line-through" : "font-bold text-[#0b6b49]"
                       }
                     >
-                      {formatUsdc(c.amountUsdc)}
+                      {formatUsdc(c.amountUsdc, 2, locale)}
                     </span>
                   </li>
                 ))}

@@ -24,7 +24,7 @@ import {
   sql as pgSql,
   users,
 } from "../db/index.js";
-import { requireAuth } from "../services/auth/session.js";
+import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import {
   contractAddresses,
   recordIndexedEventTx,
@@ -38,10 +38,12 @@ import { upsertProjectEmbedding } from "../services/semantic-search.js";
 import { AppError } from "../utils/errors.js";
 import { buildForkPlayManifestJsonSchema, buildOpenApiDocument } from "../utils/schemas.js";
 import {
+  assertProjectVisibleToCaller,
   buildSplitsFromProjectChain,
   getFlattenedSplitsForProject,
   getProjectBySlugOrThrow,
   getProjectPayoutAddress,
+  isProjectVisibleToCaller,
 } from "./helpers.js";
 
 function deriveNeutralAgentDefaults(engine: string, language: string) {
@@ -100,8 +102,10 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/api/projects/:slug/fork-graph", async (request) => {
+    const caller = await optionalAuth(request);
     const { slug } = request.params as { slug: string };
     const focusProject = await getProjectBySlugOrThrow(slug);
+    assertProjectVisibleToCaller(focusProject, caller);
 
     // 1. Walk up to root via recursive CTE
     const rootRows = await pgSql<Array<{ id: string }>>`
@@ -114,9 +118,10 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
         WHERE NOT (fe.parent_project_id = ANY(a.path))
           AND a.depth < 16
       )
-      SELECT id FROM ancestors ORDER BY depth DESC LIMIT 1
+      SELECT id FROM ancestors ORDER BY depth DESC
     `;
 
+    const ancestorIdSet = new Set(rootRows.map((r) => r.id));
     const rootId = rootRows[0]?.id ?? focusProject.id;
 
     // 2. Collect full connected subtree downward from root via recursive CTE
@@ -171,7 +176,19 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
       recipientsByCfgId.set(r.splitConfigId, list);
     }
 
-    const nodes = componentProjects.map((p) => {
+    const visibleProjects = componentProjects.filter(
+      (p) =>
+        isProjectVisibleToCaller(p, caller) ||
+        (ancestorIdSet.has(p.id) &&
+          p.discoveryStatus === "PENDING_BOND" &&
+          Boolean(p.onChainProjectId)),
+    );
+    const visibleProjectIds = new Set(visibleProjects.map((p) => p.id));
+    const visibleEdges = componentEdges.filter(
+      (e) => visibleProjectIds.has(e.parentProjectId) && visibleProjectIds.has(e.childProjectId),
+    );
+
+    const nodes = visibleProjects.map((p) => {
       const cfg = splitCfgByProjectId.get(p.id);
       const recips = cfg ? (recipientsByCfgId.get(cfg.id) ?? []) : [];
       const incomingEdge = parentEdgeByChild.get(p.id) ?? null;
@@ -200,7 +217,7 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
       };
     });
 
-    const edges = componentEdges.map((e) => ({
+    const edges = visibleEdges.map((e) => ({
       id: e.id,
       source: e.parentProjectId,
       target: e.childProjectId,
@@ -220,8 +237,10 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/api/projects/:slug/agent-context", async (request) => {
+    const caller = await optionalAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
+    assertProjectVisibleToCaller(project, caller);
 
     const now = new Date();
     const activeOpenBounties = await db
@@ -341,8 +360,10 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/api/projects/:slug/license", async (request, reply) => {
+    const caller = await optionalAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
+    assertProjectVisibleToCaller(project, caller);
     const [creator] = await db.select().from(users).where(eq(users.id, project.creatorId)).limit(1);
 
     const licenseId = project.forkplayJson?.license ?? "ForkPlay-RS-1.0";
@@ -373,6 +394,23 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
     const user = await requireAuth(request);
     const { slug: parentSlug } = request.params as { slug: string };
     const parentProject = await getProjectBySlugOrThrow(parentSlug);
+    if (
+      parentProject.discoveryStatus === "FROZEN" ||
+      parentProject.discoveryStatus === "BANNED" ||
+      parentProject.discoveryStatus === "SUSPECTED_PARASITE"
+    ) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        `Cannot fork ${parentProject.discoveryStatus} project "${parentSlug}"`,
+      );
+    }
+    if (
+      parentProject.discoveryStatus !== "PUBLIC" &&
+      !(parentProject.discoveryStatus === "PENDING_BOND" && Boolean(parentProject.onChainProjectId))
+    ) {
+      assertProjectVisibleToCaller(parentProject, user);
+    }
     const body = RegisterForkRequestSchema.parse(request.body);
 
     if (body.slug === parentProject.slug) {

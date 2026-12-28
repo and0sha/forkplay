@@ -407,7 +407,38 @@ export async function processGithubWebhookEvent(params: {
 
           const totalEscrowed = onChainBounty[0];
           const statusEnum = onChainBounty[3]; // 0 = Open, 1 = PendingSettlement, 2 = Claimed, 3 = Cancelled
-          if (totalEscrowed > 0n && statusEnum === 0) {
+          if (statusEnum === 3) {
+            await db
+              .update(bounties)
+              .set({ status: "CANCELLED", updatedAt: new Date() })
+              .where(eq(bounties.id, matchedBounty.id));
+            return {
+              handled: true,
+              eventName,
+              action,
+              details: {
+                matched: false,
+                bountyId: matchedBounty.id,
+                status: "CANCELLED",
+                reason: "On-chain bounty is Cancelled",
+              },
+            };
+          } else if (statusEnum === 1) {
+            nextBountyStatus = "PENDING_SETTLEMENT";
+          } else if (statusEnum === 2) {
+            nextBountyStatus = "CLAIMED";
+          } else if (totalEscrowed === 0n) {
+            return {
+              handled: true,
+              eventName,
+              action,
+              details: {
+                matched: false,
+                bountyId: matchedBounty.id,
+                reason: "On-chain bounty escrow is 0",
+              },
+            };
+          } else if (totalEscrowed > 0n && statusEnum === 0) {
             try {
               const claimRes = await executeSubmitBountyClaimWithSig(storedClaimSignature);
               payoutTxHash = claimRes.txHash;
@@ -420,10 +451,6 @@ export async function processGithubWebhookEvent(params: {
               needsRetry = true;
               nextBountyStatus = "OPEN";
             }
-          } else if (statusEnum === 1) {
-            nextBountyStatus = "PENDING_SETTLEMENT";
-          } else if (statusEnum === 2) {
-            nextBountyStatus = "CLAIMED";
           }
         }
       }
@@ -571,24 +598,26 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
 
     const deliveryHeader = request.headers["x-github-delivery"];
     const deliveryId = (Array.isArray(deliveryHeader) ? deliveryHeader[0] : deliveryHeader)?.trim();
-    if (deliveryId) {
-      const inserted = await db
-        .insert(processedWebhookDeliveries)
-        .values({
-          deliveryId,
-          eventName: eventName || "unknown",
-        })
-        .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
-        .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
+    if (!deliveryId) {
+      throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Missing X-GitHub-Delivery header");
+    }
 
-      if (inserted.length === 0) {
-        return {
-          handled: true,
-          duplicate: true,
-          eventName,
-          details: { deliveryId },
-        };
-      }
+    const inserted = await db
+      .insert(processedWebhookDeliveries)
+      .values({
+        deliveryId,
+        eventName: eventName || "unknown",
+      })
+      .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
+      .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
+
+    if (inserted.length === 0) {
+      return {
+        handled: true,
+        duplicate: true,
+        eventName,
+        details: { deliveryId },
+      };
     }
 
     const payload = (request.body ?? {}) as Record<string, unknown>;

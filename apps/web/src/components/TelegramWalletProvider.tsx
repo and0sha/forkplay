@@ -14,6 +14,7 @@ import { Address } from "@ton/core";
 import type { TonConnectTransactionPayload } from "@forkplay/shared";
 import type { TonConnectUI, Wallet } from "@tonconnect/ui-react";
 import { api } from "@/lib/api";
+import { toSafeHref } from "@/lib/utils";
 import { useAuth } from "@/components/Providers";
 
 interface TelegramWebAppLike {
@@ -107,7 +108,8 @@ export function TelegramWalletProvider({ children }: { children: ReactNode }) {
 
     const { TonConnectUI: TonConnectUIClass } = await import("@tonconnect/ui-react");
     const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
-    const manifestUrl = `${origin}/tonconnect-manifest.json`;
+    const apiBase = (process.env.NEXT_PUBLIC_API_URL?.trim() || origin).replace(/\/+$/, "");
+    const manifestUrl = `${apiBase}/api/telegram/tonconnect-manifest`;
 
     const instance = new TonConnectUIClass({
       manifestUrl,
@@ -269,12 +271,14 @@ export function TelegramWalletProvider({ children }: { children: ReactNode }) {
 
   const openTelegramDeepLink = useCallback((url: string) => {
     if (typeof window === "undefined") return;
+    const safeUrl = toSafeHref(url);
+    if (!safeUrl) return;
     const tg = window.Telegram?.WebApp;
-    if (tg?.openTelegramLink && url.startsWith("https://t.me/")) {
-      tg.openTelegramLink(url);
+    if (tg?.openTelegramLink && safeUrl.startsWith("https://t.me/")) {
+      tg.openTelegramLink(safeUrl);
       return;
     }
-    window.open(url, "_blank", "noopener,noreferrer");
+    window.open(safeUrl, "_blank", "noopener,noreferrer");
   }, []);
 
   const tonAddress = useMemo(() => {

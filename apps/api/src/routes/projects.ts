@@ -27,6 +27,7 @@ import {
   SubscribeRequestSchema,
   UpdateProjectRequestSchema,
   VouchProjectRequestSchema,
+  ZERO_ADDRESS,
   ZERO_BYTES32,
 } from "@forkplay/shared";
 import { OctokitClient } from "@forkplay/provenance";
@@ -71,9 +72,12 @@ import { upsertProjectEmbedding } from "../services/semantic-search.js";
 import { evaluateProjectUnlocks } from "../services/unlocks.js";
 import { AppError } from "../utils/errors.js";
 import {
+  assertProjectVisibleToCaller,
   getFlattenedSplitsForProject,
   getProjectBySlugOrThrow,
   getProjectPayoutAddress,
+  isProjectVisibleToCaller,
+  loadProjectCardMetaMap,
 } from "./helpers.js";
 
 const SLUG_RESERVATION_TTL_MS = 30 * 60 * 1000;
@@ -241,16 +245,14 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const query = ProjectsListQuerySchema.parse(request.query);
     const conditions = [];
 
-    if (query.status === "DRAFT") {
+    if (query.status && query.status !== "PUBLIC") {
       if (!caller) {
         return { projects: [] };
       }
-      conditions.push(eq(projects.discoveryStatus, "DRAFT"));
+      conditions.push(eq(projects.discoveryStatus, query.status));
       if (!caller.isModerator) {
         conditions.push(eq(projects.creatorId, caller.id));
       }
-    } else if (query.status) {
-      conditions.push(eq(projects.discoveryStatus, query.status));
     } else {
       conditions.push(eq(projects.discoveryStatus, "PUBLIC"));
     }
@@ -282,7 +284,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         .where(eq(curationLists.slug, query.curatorSlug))
         .limit(1);
 
-      if (!list) {
+      const canViewList = Boolean(
+        list && (list.isPublic || (caller && (caller.id === list.curatorId || caller.isModerator))),
+      );
+      if (!list || !canViewList) {
         return { projects: [] };
       }
 
@@ -343,17 +348,26 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             .groupBy(curationEntries.projectId)
         : [];
     const stakeByProject = new Map(stakes.map((s) => [s.projectId, s]));
+    const cardMetaMap = await loadProjectCardMetaMap(projectIds);
 
     return {
-      projects: rows.map((r) => ({
-        ...r.project,
-        creator: toUserSummary(r.creator),
-        forkEdge: edgeByChild.get(r.project.id) ?? null,
-        curationSummary: stakeByProject.get(r.project.id) ?? {
-          totalStakeUsdc: "0",
-          count: 0,
-        },
-      })),
+      projects: rows.map((r) => {
+        const cardMeta = cardMetaMap.get(r.project.id);
+        return {
+          ...r.project,
+          coverMediaUrl: cardMeta?.coverMediaUrl ?? null,
+          hasSandbox: Boolean(
+            cardMeta?.hasSandbox ||
+            (r.project.forkplayJson as { sandbox?: unknown } | null)?.sandbox,
+          ),
+          creator: toUserSummary(r.creator),
+          forkEdge: edgeByChild.get(r.project.id) ?? null,
+          curationSummary: stakeByProject.get(r.project.id) ?? {
+            totalStakeUsdc: "0",
+            count: 0,
+          },
+        };
+      }),
     };
   });
 
@@ -454,6 +468,20 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
+    if (!existingReservation) {
+      const [activeCountRow] = await db
+        .select({ count: sql<number>`COUNT(*)::int` })
+        .from(slugReservations)
+        .where(and(eq(slugReservations.userId, user.id), gt(slugReservations.expiresAt, now)));
+      if ((activeCountRow?.count ?? 0) >= 5) {
+        throw new AppError(
+          429,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Maximum of 5 active slug reservations per user reached",
+        );
+      }
+    }
+
     await db
       .insert(slugReservations)
       .values({
@@ -515,6 +543,11 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
 
   app.post("/api/projects", async (request, reply) => {
     const user = await requireAuth(request);
+    const rawBody =
+      request.body && typeof request.body === "object"
+        ? (request.body as Record<string, unknown>)
+        : {};
+    const hasExplicitMinUpstream = rawBody.defaultMinUpstreamBps !== undefined;
     const body = CreateProjectRequestSchema.parse(request.body);
 
     const [existing] = await db
@@ -580,16 +613,66 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     });
 
     const createdProject = await db.transaction(async (tx) => {
+      let effectiveMinUpstreamBps = body.defaultMinUpstreamBps;
       if (verifiedEvent) {
         const eventProjectId =
           typeof verifiedEvent.args.projectId === "string"
             ? verifiedEvent.args.projectId.toLowerCase()
             : null;
+        const eventParentId =
+          typeof verifiedEvent.args.parentId === "string"
+            ? verifiedEvent.args.parentId.toLowerCase()
+            : null;
+        const eventPayout =
+          typeof verifiedEvent.args.payout === "string"
+            ? verifiedEvent.args.payout.toLowerCase()
+            : null;
+        const eventUpstreamBps = Number(verifiedEvent.args.upstreamBps ?? -1);
+        const eventMinUpstreamBps = Number(verifiedEvent.args.minUpstreamBps ?? -1);
+
         if (!eventProjectId || eventProjectId !== onChainProjectId.toLowerCase()) {
           throw new AppError(
             400,
             ApiErrorCode.CHAIN_TX_INVALID,
             "ProjectRegistered txHash does not match this project's onChainProjectId",
+          );
+        }
+        if (eventParentId !== ZERO_BYTES32.toLowerCase()) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "Root ProjectRegistered event must have parentId == ZERO_BYTES32",
+          );
+        }
+        if (!eventPayout || eventPayout !== payoutAddress) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "ProjectRegistered on-chain payout does not match creator payout address",
+          );
+        }
+        if (eventUpstreamBps !== 0) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "Root ProjectRegistered event must have upstreamBps == 0",
+          );
+        }
+        if (hasExplicitMinUpstream) {
+          if (eventMinUpstreamBps !== body.defaultMinUpstreamBps) {
+            throw new AppError(
+              400,
+              ApiErrorCode.CHAIN_TX_INVALID,
+              "ProjectRegistered on-chain minUpstreamBps does not match defaultMinUpstreamBps",
+            );
+          }
+        } else if (eventMinUpstreamBps >= 0 && eventMinUpstreamBps <= 5000) {
+          effectiveMinUpstreamBps = eventMinUpstreamBps;
+        } else {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "ProjectRegistered on-chain minUpstreamBps is out of allowed bounds",
           );
         }
 
@@ -633,10 +716,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           githubRepo: body.githubRepo,
           githubRepoVerified: false,
           defaultBranch: body.defaultBranch,
-          discoveryStatus: "DRAFT",
+          discoveryStatus: verifiedEvent ? "PENDING_BOND" : "DRAFT",
           listingBondStatus: "NONE",
           timeDelayedEnabled: body.timeDelayedEnabled,
-          defaultMinUpstreamBps: body.defaultMinUpstreamBps,
+          defaultMinUpstreamBps: effectiveMinUpstreamBps,
           forkplayJson: body.forkplayJson ?? null,
           onChainProjectId,
         })
@@ -708,7 +791,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const isCreatorOrMod = Boolean(
       caller && (caller.id === project.creatorId || caller.isModerator),
     );
-    if (project.discoveryStatus === "DRAFT" && !isCreatorOrMod) {
+    if (
+      (project.discoveryStatus === "DRAFT" || project.discoveryStatus === "PENDING_BOND") &&
+      !isProjectVisibleToCaller(project, caller)
+    ) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${slug}" not found`);
     }
 
@@ -811,11 +897,18 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           slug: projects.slug,
           title: projects.title,
           discoveryStatus: projects.discoveryStatus,
+          creatorId: projects.creatorId,
         },
       })
       .from(forkEdges)
       .innerJoin(projects, eq(forkEdges.childProjectId, projects.id))
       .where(eq(forkEdges.parentProjectId, project.id));
+
+    const visibleChildEdges = childEdges.filter(
+      (c) =>
+        (c.child.discoveryStatus !== "DRAFT" && c.child.discoveryStatus !== "PENDING_BOND") ||
+        isProjectVisibleToCaller(c.child, caller),
+    );
 
     const reports = await db
       .select()
@@ -823,7 +916,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       .where(eq(provenanceReports.candidateProjectId, project.id))
       .orderBy(desc(provenanceReports.createdAt));
 
-    const activeCurations = await db
+    const rawCurations = await db
       .select({
         entry: curationEntries,
         curator: users,
@@ -833,6 +926,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       .innerJoin(users, eq(curationEntries.curatorId, users.id))
       .innerJoin(curationLists, eq(curationEntries.listId, curationLists.id))
       .where(and(eq(curationEntries.projectId, project.id), eq(curationEntries.status, "ACTIVE")));
+
+    const activeCurations = rawCurations.filter(
+      (c) => c.list.isPublic || (caller && (caller.id === c.list.curatorId || caller.isModerator)),
+    );
 
     const accessRequests = isCreatorOrMod
       ? await db
@@ -853,8 +950,17 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             .orderBy(desc(patronAccessRequests.createdAt))
         : [];
 
+    const cardMetaMap = await loadProjectCardMetaMap([project.id]);
+    const cardMeta = cardMetaMap.get(project.id);
+
     return {
-      project,
+      project: {
+        ...project,
+        coverMediaUrl: cardMeta?.coverMediaUrl ?? null,
+        hasSandbox: Boolean(
+          cardMeta?.hasSandbox || (project.forkplayJson as { sandbox?: unknown } | null)?.sandbox,
+        ),
+      },
       creator: creator ? toUserSummary(creator) : null,
       creatorProfile: creatorProfile ?? null,
       tiers,
@@ -863,7 +969,15 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       splitConfig: splitData.splitConfig,
       splitRecipients: splitData.splits,
       parentFork: parentEdge ? { edge: parentEdge, project: parentProject } : null,
-      childForks: childEdges.map((c) => ({ edge: c.edge, project: c.child })),
+      childForks: visibleChildEdges.map((c) => ({
+        edge: c.edge,
+        project: {
+          id: c.child.id,
+          slug: c.child.slug,
+          title: c.child.title,
+          discoveryStatus: c.child.discoveryStatus,
+        },
+      })),
       provenanceReports: reports,
       curatorEntries: activeCurations.map((c) => ({
         ...c.entry,
@@ -1305,6 +1419,13 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         });
         const eventProjectId =
           typeof regEvt.args.projectId === "string" ? regEvt.args.projectId.toLowerCase() : null;
+        const eventParentId =
+          typeof regEvt.args.parentId === "string" ? regEvt.args.parentId.toLowerCase() : null;
+        const eventPayout =
+          typeof regEvt.args.payout === "string" ? regEvt.args.payout.toLowerCase() : null;
+        const eventUpstreamBps = Number(regEvt.args.upstreamBps ?? -1);
+        const eventMinUpstreamBps = Number(regEvt.args.minUpstreamBps ?? -1);
+
         if (
           project.onChainProjectId &&
           (!eventProjectId || eventProjectId !== project.onChainProjectId.toLowerCase())
@@ -1313,6 +1434,75 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             400,
             ApiErrorCode.CHAIN_TX_INVALID,
             "ProjectRegistered txHash does not match this project's onChainProjectId",
+          );
+        }
+
+        const expectedPayout = (
+          await getProjectPayoutAddress(project.id, project.creatorId)
+        ).toLowerCase();
+        if (!eventPayout || eventPayout !== expectedPayout) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "ProjectRegistered on-chain payout does not match project payout address",
+          );
+        }
+
+        const [parentEdge] = await db
+          .select({
+            parentProjectId: forkEdges.parentProjectId,
+            upstreamBps: forkEdges.upstreamBps,
+          })
+          .from(forkEdges)
+          .where(eq(forkEdges.childProjectId, project.id))
+          .limit(1);
+
+        if (parentEdge) {
+          const [parentProj] = await db
+            .select({ slug: projects.slug, onChainProjectId: projects.onChainProjectId })
+            .from(projects)
+            .where(eq(projects.id, parentEdge.parentProjectId))
+            .limit(1);
+          const expectedParentOnChainId = (
+            parentProj?.onChainProjectId ??
+            (parentProj ? computeOnChainProjectId(parentProj.slug) : ZERO_BYTES32)
+          ).toLowerCase();
+          if (eventParentId !== expectedParentOnChainId) {
+            throw new AppError(
+              400,
+              ApiErrorCode.CHAIN_TX_INVALID,
+              "ProjectRegistered parentId does not match parent project's onChainProjectId",
+            );
+          }
+          if (eventUpstreamBps < parentEdge.upstreamBps) {
+            throw new AppError(
+              400,
+              ApiErrorCode.CHAIN_TX_INVALID,
+              "ProjectRegistered on-chain upstreamBps is lower than fork upstreamBps",
+            );
+          }
+        } else {
+          if (eventParentId !== ZERO_BYTES32.toLowerCase()) {
+            throw new AppError(
+              400,
+              ApiErrorCode.CHAIN_TX_INVALID,
+              "Root ProjectRegistered event must have parentId == ZERO_BYTES32",
+            );
+          }
+          if (eventUpstreamBps !== 0) {
+            throw new AppError(
+              400,
+              ApiErrorCode.CHAIN_TX_INVALID,
+              "Root ProjectRegistered event must have upstreamBps == 0",
+            );
+          }
+        }
+
+        if (eventMinUpstreamBps !== project.defaultMinUpstreamBps) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "ProjectRegistered on-chain minUpstreamBps does not match project defaultMinUpstreamBps",
           );
         }
 
@@ -1465,6 +1655,12 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const caller = await optionalAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
+    if (
+      (project.discoveryStatus === "DRAFT" || project.discoveryStatus === "PENDING_BOND") &&
+      !isProjectVisibleToCaller(project, caller)
+    ) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${slug}" not found`);
+    }
     const query = SplitPreviewQuerySchema.parse(request.query);
 
     const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
@@ -1719,6 +1915,12 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const user = await requireAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
+    if (
+      (project.discoveryStatus === "DRAFT" || project.discoveryStatus === "PENDING_BOND") &&
+      !isProjectVisibleToCaller(project, user)
+    ) {
+      assertProjectVisibleToCaller(project, user);
+    }
     const body = SubscribeRequestSchema.parse(request.body);
 
     const [tier] = await db
@@ -1737,7 +1939,11 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Active subscription tier not found");
     }
 
-    const curator = await resolveCuratorForPayment(project.id, body.curatorRefId, user);
+    let curator: {
+      curatorUserId: string | null;
+      curatorWallet: string;
+      curatorBps: number;
+    } | null = await resolveCuratorForPayment(project.id, body.curatorRefId, user);
     const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
     const { splitConfig } = await getFlattenedSplitsForProject(project.id, payoutAddr);
 
@@ -1791,14 +1997,18 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           "Subscribed txHash payer does not match authenticated wallet address",
         );
       }
+
+      const rawEventCurator =
+        typeof verifiedOnChain.args.curator === "string"
+          ? verifiedOnChain.args.curator.toLowerCase()
+          : ZERO_ADDRESS.toLowerCase();
+      const eventCuratorBps = Number(verifiedOnChain.args.curatorBps ?? 0);
+      const hasEventCurator = rawEventCurator !== ZERO_ADDRESS.toLowerCase() && eventCuratorBps > 0;
+
       if (curator) {
-        const eventCurator =
-          typeof verifiedOnChain.args.curator === "string"
-            ? verifiedOnChain.args.curator.toLowerCase()
-            : null;
-        const eventCuratorBps = Number(verifiedOnChain.args.curatorBps ?? 0);
         if (
-          eventCurator !== curator.curatorWallet.toLowerCase() ||
+          !hasEventCurator ||
+          rawEventCurator !== curator.curatorWallet.toLowerCase() ||
           eventCuratorBps !== curator.curatorBps
         ) {
           throw new AppError(
@@ -1807,7 +2017,26 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             "On-chain curator referral does not match curatorRefId",
           );
         }
+      } else if (hasEventCurator) {
+        if (rawEventCurator === user.walletAddress.toLowerCase()) {
+          throw new AppError(
+            400,
+            ApiErrorCode.VALIDATION_ERROR,
+            "Curator self-referral is not allowed",
+          );
+        }
+        const [derivedCuratorUser] = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.walletAddress, rawEventCurator))
+          .limit(1);
+        curator = {
+          curatorUserId: derivedCuratorUser?.id ?? null,
+          curatorWallet: rawEventCurator,
+          curatorBps: Math.min(MAX_CURATOR_BPS, eventCuratorBps),
+        };
       }
+
       if (typeof verifiedOnChain.args.amount === "string") {
         const onChainBase = BigInt(verifiedOnChain.args.amount);
         if (onChainBase < parseUsdcToBaseUnits(tier.priceUsdc)) {
@@ -2026,6 +2255,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         curatorAddress: curator?.curatorWallet ?? null,
         curatorUserId: curator?.curatorUserId ?? null,
         curatorBps: curator?.curatorBps ?? 0,
+        protocolFeeBaseUnits:
+          verifiedOnChain?.args.protocolFee !== undefined
+            ? BigInt(String(verifiedOnChain.args.protocolFee))
+            : null,
         txHash: body.txHash?.toLowerCase() ?? null,
       });
 
@@ -2106,11 +2339,21 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const caller = await optionalAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
+    if (
+      (project.discoveryStatus === "DRAFT" || project.discoveryStatus === "PENDING_BOND") &&
+      !isProjectVisibleToCaller(project, caller)
+    ) {
+      assertProjectVisibleToCaller(project, caller);
+    }
     const body = DonateRequestSchema.extend({
       donorWallet: EthereumAddressSchema.optional(),
     }).parse(request.body);
 
-    const curator = await resolveCuratorForPayment(project.id, body.curatorRefId, caller);
+    let curator: {
+      curatorUserId: string | null;
+      curatorWallet: string;
+      curatorBps: number;
+    } | null = await resolveCuratorForPayment(project.id, body.curatorRefId, caller);
     const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
     const { splitConfig } = await getFlattenedSplitsForProject(project.id, payoutAddr);
 
@@ -2167,7 +2410,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             "Donated txHash donor does not match authenticated wallet address",
           );
         }
-        resolvedDonorWallet = caller.walletAddress.toLowerCase();
+        resolvedDonorWallet = eventDonor;
       } else {
         if (!body.donorWallet) {
           throw new AppError(
@@ -2183,16 +2426,20 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             "Donated txHash donor does not match donorWallet",
           );
         }
-        resolvedDonorWallet = body.donorWallet.toLowerCase();
+        resolvedDonorWallet = eventDonor;
       }
+
+      const rawEventCurator =
+        typeof verifiedOnChain.args.curator === "string"
+          ? verifiedOnChain.args.curator.toLowerCase()
+          : ZERO_ADDRESS.toLowerCase();
+      const eventCuratorBps = Number(verifiedOnChain.args.curatorBps ?? 0);
+      const hasEventCurator = rawEventCurator !== ZERO_ADDRESS.toLowerCase() && eventCuratorBps > 0;
+
       if (curator) {
-        const eventCurator =
-          typeof verifiedOnChain.args.curator === "string"
-            ? verifiedOnChain.args.curator.toLowerCase()
-            : null;
-        const eventCuratorBps = Number(verifiedOnChain.args.curatorBps ?? 0);
         if (
-          eventCurator !== curator.curatorWallet.toLowerCase() ||
+          !hasEventCurator ||
+          rawEventCurator !== curator.curatorWallet.toLowerCase() ||
           eventCuratorBps !== curator.curatorBps
         ) {
           throw new AppError(
@@ -2201,7 +2448,26 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             "On-chain curator referral does not match curatorRefId",
           );
         }
+      } else if (hasEventCurator) {
+        if (resolvedDonorWallet && rawEventCurator === resolvedDonorWallet.toLowerCase()) {
+          throw new AppError(
+            400,
+            ApiErrorCode.VALIDATION_ERROR,
+            "Curator self-referral is not allowed",
+          );
+        }
+        const [derivedCuratorUser] = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.walletAddress, rawEventCurator))
+          .limit(1);
+        curator = {
+          curatorUserId: derivedCuratorUser?.id ?? null,
+          curatorWallet: rawEventCurator,
+          curatorBps: Math.min(MAX_CURATOR_BPS, eventCuratorBps),
+        };
       }
+
       if (typeof verifiedOnChain.args.amount === "string") {
         amountUsdc = formatBaseUnitsToUsdc(BigInt(verifiedOnChain.args.amount));
       }
@@ -2335,6 +2601,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         curatorAddress: curator?.curatorWallet ?? null,
         curatorUserId: curator?.curatorUserId ?? null,
         curatorBps: curator?.curatorBps ?? 0,
+        protocolFeeBaseUnits:
+          verifiedOnChain?.args.protocolFee !== undefined
+            ? BigInt(String(verifiedOnChain.args.protocolFee))
+            : null,
         txHash: body.txHash?.toLowerCase() ?? null,
       });
 

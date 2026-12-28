@@ -551,13 +551,17 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
         };
       }
 
+      const now = new Date();
+      const matureAccountCutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+
       const openMalwareReports = await tx
         .select({
           reporterId: malwareReports.reporterId,
           isModerator: users.isModerator,
           isVerifiedCreator: users.isVerifiedCreator,
           isVerifiedCurator: users.isVerifiedCurator,
-          githubId: users.githubId,
+          reputationScore: users.reputationScore,
+          createdAt: users.createdAt,
         })
         .from(malwareReports)
         .innerJoin(users, eq(malwareReports.reporterId, users.id))
@@ -575,17 +579,25 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
           ? await tx
               .select({ subscriberId: subscriptions.subscriberId })
               .from(subscriptions)
-              .where(inArray(subscriptions.subscriberId, uniqueReporterIds))
+              .where(
+                and(
+                  eq(subscriptions.projectId, project.id),
+                  eq(subscriptions.status, "ACTIVE"),
+                  gt(subscriptions.expiresAt, now),
+                  inArray(subscriptions.subscriberId, uniqueReporterIds),
+                ),
+              )
           : [];
       const subscribedReporterIds = new Set(subsByReporter.map((s) => s.subscriberId));
 
       const eligibleIds = new Set<string>();
       for (const r of openMalwareReports) {
+        const isMatureReputable = r.reputationScore >= 50 && r.createdAt <= matureAccountCutoff;
         const eligible =
           r.isModerator ||
           r.isVerifiedCreator ||
           r.isVerifiedCurator ||
-          Boolean(r.githubId) ||
+          isMatureReputable ||
           subscribedReporterIds.has(r.reporterId);
         if (eligible) {
           eligibleIds.add(r.reporterId);

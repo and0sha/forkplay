@@ -272,7 +272,7 @@ export default function PublishProjectPage() {
       <div className="hw-plate p-5">
         <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
           <PlusCircle className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
-          <span>Publish Game</span>
+          <span>{dict.publish.title}</span>
         </h1>
         <p className="mt-1 text-sm text-[#45494f]">
           Connect your GitHub repository, configure license &amp; fork royalties, and publish to the
@@ -320,7 +320,7 @@ export default function PublishProjectPage() {
               : "border-[#bdbdb4] bg-[#ecece6] text-[#45494f]"
           }`}
         >
-          1. Details &amp; Manifest
+          1. {dict.publish.stepDetails}
         </span>
         <span
           aria-current={step === 2 ? "step" : undefined}
@@ -330,7 +330,7 @@ export default function PublishProjectPage() {
               : "border-[#bdbdb4] bg-[#ecece6] text-[#45494f]"
           }`}
         >
-          2. Verify &amp; Publish
+          2. {dict.publish.stepVerify}
         </span>
       </nav>
 
@@ -690,7 +690,7 @@ export default function PublishProjectPage() {
                 disabled={busy}
                 className="hw-btn-orange min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
               >
-                {busy ? "Confirming Bond…" : "Post Bond & Publish"}
+                {busy ? dict.common.loading : dict.publish.postBond}
               </button>
             </div>
 

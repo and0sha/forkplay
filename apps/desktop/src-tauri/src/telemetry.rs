@@ -7,7 +7,8 @@ use url::Url;
 use crate::error::DesktopError;
 use crate::installer::build_ssrf_safe_client;
 use crate::state::{
-    ActiveSessionInfo, DesktopState, GameExitedEvent, PlaytimeUpdateEvent, ProcessTreeGuard,
+    ActiveSessionInfo, DesktopState, GameExitedEvent, ManagedChild, PlaytimeUpdateEvent,
+    ProcessTreeGuard, ZeroizingToken,
 };
 
 pub const DESKTOP_CLIENT_VERSION: &str = "forkplay-desktop/0.1.0";
@@ -33,7 +34,7 @@ impl Default for TelemetryIntervals {
 #[serde(rename_all = "camelCase")]
 pub struct StartSessionResponse {
     pub session_id: Option<String>,
-    pub session_token: String,
+    pub session_token: ZeroizingToken,
     pub heartbeat_interval_seconds: Option<u64>,
 }
 
@@ -120,12 +121,12 @@ pub async fn send_remote_heartbeat(
 pub async fn monitor_child_and_telemetry(
     state: Arc<DesktopState>,
     slug: String,
-    mut child: tokio::process::Child,
+    mut child: ManagedChild,
     session_info: Arc<Mutex<ActiveSessionInfo>>,
     tree_guard: Arc<Mutex<Option<ProcessTreeGuard>>>,
     mut stop_rx: watch::Receiver<bool>,
     api_base_url: String,
-    auth_token: Option<String>,
+    auth_token: Option<ZeroizingToken>,
     remote_session: Option<StartSessionResponse>,
     intervals: TelemetryIntervals,
     sink: Arc<dyn TelemetryEventSink>,
@@ -149,16 +150,15 @@ pub async fn monitor_child_and_telemetry(
                     g.terminate_tree();
                 }
             }
-            let _ = child.kill().await;
-            if let Ok(status) = child.wait().await {
-                exit_code = status.code();
+            if let Ok(code) = child.kill_and_wait().await {
+                exit_code = code;
             }
             break;
         }
 
         match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_code = status.code();
+            Ok(Some(code)) => {
+                exit_code = code;
                 break;
             }
             Ok(None) => {}
@@ -176,6 +176,7 @@ pub async fn monitor_child_and_telemetry(
         if last_heartbeat_at.elapsed() >= intervals.heartbeat_interval {
             last_heartbeat_at = Instant::now();
             let mut verified_total: Option<u64> = None;
+            let mut heartbeat_succeeded = false;
 
             if let (Some(session), Some(c), Some(base)) =
                 (remote_session.as_ref(), client.as_ref(), api_url.as_ref())
@@ -186,12 +187,15 @@ pub async fn monitor_child_and_telemetry(
                 {
                     verified_total = Some(hb.duration_seconds);
                     last_heartbeat_elapsed_secs = elapsed_secs;
+                    heartbeat_succeeded = true;
                 }
             }
 
             let update_event = {
                 let mut info = session_info.lock().await;
-                info.heartbeats_sent += 1;
+                if heartbeat_succeeded {
+                    info.heartbeats_sent += 1;
+                }
                 if let Some(v) = verified_total {
                     info.verified_playtime_seconds = v;
                 }
@@ -380,12 +384,12 @@ mod tests {
         monitor_child_and_telemetry(
             desktop_state.clone(),
             "eyes-of-a-squirrel".to_string(),
-            child,
+            child.into(),
             session_info.clone(),
             tree_guard,
             rx,
             api_base_str,
-            Some("bearer-xyz".to_string()),
+            Some(ZeroizingToken::new("bearer-xyz")),
             Some(started),
             TelemetryIntervals {
                 poll_interval: Duration::from_millis(100),
@@ -411,5 +415,187 @@ mod tests {
         assert_eq!(server_state.heartbeats.load(Ordering::SeqCst), hb_count);
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn heartbeats_sent_does_not_increment_on_non_2xx_responses() {
+        let heartbeat_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = heartbeat_attempts.clone();
+
+        let app = Router::new().route(
+            "/api/telemetry/sessions/heartbeat",
+            post(move || {
+                let attempts = attempts_clone.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": "upstream failure" })),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api_base_str = format!("http://{addr}");
+
+        let mut cmd = tokio::process::Command::new("python");
+        cmd.args(["-c", "import time; time.sleep(0.8)"]);
+        let child = cmd.spawn().expect("spawn python child");
+
+        let desktop_state = Arc::new(DesktopState::new(
+            crate::state::DesktopConfig::default_from_env(),
+        ));
+        let session_info = Arc::new(Mutex::new(ActiveSessionInfo {
+            slug: "eyes-of-a-squirrel".to_string(),
+            runtime: crate::state::NativeRuntime::Python,
+            pid: child.id(),
+            session_id: Some("sess-err".to_string()),
+            started_at: crate::state::now_iso8601(),
+            elapsed_seconds: 0,
+            heartbeats_sent: 0,
+            verified_playtime_seconds: 0,
+        }));
+        let tree_guard = Arc::new(Mutex::new(ProcessTreeGuard::attach_child(&child).ok()));
+        let (_tx, rx) = watch::channel(false);
+        let sink = Arc::new(RecordingSink::default());
+
+        monitor_child_and_telemetry(
+            desktop_state,
+            "eyes-of-a-squirrel".to_string(),
+            child.into(),
+            session_info.clone(),
+            tree_guard,
+            rx,
+            api_base_str,
+            Some(ZeroizingToken::new("bearer-xyz")),
+            Some(StartSessionResponse {
+                session_id: Some("sess-err".to_string()),
+                session_token: ZeroizingToken::new("tok-err-123"),
+                heartbeat_interval_seconds: Some(1),
+            }),
+            TelemetryIntervals {
+                poll_interval: Duration::from_millis(50),
+                heartbeat_interval: Duration::from_millis(200),
+                min_flush_seconds: 1,
+            },
+            sink.clone(),
+        )
+        .await;
+
+        assert!(
+            heartbeat_attempts.load(Ordering::SeqCst) >= 1,
+            "expected at least one failed heartbeat attempt"
+        );
+        assert_eq!(
+            session_info.lock().await.heartbeats_sent,
+            0,
+            "heartbeats_sent must remain 0 when server returns non-2xx"
+        );
+        let updates = sink.updates.lock().await;
+        assert!(updates.iter().all(|u| u.heartbeats_sent == 0));
+        let exits = sink.exits.lock().await;
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].heartbeats_sent, 0);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn monitor_exits_and_releases_running_games_when_child_is_killed_externally() {
+        let mut cmd = tokio::process::Command::new("python");
+        cmd.args(["-c", "import time; time.sleep(10)"]);
+        #[cfg(unix)]
+        // SAFETY: pre_exec runs in the forked child before exec; setpgid(0, 0) is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                extern "C" {
+                    fn setpgid(pid: i32, pgid: i32) -> i32;
+                }
+                if setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn python child");
+        let pid = child.id();
+
+        let desktop_state = Arc::new(DesktopState::new(
+            crate::state::DesktopConfig::default_from_env(),
+        ));
+        let session_info = Arc::new(Mutex::new(ActiveSessionInfo {
+            slug: "killed-child-game".to_string(),
+            runtime: crate::state::NativeRuntime::Python,
+            pid,
+            session_id: None,
+            started_at: crate::state::now_iso8601(),
+            elapsed_seconds: 0,
+            heartbeats_sent: 0,
+            verified_playtime_seconds: 0,
+        }));
+        let tree_guard = Arc::new(Mutex::new(ProcessTreeGuard::attach_child(&child).ok()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        {
+            let mut running = desktop_state.running_games.lock().await;
+            running.insert(
+                "killed-child-game".to_string(),
+                crate::state::RunningGameEntry {
+                    session: session_info.clone(),
+                    stop_tx,
+                    tree_guard: tree_guard.clone(),
+                },
+            );
+        }
+
+        let sink = Arc::new(RecordingSink::default());
+        let monitor_handle = tokio::spawn(monitor_child_and_telemetry(
+            desktop_state.clone(),
+            "killed-child-game".to_string(),
+            child.into(),
+            session_info,
+            tree_guard.clone(),
+            stop_rx,
+            "http://127.0.0.1:1".to_string(),
+            None,
+            None,
+            TelemetryIntervals {
+                poll_interval: Duration::from_millis(25),
+                heartbeat_interval: Duration::from_secs(30),
+                min_flush_seconds: 60,
+            },
+            sink.clone(),
+        ));
+
+        // Kill the child via ProcessTreeGuard without signalling stop_rx,
+        // so monitor_child_and_telemetry must observe termination via try_wait()
+        // (including signal termination on Unix where ExitStatus::code() is None).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(mut g) = tree_guard.lock().await.take() {
+            g.terminate_tree();
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), monitor_handle)
+            .await
+            .expect("monitor_child_and_telemetry must exit promptly after child termination")
+            .expect("monitor task should not panic");
+
+        assert!(
+            desktop_state.running_games.lock().await.is_empty(),
+            "running_games slot must be released when child is killed"
+        );
+        let exits = sink.exits.lock().await;
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].slug, "killed-child-game");
+        #[cfg(unix)]
+        assert!(exits[0].exit_code.is_none());
     }
 }

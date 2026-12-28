@@ -11,11 +11,15 @@ import { env } from "../config/env.js";
 import { db, users } from "../db/index.js";
 import {
   clearSessionCookie,
+  constantTimeTokenEqual,
   createDesktopToken,
   createSessionToken,
+  CSRF_COOKIE_NAME,
   issueSiweNonce,
   optionalAuth,
   requireAuth,
+  SESSION_COOKIE_NAME,
+  setCsrfCookie,
   setSessionCookie,
   SIWE_NONCE_COOKIE_NAME,
   toUserSummary,
@@ -26,6 +30,14 @@ import { AppError } from "../utils/errors.js";
 const GITHUB_OAUTH_STATE_COOKIE = "forkplay_gh_state";
 
 export async function authRoutes(app: FastifyInstance): Promise<void> {
+  app.get("/api/auth/csrf", async (request, reply) => {
+    const existing = request.cookies?.[CSRF_COOKIE_NAME];
+    if (existing && /^[a-fA-F0-9]{64}$/.test(existing)) {
+      return { csrfToken: existing };
+    }
+    const csrfToken = setCsrfCookie(reply);
+    return { csrfToken };
+  });
   app.post("/api/auth/siwe/nonce", async (_request, reply) => {
     const issued = await issueSiweNonce();
     reply.setCookie(SIWE_NONCE_COOKIE_NAME, issued.nonce, {
@@ -121,7 +133,12 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
     const query = request.query as { code?: string; state?: string };
     const expectedState = request.cookies?.[GITHUB_OAUTH_STATE_COOKIE];
-    if (!query.code || !query.state || !expectedState || query.state !== expectedState) {
+    if (
+      !query.code ||
+      !query.state ||
+      !expectedState ||
+      !constantTimeTokenEqual(query.state, expectedState)
+    ) {
       throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Invalid GitHub OAuth state");
     }
 
@@ -258,8 +275,11 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     };
   });
 
-  app.get("/api/auth/me", async (request) => {
+  app.get("/api/auth/me", async (request, reply) => {
     const caller = await optionalAuth(request);
+    if (caller && request.cookies?.[SESSION_COOKIE_NAME] && !request.cookies?.[CSRF_COOKIE_NAME]) {
+      setCsrfCookie(reply);
+    }
     return { user: caller ? toUserSummary(caller) : null };
   });
 

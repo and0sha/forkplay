@@ -124,13 +124,17 @@ export async function mediaRoutes(app: FastifyInstance): Promise<void> {
 
     const body = CreateProjectMediaRequestSchema.parse(request.body);
     let cleanStorageKey: string | null = null;
+    const isUploadedFileUrl = body.url.startsWith("/api/uploads/files/");
 
-    if (body.storageKey) {
-      cleanStorageKey = normalizeSandboxAssetPath(body.storageKey);
+    if (body.storageKey || isUploadedFileUrl) {
+      const lookupKey = body.storageKey
+        ? normalizeSandboxAssetPath(body.storageKey)
+        : normalizeSandboxAssetPath(body.url.slice("/api/uploads/files/".length));
+
       const [asset] = await db
         .select()
         .from(uploadedAssets)
-        .where(eq(uploadedAssets.storageKey, cleanStorageKey))
+        .where(eq(uploadedAssets.storageKey, lookupKey))
         .limit(1);
 
       if (!asset) {
@@ -143,6 +147,20 @@ export async function mediaRoutes(app: FastifyInstance): Promise<void> {
           "You do not own the referenced uploaded asset",
         );
       }
+      if (asset.projectId !== null && asset.projectId !== project.id) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Referenced uploaded asset belongs to a different project",
+        );
+      }
+      if (body.url !== asset.publicUrl) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Media url must match the referenced uploaded asset publicUrl",
+        );
+      }
       if (asset.scanStatus !== "CLEAN") {
         throw new AppError(
           422,
@@ -150,6 +168,7 @@ export async function mediaRoutes(app: FastifyInstance): Promise<void> {
           `Referenced asset is not clean (status: ${asset.scanStatus})`,
         );
       }
+      cleanStorageKey = asset.storageKey;
     }
 
     const [created] = await db

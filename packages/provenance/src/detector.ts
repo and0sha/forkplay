@@ -43,28 +43,62 @@ const FNV1A_64_OFFSET = 0xcbf29ce484222325n;
 const FNV1A_64_PRIME = 0x100000001b3n;
 const MASK_64 = 0xffffffffffffffffn;
 
-const C_PREPROCESSOR_DIRECTIVES = new Set([
-  "include",
-  "define",
-  "undef",
-  "if",
-  "ifdef",
-  "ifndef",
-  "else",
-  "elif",
-  "endif",
-  "pragma",
-  "error",
-  "warning",
-  "line",
+const HASH_ONLY_COMMENT_EXTENSIONS = new Set([
+  ".py",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".yml",
+  ".yaml",
+  ".rb",
+  ".toml",
 ]);
 
+const DASH_ONLY_COMMENT_EXTENSIONS = new Set([".lua", ".hs"]);
+
+interface CommentSyntaxOptions {
+  cStyleLine: boolean;
+  cStyleBlock: boolean;
+  hashLine: boolean;
+  dashLine: boolean;
+}
+
+function getFileExtension(filePath?: string): string {
+  if (!filePath) return "";
+  const normalized = filePath.trim().toLowerCase();
+  if (!normalized) return "";
+  const lastSlash = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
+  const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  const lastDot = base.lastIndexOf(".");
+  if (lastDot < 0) return "";
+  return base.slice(lastDot);
+}
+
+function resolveCommentSyntax(filePath?: string): CommentSyntaxOptions {
+  const ext = getFileExtension(filePath);
+  if (HASH_ONLY_COMMENT_EXTENSIONS.has(ext)) {
+    return { cStyleLine: false, cStyleBlock: false, hashLine: true, dashLine: false };
+  }
+  if (ext === ".gd") {
+    return { cStyleLine: true, cStyleBlock: true, hashLine: true, dashLine: false };
+  }
+  if (DASH_ONLY_COMMENT_EXTENSIONS.has(ext)) {
+    return { cStyleLine: false, cStyleBlock: false, hashLine: false, dashLine: true };
+  }
+  if (ext === ".sql") {
+    return { cStyleLine: false, cStyleBlock: true, hashLine: false, dashLine: true };
+  }
+  return { cStyleLine: true, cStyleBlock: true, hashLine: false, dashLine: false };
+}
+
 /**
- * Strips single-line and block comments across common game/engine languages
- * (C/C++, Rust, TypeScript/JS, C#, Godot GDScript, Python, Lua, GLSL/WGSL)
- * while preserving string literals, Rust lifetimes (`'a`, `'static`), and C preprocessor directives.
+ * Strips single-line and block comments in an extension-aware manner across common
+ * game/engine languages while preserving string literals, Rust lifetimes (`'a`, `'static`),
+ * JS/TS private fields (`#private`), Rust attributes (`#[derive(...)]`), and decrement operators (`i--`).
+ * Defaults to JS/C-style (`//` and `/* ... *\/`) when `filePath` is omitted or unknown.
  */
-export function stripComments(source: string): string {
+export function stripComments(source: string, filePath?: string): string {
+  const syntax = resolveCommentSyntax(filePath);
   const out: string[] = [];
   const len = source.length;
   let i = 0;
@@ -185,7 +219,7 @@ export function stripComments(source: string): string {
     }
 
     // C-style line comment: //
-    if (ch === "/" && next === "/") {
+    if (syntax.cStyleLine && ch === "/" && next === "/") {
       i += 2;
       while (i < len && source[i] !== "\n") {
         i += 1;
@@ -194,7 +228,7 @@ export function stripComments(source: string): string {
     }
 
     // C-style block comment: /* ... */
-    if (ch === "/" && next === "*") {
+    if (syntax.cStyleBlock && ch === "/" && next === "*") {
       i += 2;
       while (i + 1 < len && !(source[i] === "*" && source[i + 1] === "/")) {
         i += 1;
@@ -204,8 +238,8 @@ export function stripComments(source: string): string {
       continue;
     }
 
-    // Lua single-line comment: --
-    if (ch === "-" && next === "-") {
+    // SQL / Lua / Haskell single-line comment: --
+    if (syntax.dashLine && ch === "-" && next === "-") {
       i += 2;
       while (i < len && source[i] !== "\n") {
         i += 1;
@@ -213,22 +247,8 @@ export function stripComments(source: string): string {
       continue;
     }
 
-    // Hash comment (# ...) in Python / GDScript / Shell, excluding C preprocessor directives
-    if (ch === "#") {
-      let j = i + 1;
-      while (j < len && (source[j] === " " || source[j] === "\t")) {
-        j += 1;
-      }
-      let word = "";
-      while (j < len && /[a-zA-Z]/.test(source[j]!)) {
-        word += source[j]!;
-        j += 1;
-      }
-      if (C_PREPROCESSOR_DIRECTIVES.has(word)) {
-        out.push(ch);
-        i += 1;
-        continue;
-      }
+    // Hash comment (# ...) in Python / Shell / YAML / Ruby / TOML / GDScript
+    if (syntax.hashLine && ch === "#") {
       i += 1;
       while (i < len && source[i] !== "\n") {
         i += 1;
@@ -246,8 +266,8 @@ export function stripComments(source: string): string {
 /**
  * Strips comments and whitespace for formatting-invariant k-gram Winnowing.
  */
-export function normalizeForWinnowing(content: string): string {
-  return stripComments(content).replace(/\s+/g, "");
+export function normalizeForWinnowing(content: string, filePath?: string): string {
+  return stripComments(content, filePath).replace(/\s+/g, "");
 }
 
 /**
@@ -365,16 +385,17 @@ export function computeFileWinnowingHashes(
   content: string,
   k = WINNOWING_K,
   w = WINNOWING_W,
+  filePath?: string,
 ): string[] {
-  return winnowNormalizedString(normalizeForWinnowing(content), k, w);
+  return winnowNormalizedString(normalizeForWinnowing(content, filePath), k, w);
 }
 
 /**
  * Normalizes source code structurally by replacing non-keyword identifiers with `$`
  * while preserving language keywords, numeric literals, operators, and punctuation.
  */
-export function normalizeStructuralForWinnowing(content: string): string {
-  const stripped = stripComments(content);
+export function normalizeStructuralForWinnowing(content: string, filePath?: string): string {
+  const stripped = stripComments(content, filePath);
   const tokens = stripped.match(/[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?[fFlLuU]*|[^\sA-Za-z0-9_]/g);
   if (!tokens || tokens.length === 0) {
     return "";
@@ -396,15 +417,16 @@ export function computeStructuralWinnowingHashes(
   content: string,
   k = WINNOWING_K,
   w = WINNOWING_W,
+  filePath?: string,
 ): string[] {
-  return winnowNormalizedString(normalizeStructuralForWinnowing(content), k, w, "s:");
+  return winnowNormalizedString(normalizeStructuralForWinnowing(content, filePath), k, w, "s:");
 }
 
 /**
  * Extracts code tokens (identifiers, numbers, punctuation/operators) after comment stripping.
  */
-function tokenizeForSimHash(content: string): string[] {
-  const stripped = stripComments(content);
+function tokenizeForSimHash(content: string, filePath?: string): string[] {
+  const stripped = stripComments(content, filePath);
   const matches = stripped.match(/[A-Za-z_][A-Za-z0-9_]*|\d+|[^\sA-Za-z0-9_]/g);
   return matches ?? [];
 }
@@ -485,7 +507,7 @@ export function computeSimHash64(files: readonly SourceFileInput[]): string {
   let hasTokens = false;
 
   for (const file of files) {
-    const tokens = tokenizeForSimHash(file.content);
+    const tokens = tokenizeForSimHash(file.content, file.path);
     if (tokens.length === 0) {
       continue;
     }
@@ -573,10 +595,15 @@ export function fingerprintCodebase(files: readonly SourceFileInput[]): Codebase
   const hashSet = new Set<string>();
 
   for (const file of sortedFiles) {
-    for (const h of computeFileWinnowingHashes(file.content)) {
+    for (const h of computeFileWinnowingHashes(file.content, WINNOWING_K, WINNOWING_W, file.path)) {
       hashSet.add(h);
     }
-    for (const h of computeStructuralWinnowingHashes(file.content)) {
+    for (const h of computeStructuralWinnowingHashes(
+      file.content,
+      WINNOWING_K,
+      WINNOWING_W,
+      file.path,
+    )) {
       hashSet.add(h);
     }
   }
@@ -714,8 +741,13 @@ export function compareCodebases(
   let matchedFileCount = 0;
 
   for (const file of candidateFiles) {
-    const rawHashes = computeFileWinnowingHashes(file.content);
-    const structHashes = computeStructuralWinnowingHashes(file.content);
+    const rawHashes = computeFileWinnowingHashes(file.content, WINNOWING_K, WINNOWING_W, file.path);
+    const structHashes = computeStructuralWinnowingHashes(
+      file.content,
+      WINNOWING_K,
+      WINNOWING_W,
+      file.path,
+    );
     if (rawHashes.some((h) => refHashes.has(h)) || structHashes.some((h) => refHashes.has(h))) {
       matchedFileCount += 1;
     }

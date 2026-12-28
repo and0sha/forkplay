@@ -29,6 +29,7 @@ import {
   type DbExecutor,
 } from "../db/index.js";
 import { AppError } from "../utils/errors.js";
+import { loadProjectCardMetaMap } from "../routes/helpers.js";
 import {
   cosineSimilarityVectors,
   embedCrossModalTextGemini,
@@ -46,17 +47,28 @@ const MAX_REMOTE_IMAGE_BYTES = MAX_VISUAL_IMAGE_BYTES;
 const MAX_DATA_URL_BYTES = 4 * 1024 * 1024;
 const BACKFILL_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_BACKFILL_COOLDOWN_ENTRIES = 500;
+const NEGATIVE_PGVECTOR_CACHE_TTL_MS = 60_000;
 const failedBackfillCooldown = new Map<string, number>();
 
-let cachedPgvectorSupport: Promise<boolean> | null = null;
+let cachedPgvectorResult: { supported: boolean; expiresAt: number } | null = null;
+let inflightPgvectorCheck: Promise<boolean> | null = null;
 
 export function resetPgvectorSupportCache(): void {
-  cachedPgvectorSupport = null;
+  cachedPgvectorResult = null;
+  inflightPgvectorCheck = null;
 }
 
 export async function hasPgvectorSupport(): Promise<boolean> {
-  if (!cachedPgvectorSupport) {
-    cachedPgvectorSupport = (async () => {
+  const now = Date.now();
+  if (
+    cachedPgvectorResult &&
+    (cachedPgvectorResult.supported || now < cachedPgvectorResult.expiresAt)
+  ) {
+    return cachedPgvectorResult.supported;
+  }
+
+  if (!inflightPgvectorCheck) {
+    inflightPgvectorCheck = (async () => {
       try {
         const rows = await pgSql<Array<{ ext_ok: boolean; col_ok: boolean }>>`
           SELECT
@@ -69,13 +81,25 @@ export async function hasPgvectorSupport(): Promise<boolean> {
                 AND column_name IN ('embedding_pgvec', 'clip_pgvec_768', 'clip_pgvec_512')
             ) AS col_ok
         `;
-        return Boolean(rows[0]?.ext_ok && rows[0]?.col_ok);
+        const ok = Boolean(rows[0]?.ext_ok && rows[0]?.col_ok);
+        cachedPgvectorResult = {
+          supported: ok,
+          expiresAt: ok ? Number.POSITIVE_INFINITY : Date.now() + NEGATIVE_PGVECTOR_CACHE_TTL_MS,
+        };
+        return ok;
       } catch {
+        cachedPgvectorResult = {
+          supported: false,
+          expiresAt: Date.now() + NEGATIVE_PGVECTOR_CACHE_TTL_MS,
+        };
         return false;
+      } finally {
+        inflightPgvectorCheck = null;
       }
     })();
   }
-  return cachedPgvectorSupport;
+
+  return inflightPgvectorCheck;
 }
 
 function findWebPublicRoots(): string[] {
@@ -311,6 +335,7 @@ export async function resolveImageBytes(input: {
 function toDiscoveryCard(
   project: typeof projects.$inferSelect,
   creator?: typeof users.$inferSelect,
+  meta?: { coverMediaUrl: string | null; hasSandbox: boolean },
 ): DiscoveryProjectCard {
   return {
     id: project.id,
@@ -327,6 +352,10 @@ function toDiscoveryCard(
     activePatronsCount: project.activePatronsCount,
     totalRaisedUsdc: project.totalRaisedUsdc,
     githubCommits30d: project.githubCommits30d,
+    coverMediaUrl: meta?.coverMediaUrl ?? null,
+    hasSandbox: Boolean(
+      meta?.hasSandbox || (project.forkplayJson as { sandbox?: unknown } | null)?.sandbox,
+    ),
     ...(creator
       ? {
           creator: {
@@ -528,14 +557,13 @@ async function computeVisualEmbeddingForProvider(
   }
 
   if (provider === "openai-vision") {
-    const apiKey = env.EMBEDDING_API_KEY.trim();
-    if (!apiKey) {
-      throw new AppError(
-        501,
-        ApiErrorCode.NOT_CONFIGURED,
-        "openai-vision requires EMBEDDING_API_KEY to be configured",
-      );
-    }
+    throw new AppError(
+      501,
+      ApiErrorCode.NOT_CONFIGURED,
+      env.EMBEDDING_API_KEY.trim()
+        ? "openai-vision visual embeddings are not supported by OpenAI Embeddings API; configure neural-local, gemini, or local-grid"
+        : "openai-vision requires EMBEDDING_API_KEY and is not supported for visual image embeddings",
+    );
   }
 
   const local = computeVisualEmbeddingFromBytes(bytes, mimeType);
@@ -572,27 +600,19 @@ async function syncVisualPgvectorColumn(
   if (!(await hasPgvectorSupport())) return;
   const vecLiteral = `[${vector.join(",")}]`;
   const dim = vector.length;
+  const vec64 = dim === 64 ? vecLiteral : null;
+  const vec512 = dim === 512 ? vecLiteral : null;
+  const vec768 = dim === 768 ? vecLiteral : null;
 
   try {
-    if (dim === 64) {
-      await pgSql`
-        UPDATE project_visual_embeddings
-        SET embedding_pgvec = ${vecLiteral}::vector
-        WHERE project_id = ${projectId}::uuid
-      `;
-    } else if (dim === 512) {
-      await pgSql`
-        UPDATE project_visual_embeddings
-        SET clip_pgvec_512 = ${vecLiteral}::vector
-        WHERE project_id = ${projectId}::uuid
-      `;
-    } else if (dim === 768) {
-      await pgSql`
-        UPDATE project_visual_embeddings
-        SET clip_pgvec_768 = ${vecLiteral}::vector
-        WHERE project_id = ${projectId}::uuid
-      `;
-    }
+    await pgSql`
+      UPDATE project_visual_embeddings
+      SET
+        embedding_pgvec = ${vec64}::vector,
+        clip_pgvec_512 = ${vec512}::vector,
+        clip_pgvec_768 = ${vec768}::vector
+      WHERE project_id = ${projectId}::uuid
+    `;
   } catch {
     // Non-fatal if column isn't present in an older migration state
   }
@@ -769,17 +789,95 @@ export async function visualSearchProjects(params: {
 
   const pgvectorActive = await hasPgvectorSupport();
 
-  const publicRows = await db
-    .select({
-      project: projects,
-      creator: users,
-      visual: projectVisualEmbeddings,
-    })
-    .from(projects)
-    .innerJoin(users, eq(projects.creatorId, users.id))
-    .leftJoin(projectVisualEmbeddings, eq(projects.id, projectVisualEmbeddings.projectId))
-    .where(eq(projects.discoveryStatus, "PUBLIC"))
-    .limit(500);
+  const hnswSimByProjectId = new Map<string, number>();
+  if (pgvectorActive) {
+    try {
+      const vecLiteral = `[${queryVector.join(",")}]`;
+      const topK = Math.max(limit * 4, 80);
+      const vecRows =
+        queryEmb.dim === 768
+          ? await pgSql<Array<{ project_id: string; sim: number }>>`
+              SELECT
+                pve.project_id,
+                GREATEST(0, LEAST(1, 1 - (pve.clip_pgvec_768 <=> ${vecLiteral}::vector))) AS sim
+              FROM project_visual_embeddings pve
+              JOIN projects p ON p.id = pve.project_id
+              WHERE p.discovery_status = 'PUBLIC'
+                AND pve.embedding_model = ${queryEmb.model}
+                AND pve.embedding_dim = ${queryEmb.dim}
+                AND pve.clip_pgvec_768 IS NOT NULL
+              ORDER BY pve.clip_pgvec_768 <=> ${vecLiteral}::vector ASC
+              LIMIT ${topK}
+            `
+          : queryEmb.dim === 512
+            ? await pgSql<Array<{ project_id: string; sim: number }>>`
+                SELECT
+                  pve.project_id,
+                  GREATEST(0, LEAST(1, 1 - (pve.clip_pgvec_512 <=> ${vecLiteral}::vector))) AS sim
+                FROM project_visual_embeddings pve
+                JOIN projects p ON p.id = pve.project_id
+                WHERE p.discovery_status = 'PUBLIC'
+                  AND pve.embedding_model = ${queryEmb.model}
+                  AND pve.embedding_dim = ${queryEmb.dim}
+                  AND pve.clip_pgvec_512 IS NOT NULL
+                ORDER BY pve.clip_pgvec_512 <=> ${vecLiteral}::vector ASC
+                LIMIT ${topK}
+              `
+            : queryEmb.dim === 64
+              ? await pgSql<Array<{ project_id: string; sim: number }>>`
+                  SELECT
+                    pve.project_id,
+                    GREATEST(0, LEAST(1, 1 - (pve.embedding_pgvec <=> ${vecLiteral}::vector))) AS sim
+                  FROM project_visual_embeddings pve
+                  JOIN projects p ON p.id = pve.project_id
+                  WHERE p.discovery_status = 'PUBLIC'
+                    AND pve.embedding_model = ${queryEmb.model}
+                    AND pve.embedding_dim = ${queryEmb.dim}
+                    AND pve.embedding_pgvec IS NOT NULL
+                  ORDER BY pve.embedding_pgvec <=> ${vecLiteral}::vector ASC
+                  LIMIT ${topK}
+                `
+              : [];
+
+      for (const vr of vecRows) {
+        hnswSimByProjectId.set(vr.project_id, Number(vr.sim));
+      }
+    } catch {
+      // Fallback cleanly to TypeScript cosine similarity
+    }
+  }
+
+  const hnswCandidateIds = Array.from(hnswSimByProjectId.keys());
+  const baseVisualConditions = [
+    eq(projects.discoveryStatus, "PUBLIC"),
+    eq(projectVisualEmbeddings.embeddingModel, queryEmb.model),
+    eq(projectVisualEmbeddings.embeddingDim, queryEmb.dim),
+  ];
+
+  const publicRows =
+    hnswCandidateIds.length > 0
+      ? await db
+          .select({
+            project: projects,
+            creator: users,
+            visual: projectVisualEmbeddings,
+          })
+          .from(projects)
+          .innerJoin(users, eq(projects.creatorId, users.id))
+          .innerJoin(projectVisualEmbeddings, eq(projects.id, projectVisualEmbeddings.projectId))
+          .where(and(...baseVisualConditions, inArray(projects.id, hnswCandidateIds)))
+      : await db
+          .select({
+            project: projects,
+            creator: users,
+            visual: projectVisualEmbeddings,
+          })
+          .from(projects)
+          .innerJoin(users, eq(projects.creatorId, users.id))
+          .innerJoin(projectVisualEmbeddings, eq(projects.id, projectVisualEmbeddings.projectId))
+          .where(and(...baseVisualConditions))
+          .orderBy(desc(projects.discoveryScore), desc(projects.updatedAt))
+          .limit(2000);
 
   if (publicRows.length === 0) {
     return {
@@ -791,6 +889,7 @@ export async function visualSearchProjects(params: {
   }
 
   const publicIds = publicRows.map((r) => r.project.id);
+  const cardMetaMap = await loadProjectCardMetaMap(publicIds);
   const mediaRows =
     publicIds.length > 0
       ? await db
@@ -833,58 +932,6 @@ export async function visualSearchProjects(params: {
     }
   }
 
-  const hnswSimByProjectId = new Map<string, number>();
-  if (pgvectorActive) {
-    try {
-      const vecLiteral = `[${queryVector.join(",")}]`;
-      const topK = Math.max(limit * 3, 50);
-      const vecRows =
-        queryEmb.dim === 768
-          ? await pgSql<Array<{ project_id: string; sim: number }>>`
-              SELECT
-                pve.project_id,
-                GREATEST(0, LEAST(1, 1 - (pve.clip_pgvec_768 <=> ${vecLiteral}::vector))) AS sim
-              FROM project_visual_embeddings pve
-              JOIN projects p ON p.id = pve.project_id
-              WHERE p.discovery_status = 'PUBLIC'
-                AND pve.clip_pgvec_768 IS NOT NULL
-              ORDER BY pve.clip_pgvec_768 <=> ${vecLiteral}::vector ASC
-              LIMIT ${topK}
-            `
-          : queryEmb.dim === 512
-            ? await pgSql<Array<{ project_id: string; sim: number }>>`
-                SELECT
-                  pve.project_id,
-                  GREATEST(0, LEAST(1, 1 - (pve.clip_pgvec_512 <=> ${vecLiteral}::vector))) AS sim
-                FROM project_visual_embeddings pve
-                JOIN projects p ON p.id = pve.project_id
-                WHERE p.discovery_status = 'PUBLIC'
-                  AND pve.clip_pgvec_512 IS NOT NULL
-                ORDER BY pve.clip_pgvec_512 <=> ${vecLiteral}::vector ASC
-                LIMIT ${topK}
-              `
-            : queryEmb.dim === 64
-              ? await pgSql<Array<{ project_id: string; sim: number }>>`
-                  SELECT
-                    pve.project_id,
-                    GREATEST(0, LEAST(1, 1 - (pve.embedding_pgvec <=> ${vecLiteral}::vector))) AS sim
-                  FROM project_visual_embeddings pve
-                  JOIN projects p ON p.id = pve.project_id
-                  WHERE p.discovery_status = 'PUBLIC'
-                    AND pve.embedding_pgvec IS NOT NULL
-                  ORDER BY pve.embedding_pgvec <=> ${vecLiteral}::vector ASC
-                  LIMIT ${topK}
-                `
-              : [];
-
-      for (const vr of vecRows) {
-        hnswSimByProjectId.set(vr.project_id, Number(vr.sim));
-      }
-    } catch {
-      // Fallback cleanly to TypeScript cosine similarity
-    }
-  }
-
   const scoredResults: VisualSearchResult[] = [];
   for (const row of publicRows) {
     if (!row.visual) continue;
@@ -906,7 +953,7 @@ export async function visualSearchProjects(params: {
     const matchedPalette = computeMatchedPalette(queryEmb.palette, row.visual.paletteJson);
 
     scoredResults.push({
-      project: toDiscoveryCard(row.project, row.creator),
+      project: toDiscoveryCard(row.project, row.creator, cardMetaMap.get(row.project.id)),
       visualSimilarity,
       matchedPalette,
       matchedMediaUrl: primaryMediaUrlByProjectId.get(row.project.id) ?? null,
@@ -970,7 +1017,7 @@ export async function runVisualEmbeddingBackfillBatch(limit = 50): Promise<{
   if (targetProvider === "gemini" && !resolveGeminiApiKey()) {
     return { processed: 0, indexed: 0, failed: 0 };
   }
-  if (targetProvider === "openai-vision" && !env.EMBEDDING_API_KEY.trim()) {
+  if (targetProvider === "openai-vision") {
     return { processed: 0, indexed: 0, failed: 0 };
   }
 

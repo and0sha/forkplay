@@ -1,9 +1,18 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { verifyMessage } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { buildBountyPrSigningMessage } from "@forkplay/shared";
@@ -13,7 +22,12 @@ import {
   collectLocalSourceFiles,
   createForkPlayMcpServer,
   ForkPlayApiClient,
+  ForkPlayHttpError,
+  MAX_JSONRPC_LINE_BYTES,
+  MAX_STDIO_CONCURRENCY,
+  MAX_UPLOAD_BYTES,
   MCP_TOOLS,
+  parseCliArgs,
   readLocalManifest,
   resolveSafeWorkspacePath,
   runCli,
@@ -1290,6 +1304,468 @@ describe("@forkplay/mcp server, client, and CLI", () => {
         } else {
           process.env.FORKPLAY_TOKEN = prevToken;
         }
+      }
+    });
+  });
+
+  describe("MED-10 security regressions", () => {
+    it("refuses --out overwrite without --force, validates ForkPlayManifestSchema, and overwrites with --force", async () => {
+      const med10Dir = path.join(tempDir, "med10-manifest");
+      await mkdir(med10Dir, { recursive: true });
+
+      const existingPath = path.join(med10Dir, "existing-forkplay.json");
+      const sentinelContent = '{"sentinel":true}\n';
+      await writeFile(existingPath, sentinelContent, "utf8");
+
+      // Without --force: refuses to overwrite
+      const out1: string[] = [];
+      const err1: string[] = [];
+      const code1 = await runCli(
+        ["context", "coral-drift", "--write-manifest", "--out", existingPath, "--api", apiBaseUrl],
+        { stdout: (l) => out1.push(l), stderr: (l) => err1.push(l) },
+      );
+      expect(code1).toBe(1);
+      expect(err1.join("\n")).toMatch(/--force|overwrite/i);
+      expect(await readFile(existingPath, "utf8")).toBe(sentinelContent);
+
+      // With --force: overwrites with validated manifest
+      const out2: string[] = [];
+      const err2: string[] = [];
+      const code2 = await runCli(
+        [
+          "context",
+          "coral-drift",
+          "--write-manifest",
+          "--out",
+          existingPath,
+          "--force",
+          "--api",
+          apiBaseUrl,
+        ],
+        { stdout: (l) => out2.push(l), stderr: (l) => err2.push(l) },
+      );
+      expect(code2).toBe(0);
+      const overwritten = JSON.parse(await readFile(existingPath, "utf8")) as {
+        schemaVersion: string;
+        upstream: { parentSlug: string };
+      };
+      expect(overwritten.schemaVersion).toBe("1.0");
+      expect(overwritten.upstream.parentSlug).toBe("coral-drift");
+
+      // Invalid API manifest fails ForkPlayManifestSchema validation and is never written to disk
+      const badManifestServer = http.createServer((req, res) => {
+        if (req.method === "GET" && req.url === "/api/projects/bad-proj/agent-context") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              project: {
+                id: "44444444-4444-4444-8444-444444444444",
+                slug: "bad-proj",
+                title: "Bad Proj",
+                engine: "WebGL",
+                language: "TypeScript",
+                githubOwner: "bad",
+                githubRepo: "bad",
+                defaultMinUpstreamBps: 1500,
+              },
+              forkManifestTemplate: {
+                schemaVersion: "99.0",
+                slug: "INVALID SLUG WITH SPACES",
+              },
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) =>
+        badManifestServer.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const badAddr = badManifestServer.address();
+      if (!badAddr || typeof badAddr === "string") {
+        throw new Error("Failed to bind bad manifest server");
+      }
+      const badApiUrl = `http://127.0.0.1:${badAddr.port}`;
+
+      try {
+        const uncreatedPath = path.join(med10Dir, "should-not-exist.json");
+        const badErr: string[] = [];
+        const badCode = await runCli(
+          ["context", "bad-proj", "--write-manifest", "--out", uncreatedPath, "--api", badApiUrl],
+          { stdout: () => {}, stderr: (l) => badErr.push(l) },
+        );
+        expect(badCode).toBe(1);
+        await expect(readFile(uncreatedPath, "utf8")).rejects.toThrow(/ENOENT/);
+      } finally {
+        await new Promise<void>((resolve) => badManifestServer.close(() => resolve()));
+      }
+    });
+
+    it("parseCliArgs treats boolean flags (--submit, --ai, --force, --write-manifest, --help, -h) as standalone without swallowing positional args", async () => {
+      const parsedSignPr = parseCliArgs([
+        "sign-pr",
+        "--submit",
+        "--ai",
+        "extra-positional",
+        "--bounty",
+        TEST_BOUNTY_ID,
+      ]);
+      expect(parsedSignPr.flags.submit).toBe(true);
+      expect(parsedSignPr.flags.ai).toBe(true);
+      expect(parsedSignPr.flags.bounty).toBe(TEST_BOUNTY_ID);
+      expect(parsedSignPr.positionals).toEqual(["sign-pr", "extra-positional"]);
+
+      const parsedContext = parseCliArgs(["context", "--write-manifest", "--force", "coral-drift"]);
+      expect(parsedContext.flags["write-manifest"]).toBe(true);
+      expect(parsedContext.flags.force).toBe(true);
+      expect(parsedContext.positionals).toEqual(["context", "coral-drift"]);
+
+      const parsedHelpLong = parseCliArgs(["--help", "bounties"]);
+      expect(parsedHelpLong.flags.help).toBe(true);
+      expect(parsedHelpLong.positionals).toEqual(["bounties"]);
+
+      const parsedHelpShort = parseCliArgs(["-h", "bounties"]);
+      expect(parsedHelpShort.flags.help).toBe(true);
+      expect(parsedHelpShort.positionals).toEqual(["bounties"]);
+
+      // End-to-end CLI invocation where --write-manifest and --force precede the <slug> positional
+      const med10Dir = path.join(tempDir, "med10-cli-flags");
+      await mkdir(med10Dir, { recursive: true });
+      const targetOut = path.join(med10Dir, "flag-order.json");
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(
+        [
+          "context",
+          "--write-manifest",
+          "--out",
+          targetOut,
+          "--force",
+          "coral-drift",
+          "--api",
+          apiBaseUrl,
+        ],
+        { stdout: (l) => out.push(l), stderr: (l) => err.push(l) },
+      );
+      expect(code).toBe(0);
+      const written = JSON.parse(await readFile(targetOut, "utf8")) as {
+        upstream: { parentSlug: string };
+      };
+      expect(written.upstream.parentSlug).toBe("coral-drift");
+    });
+
+    it("enforces cookie Domain, Path, Secure, and Expires/Max-Age matching in ForkPlayApiClient", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+      try {
+        const sentCookieHeaders: Array<{ url: string; cookie: string | null }> = [];
+        const httpsFetch: typeof fetch = async (input, init) => {
+          const urlStr = typeof input === "string" ? input : input.toString();
+          const reqHeaders = new Headers(init?.headers);
+          sentCookieHeaders.push({ url: urlStr, cookie: reqHeaders.get("cookie") });
+
+          if (urlStr === "https://api.forkplay.example/api/auth/login") {
+            const headers = new Headers({ "content-type": "application/json" });
+            headers.append("set-cookie", "cross_domain=bad; Domain=evil.example; Path=/");
+            headers.append("set-cookie", "parent_domain=ok; Domain=forkplay.example; Path=/");
+            headers.append("set-cookie", "auth_scoped=yes; Path=/api/auth");
+            headers.append("set-cookie", "sec_cookie=onlyhttps; Path=/; Secure");
+            headers.append(
+              "set-cookie",
+              "expired_cookie=gone; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            );
+            headers.append("set-cookie", "short_lived=temp; Path=/; Max-Age=5");
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+          }
+
+          if (urlStr === "https://api.forkplay.example/api/auth/logout") {
+            const headers = new Headers({ "content-type": "application/json" });
+            headers.append(
+              "set-cookie",
+              "parent_domain=clear; Domain=forkplay.example; Path=/; Max-Age=0",
+            );
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+          }
+
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        };
+
+        const httpsClient = new ForkPlayApiClient({
+          apiBaseUrl: "https://api.forkplay.example",
+          fetchFn: httpsFetch,
+        });
+
+        await httpsClient.requestJson("/api/auth/login", { method: "POST" });
+
+        // Matching Path (/api/auth/verify) receives parent_domain, auth_scoped, sec_cookie, short_lived (never cross_domain or expired_cookie)
+        await httpsClient.requestJson("/api/auth/verify", { method: "POST" });
+        const authVerifyCookies = sentCookieHeaders[1]?.cookie ?? "";
+        expect(authVerifyCookies).toContain("parent_domain=ok");
+        expect(authVerifyCookies).toContain("auth_scoped=yes");
+        expect(authVerifyCookies).toContain("sec_cookie=onlyhttps");
+        expect(authVerifyCookies).toContain("short_lived=temp");
+        expect(authVerifyCookies).not.toContain("cross_domain");
+        expect(authVerifyCookies).not.toContain("expired_cookie");
+
+        // Non-matching Path (/api/bounties and /api/auth2) does NOT receive /api/auth scoped cookie
+        await httpsClient.requestJson("/api/bounties");
+        expect(sentCookieHeaders[2]?.cookie ?? "").not.toContain("auth_scoped");
+        await httpsClient.requestJson("/api/auth2");
+        expect(sentCookieHeaders[3]?.cookie ?? "").not.toContain("auth_scoped");
+
+        // Advance time beyond Max-Age=5 -> short_lived expires and is evicted
+        vi.advanceTimersByTime(6_000);
+        await httpsClient.requestJson("/api/bounties");
+        expect(sentCookieHeaders[4]?.cookie ?? "").not.toContain("short_lived");
+        expect(sentCookieHeaders[4]?.cookie ?? "").toContain("parent_domain=ok");
+
+        // Max-Age=0 evicts parent_domain
+        await httpsClient.requestJson("/api/auth/logout", { method: "POST" });
+        await httpsClient.requestJson("/api/bounties");
+        expect(sentCookieHeaders[6]?.cookie ?? "").not.toContain("parent_domain");
+
+        // Secure cookie over http:// is never stored or forwarded over HTTP
+        const httpSentCookies: Array<string | null> = [];
+        const httpClient = new ForkPlayApiClient({
+          apiBaseUrl: "http://127.0.0.1:3001",
+          fetchFn: async (_input, init) => {
+            const h = new Headers(init?.headers);
+            httpSentCookies.push(h.get("cookie"));
+            return new Response(JSON.stringify({ ok: true }), {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                "set-cookie": "http_sec=nope; Path=/; Secure",
+              },
+            });
+          },
+        });
+        await httpClient.requestJson("/api/health");
+        await httpClient.requestJson("/api/bounties");
+        expect(httpSentCookies[1]).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("passes AbortSignal.timeout, guards JSON.parse on non-JSON upload errors, and enforces upload size limits", async () => {
+      const med10Dir = path.join(tempDir, "med10-client");
+      await mkdir(med10Dir, { recursive: true });
+
+      // 1. Timeout signal attached and composed with caller signal
+      let capturedSignal: AbortSignal | undefined;
+      const callerController = new AbortController();
+      const timeoutClient = new ForkPlayApiClient({
+        apiBaseUrl: "https://api.forkplay.example",
+        fetchFn: async (_input, init) => {
+          capturedSignal = init?.signal ?? undefined;
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+      await timeoutClient.requestJson("/api/health", { signal: callerController.signal });
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+      expect(capturedSignal?.aborted).toBe(false);
+      callerController.abort();
+      expect(capturedSignal?.aborted).toBe(true);
+
+      // 2. Non-JSON error body (502 HTML / 413 text) on >9MB multipart upload throws ForkPlayHttpError, never SyntaxError
+      const largeMultipartPath = path.join(med10Dir, "large-bundle.zip");
+      await writeFile(largeMultipartPath, Buffer.alloc(9 * 1024 * 1024 + 64, 0x41));
+      const htmlErrClient = new ForkPlayApiClient({
+        apiBaseUrl,
+        fetchFn: async () =>
+          new Response("<html><body>502 Bad Gateway</body></html>", {
+            status: 502,
+            headers: { "content-type": "text/html" },
+          }),
+      });
+      let caughtUploadErr: unknown;
+      try {
+        await htmlErrClient.uploadFileDirect({
+          filePath: largeMultipartPath,
+          purpose: "SANDBOX_BUNDLE",
+          workspaceRoot: med10Dir,
+        });
+      } catch (err) {
+        caughtUploadErr = err;
+      }
+      expect(caughtUploadErr).toBeInstanceOf(ForkPlayHttpError);
+      expect((caughtUploadErr as ForkPlayHttpError).status).toBe(502);
+      expect((caughtUploadErr as ForkPlayHttpError).code).toBe("HTTP_502");
+
+      // 3. Oversized file (> MAX_UPLOAD_BYTES) rejected before reading/sending
+      const hugeFilePath = path.join(med10Dir, "huge-release.zip");
+      await writeFile(hugeFilePath, Buffer.alloc(0));
+      await truncate(hugeFilePath, MAX_UPLOAD_BYTES + 1);
+      let fetchCalled = false;
+      const sizedClient = new ForkPlayApiClient({
+        apiBaseUrl,
+        fetchFn: async () => {
+          fetchCalled = true;
+          return new Response("{}", { status: 200 });
+        },
+      });
+      await expect(
+        sizedClient.uploadFileDirect({
+          filePath: hugeFilePath,
+          purpose: "BUILD_BINARY",
+          workspaceRoot: med10Dir,
+        }),
+      ).rejects.toThrow(/exceeds size cap/i);
+      expect(fetchCalled).toBe(false);
+    });
+
+    it("enforces 1 MB JSON-RPC line limit, <= 8 concurrency cap, and suppresses responses for notifications", async () => {
+      // 1. Line > 1 MB rejected cleanly without crashing transport
+      const input1 = new PassThrough();
+      const output1 = new PassThrough();
+      const mcp1 = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: tempDir });
+      const transport1 = attachMcpStdioTransport(mcp1, input1, output1);
+      try {
+        const oversizedLine = JSON.stringify({
+          jsonrpc: "2.0",
+          id: 700,
+          method: "ping",
+          params: { pad: "x".repeat(MAX_JSONRPC_LINE_BYTES + 128) },
+        });
+        expect(Buffer.byteLength(oversizedLine, "utf8")).toBeGreaterThan(MAX_JSONRPC_LINE_BYTES);
+
+        const pErr = waitForLine(output1);
+        input1.write(`${oversizedLine}\n`);
+        const errResp = JSON.parse(await pErr) as { error: { code: number; message: string } };
+        expect(errResp.error.code).toBe(-32600);
+        expect(errResp.error.message).toMatch(/exceeds/i);
+
+        // Transport recovers for subsequent valid request
+        const pPing = waitForLine(output1);
+        input1.write(`${JSON.stringify({ jsonrpc: "2.0", id: 701, method: "ping" })}\n`);
+        const pingResp = JSON.parse(await pPing) as { id: number; result: Record<string, unknown> };
+        expect(pingResp.id).toBe(701);
+        expect(pingResp.result).toEqual({});
+      } finally {
+        transport1.close();
+        input1.end();
+        output1.end();
+      }
+
+      // 2. Concurrency cap (<= 8 in-flight requests)
+      let currentInFlight = 0;
+      let maxObservedInFlight = 0;
+      const slowFetch: typeof fetch = async () => {
+        currentInFlight += 1;
+        if (currentInFlight > maxObservedInFlight) {
+          maxObservedInFlight = currentInFlight;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        currentInFlight -= 1;
+        return new Response(JSON.stringify({ bounties: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+
+      const input2 = new PassThrough();
+      const output2 = new PassThrough();
+      const mcp2 = createForkPlayMcpServer({
+        apiBaseUrl,
+        workspaceRoot: tempDir,
+        fetchFn: slowFetch,
+      });
+      const transport2 = attachMcpStdioTransport(mcp2, input2, output2);
+      try {
+        const totalRequests = 14;
+        const collectedLines: string[] = [];
+        const allDone = new Promise<void>((resolve) => {
+          let buf = "";
+          output2.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            const parts = buf.split("\n");
+            buf = parts.pop() ?? "";
+            for (const part of parts) {
+              if (part.trim()) collectedLines.push(part);
+            }
+            if (collectedLines.length === totalRequests) {
+              resolve();
+            }
+          });
+        });
+
+        for (let i = 1; i <= totalRequests; i += 1) {
+          input2.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: i,
+              method: "tools/call",
+              params: { name: "list_bounties", arguments: {} },
+            })}\n`,
+          );
+        }
+
+        await allDone;
+        expect(collectedLines).toHaveLength(totalRequests);
+        expect(maxObservedInFlight).toBeLessThanOrEqual(MAX_STDIO_CONCURRENCY);
+        expect(maxObservedInFlight).toBe(MAX_STDIO_CONCURRENCY);
+      } finally {
+        transport2.close();
+        input2.end();
+        output2.end();
+      }
+
+      // 3. Notifications (id === undefined / omitted id) produce NO response on stdio or handleJsonRpcMessage
+      const input3 = new PassThrough();
+      const output3 = new PassThrough();
+      const mcp3 = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: tempDir });
+      const transport3 = attachMcpStdioTransport(mcp3, input3, output3);
+      try {
+        expect(
+          await mcp3.handleJsonRpcMessage({ jsonrpc: "2.0", method: "initialize" }),
+        ).toBeNull();
+        expect(
+          await mcp3.handleJsonRpcMessage({ jsonrpc: "2.0", method: "tools/list" }),
+        ).toBeNull();
+        expect(await mcp3.handleJsonRpcMessage({ jsonrpc: "2.0", method: "ping" })).toBeNull();
+        expect(
+          await mcp3.handleJsonRpcMessage({
+            jsonrpc: "2.0",
+            method: "tools/call",
+            params: { name: "list_bounties", arguments: {} },
+          }),
+        ).toBeNull();
+
+        const firstLinePromise = waitForLine(output3);
+        input3.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialize" })}\n`);
+        input3.write(`${JSON.stringify({ jsonrpc: "2.0", method: "tools/list" })}\n`);
+        input3.write(`${JSON.stringify({ jsonrpc: "2.0", method: "ping" })}\n`);
+        input3.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "tools/call",
+            params: { name: "list_bounties", arguments: {} },
+          })}\n`,
+        );
+        input3.write(
+          `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
+        );
+        input3.write(`${JSON.stringify({ jsonrpc: "2.0", id: 999, method: "ping" })}\n`);
+
+        const firstResp = JSON.parse(await firstLinePromise) as {
+          id: number;
+          result: Record<string, unknown>;
+        };
+        // The very first line written to stdout MUST be the response for id: 999 (zero notification replies)
+        expect(firstResp.id).toBe(999);
+        expect(firstResp.result).toEqual({});
+      } finally {
+        transport3.close();
+        input3.end();
+        output3.end();
       }
     });
   });

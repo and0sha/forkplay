@@ -3,6 +3,7 @@
 import { useRef, useState, type DragEvent } from "react";
 import { ShieldAlert, ShieldCheck, Upload } from "lucide-react";
 import type { UploadedAssetSummary, UploadPurpose } from "@forkplay/shared";
+import { withCsrfHeaders } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { playKeyClick } from "@/lib/sfx";
 import { useT } from "./I18nProvider";
@@ -73,8 +74,10 @@ export function AssetUploader({
       }
       form.append("file", file);
 
+      const headers = await withCsrfHeaders({ method: "POST" }, "/api/uploads/direct");
       const res = await fetch("/api/uploads/direct", {
         method: "POST",
+        headers,
         body: form,
         credentials: "include",
       });
@@ -128,6 +131,7 @@ export function AssetUploader({
         ref={inputRef}
         type="file"
         accept={accept}
+        aria-label={buttonLabel ?? dict.upload.uploadFile}
         className="hidden"
         onChange={(e) => void handleFile(e.target.files?.[0])}
       />

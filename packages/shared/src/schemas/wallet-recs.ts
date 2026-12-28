@@ -330,6 +330,8 @@ export const DiscoveryProjectCardSchema = z.object({
   activePatronsCount: z.number().int(),
   totalRaisedUsdc: z.string(),
   githubCommits30d: z.number().int(),
+  coverMediaUrl: z.string().nullable().optional(),
+  hasSandbox: z.boolean().optional(),
   creator: z
     .object({
       id: z.string().uuid(),

@@ -72,13 +72,30 @@ describe("Gate 2 Challenger: Isolated Env & SIWE Session Unit Probes", () => {
     const baseProd = {
       NODE_ENV: "production",
       CHAIN_ID: "8453",
+      USDC_ADDRESS: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      REVENUE_SPLIT_DAG_ADDRESS: "0x1000000000000000000000000000000000000001",
+      PATRONAGE_VAULT_ADDRESS: "0x2000000000000000000000000000000000000002",
+      BOUNTY_ESCROW_ADDRESS: "0x3000000000000000000000000000000000000003",
+      LISTING_AND_CURATION_STAKE_ADDRESS: "0x4000000000000000000000000000000000000004",
       DEPLOYER_PRIVATE_KEY: `0x${"1".repeat(64)}`,
       ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`,
       SESSION_SECRET: "a-very-strong-random-production-session-secret-64chars",
       GITHUB_WEBHOOK_SECRET: "prod-github-webhook-secret",
+      GITHUB_TOKEN: "ghp_prod_token_1234567890",
       ENABLE_DEV_AUTH: "false",
       ENABLE_WEBHOOK_SIMULATOR: "false",
     };
+
+    expect(loadEnv(baseProd).NODE_ENV).toBe("production");
+
+    expect(() => loadEnv({ ...baseProd, CHAIN_ID: "31337" })).toThrow(/31337/);
+
+    expect(() =>
+      loadEnv({
+        ...baseProd,
+        REVENUE_SPLIT_DAG_ADDRESS: "0x0000000000000000000000000000000000000000",
+      }),
+    ).toThrow(/contract addresses/i);
 
     expect(() => loadEnv({ ...baseProd, DEPLOYER_PRIVATE_KEY: ANVIL_DEFAULT_KEY_0 })).toThrow(
       /DEPLOYER_PRIVATE_KEY/,

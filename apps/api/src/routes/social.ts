@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ApiErrorCode,
@@ -32,7 +32,7 @@ import {
 } from "../db/index.js";
 import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import { AppError } from "../utils/errors.js";
-import { getProjectBySlugOrThrow } from "./helpers.js";
+import { assertProjectVisibleToCaller, getProjectBySlugOrThrow } from "./helpers.js";
 
 const MAX_INHERITANCE_DEPTH = 8;
 
@@ -75,9 +75,7 @@ function isCreatorOrModerator(user: UserRow | null, project: ProjectRow): boolea
 }
 
 function ensureReadableProject(project: ProjectRow, caller: UserRow | null): void {
-  if (project.discoveryStatus === "DRAFT" && !isCreatorOrModerator(caller, project)) {
-    throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${project.slug}" not found`);
-  }
+  assertProjectVisibleToCaller(project, caller);
 }
 
 function ensureMutablePlayerTarget(project: ProjectRow): void {
@@ -314,38 +312,75 @@ async function queryBoardScores(params: {
           eq(leaderboardEntries.leaderboardId, board.id),
           eq(leaderboardEntries.projectId, projectId),
         )
-      : eq(leaderboardEntries.leaderboardId, board.id);
+      : and(
+          eq(leaderboardEntries.leaderboardId, board.id),
+          eq(projects.discoveryStatus, "PUBLIC"),
+          or(isNull(forkEdges.id), eq(forkEdges.verifiedLineage, true)),
+        );
 
-  const [countRow] = await db
-    .select({ total: sql<number>`COUNT(*)::int` })
-    .from(leaderboardEntries)
-    .where(whereCondition);
+  const [countRow] =
+    scope === "local"
+      ? await db
+          .select({ total: sql<number>`COUNT(*)::int` })
+          .from(leaderboardEntries)
+          .where(whereCondition)
+      : await db
+          .select({ total: sql<number>`COUNT(*)::int` })
+          .from(leaderboardEntries)
+          .innerJoin(projects, eq(leaderboardEntries.projectId, projects.id))
+          .leftJoin(forkEdges, eq(forkEdges.childProjectId, projects.id))
+          .where(whereCondition);
 
   const orderPrimary =
     board.sortDirection === "ASC" ? asc(leaderboardEntries.score) : desc(leaderboardEntries.score);
 
-  const rows = await db
-    .select({
-      entry: leaderboardEntries,
-      user: {
-        id: users.id,
-        displayName: users.displayName,
-        githubLogin: users.githubLogin,
-        avatarUrl: users.avatarUrl,
-      },
-      proj: {
-        id: projects.id,
-        slug: projects.slug,
-        title: projects.title,
-      },
-    })
-    .from(leaderboardEntries)
-    .innerJoin(users, eq(leaderboardEntries.userId, users.id))
-    .innerJoin(projects, eq(leaderboardEntries.projectId, projects.id))
-    .where(whereCondition)
-    .orderBy(orderPrimary, asc(leaderboardEntries.achievedAt))
-    .limit(limit)
-    .offset(offset);
+  const rows =
+    scope === "local"
+      ? await db
+          .select({
+            entry: leaderboardEntries,
+            user: {
+              id: users.id,
+              displayName: users.displayName,
+              githubLogin: users.githubLogin,
+              avatarUrl: users.avatarUrl,
+            },
+            proj: {
+              id: projects.id,
+              slug: projects.slug,
+              title: projects.title,
+            },
+          })
+          .from(leaderboardEntries)
+          .innerJoin(users, eq(leaderboardEntries.userId, users.id))
+          .innerJoin(projects, eq(leaderboardEntries.projectId, projects.id))
+          .where(whereCondition)
+          .orderBy(orderPrimary, asc(leaderboardEntries.achievedAt))
+          .limit(limit)
+          .offset(offset)
+      : await db
+          .select({
+            entry: leaderboardEntries,
+            user: {
+              id: users.id,
+              displayName: users.displayName,
+              githubLogin: users.githubLogin,
+              avatarUrl: users.avatarUrl,
+            },
+            proj: {
+              id: projects.id,
+              slug: projects.slug,
+              title: projects.title,
+            },
+          })
+          .from(leaderboardEntries)
+          .innerJoin(users, eq(leaderboardEntries.userId, users.id))
+          .innerJoin(projects, eq(leaderboardEntries.projectId, projects.id))
+          .leftJoin(forkEdges, eq(forkEdges.childProjectId, projects.id))
+          .where(whereCondition)
+          .orderBy(orderPrimary, asc(leaderboardEntries.achievedAt))
+          .limit(limit)
+          .offset(offset);
 
   return {
     total: countRow?.total ?? 0,

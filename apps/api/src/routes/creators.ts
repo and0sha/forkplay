@@ -1,8 +1,13 @@
 import type { FastifyInstance } from "fastify";
-import { desc, eq, ilike, or, sql } from "drizzle-orm";
+import { and, desc, eq, ilike, isNull, or, sql } from "drizzle-orm";
 import { verifyMessage } from "viem";
 import { z } from "zod";
-import { ApiErrorCode, CreatorProfileUpdateRequestSchema } from "@forkplay/shared";
+import {
+  ApiErrorCode,
+  CreatorProfileUpdateRequestSchema,
+  formatBaseUnitsToUsdc,
+  parseUsdcToBaseUnits,
+} from "@forkplay/shared";
 import {
   creatorProfiles,
   db,
@@ -15,6 +20,7 @@ import {
 } from "../db/index.js";
 import { optionalAuth, requireAuth, toUserSummary } from "../services/auth/session.js";
 import { AppError } from "../utils/errors.js";
+import { isProjectVisibleToCaller, loadProjectCardMetaMap } from "./helpers.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -31,6 +37,7 @@ export function buildCreatorPayoutSigningMessage(userId: string, payoutAddress: 
 
 export async function creatorRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/creators/:handleOrId", async (request) => {
+    const caller = await optionalAuth(request);
     const { handleOrId } = request.params as { handleOrId: string };
     const clean = handleOrId.trim();
 
@@ -64,13 +71,19 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
       .where(eq(creatorProfiles.userId, user.id))
       .limit(1);
 
-    const creatorProjects = await db
+    const allCreatorProjects = await db
       .select()
       .from(projects)
       .where(eq(projects.creatorId, user.id))
       .orderBy(desc(projects.discoveryScore));
 
-    const totalRaisedUsdc = creatorProjects.reduce((sum, p) => sum + Number(p.totalRaisedUsdc), 0);
+    const creatorProjects = allCreatorProjects.filter((p) => isProjectVisibleToCaller(p, caller));
+    const cardMetaMap = await loadProjectCardMetaMap(creatorProjects.map((p) => p.id));
+
+    const totalRaisedMicro = creatorProjects.reduce(
+      (sum, p) => sum + parseUsdcToBaseUnits(p.totalRaisedUsdc),
+      0n,
+    );
     const activePatronsCount = creatorProjects.reduce((sum, p) => sum + p.activePatronsCount, 0);
     const totalVerifiedPlaytimeSeconds = creatorProjects.reduce(
       (sum, p) => sum + p.verifiedPlaytimeSeconds,
@@ -80,10 +93,19 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
     return {
       creator: toUserSummary(user),
       profile: profile ?? null,
-      projects: creatorProjects,
+      projects: creatorProjects.map((p) => {
+        const cardMeta = cardMetaMap.get(p.id);
+        return {
+          ...p,
+          coverMediaUrl: cardMeta?.coverMediaUrl ?? null,
+          hasSandbox: Boolean(
+            cardMeta?.hasSandbox || (p.forkplayJson as { sandbox?: unknown } | null)?.sandbox,
+          ),
+        };
+      }),
       stats: {
         totalProjects: creatorProjects.length,
-        totalRaisedUsdc: totalRaisedUsdc.toFixed(6),
+        totalRaisedUsdc: formatBaseUnitsToUsdc(totalRaisedMicro),
         activePatronsCount,
         totalVerifiedPlaytimeSeconds,
       },
@@ -195,7 +217,7 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/api/payouts/history", async (request) => {
-    const currentUser = await optionalAuth(request);
+    const currentUser = await requireAuth(request);
     const query = z
       .object({
         wallet: z
@@ -205,67 +227,101 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
       })
       .parse(request.query);
 
-    const targetWallet = (query.wallet ?? currentUser?.walletAddress)?.toLowerCase() ?? null;
-    if (!currentUser && !targetWallet) {
+    const requestedWallet = query.wallet?.toLowerCase() ?? null;
+    const userWallet = currentUser.walletAddress?.toLowerCase() ?? null;
+
+    if (requestedWallet && !currentUser.isModerator && userWallet !== requestedWallet) {
       throw new AppError(
-        401,
-        ApiErrorCode.UNAUTHORIZED,
-        "Authentication or wallet query parameter is required",
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "You can only view payout history for your own wallet address",
       );
     }
 
-    const ledgerRows = await db
-      .select({
-        entry: splitLedgerEntries,
-        projectSlug: projects.slug,
-        projectTitle: projects.title,
-      })
-      .from(splitLedgerEntries)
-      .innerJoin(projects, eq(splitLedgerEntries.projectId, projects.id))
-      .where(
-        currentUser && targetWallet
-          ? or(
+    const targetWallet = requestedWallet ?? userWallet;
+
+    const ledgerWhereCond = requestedWallet
+      ? currentUser.isModerator && requestedWallet !== userWallet
+        ? eq(splitLedgerEntries.recipientAddress, requestedWallet)
+        : and(
+            eq(splitLedgerEntries.recipientAddress, requestedWallet),
+            or(
               eq(splitLedgerEntries.recipientUserId, currentUser.id),
-              eq(splitLedgerEntries.recipientAddress, targetWallet),
-            )
-          : targetWallet
-            ? eq(splitLedgerEntries.recipientAddress, targetWallet)
-            : eq(splitLedgerEntries.recipientUserId, currentUser!.id),
-      )
-      .orderBy(desc(splitLedgerEntries.createdAt))
-      .limit(200);
+              isNull(splitLedgerEntries.recipientUserId),
+            ),
+          )!
+      : userWallet
+        ? or(
+            eq(splitLedgerEntries.recipientUserId, currentUser.id),
+            and(
+              isNull(splitLedgerEntries.recipientUserId),
+              eq(splitLedgerEntries.recipientAddress, userWallet),
+            ),
+          )!
+        : eq(splitLedgerEntries.recipientUserId, currentUser.id);
 
-    // Filter indexedEvents directly in SQL rather than scanning 500 global rows in JS
-    const matchingOnChainEvents = targetWallet
-      ? await db
-          .select()
-          .from(indexedEvents)
-          .where(
-            sql`(
-              lower(COALESCE(${indexedEvents.payloadJson}->>'account', '')) = ${targetWallet}
-              OR lower(COALESCE(${indexedEvents.payloadJson}->>'payer', '')) = ${targetWallet}
-              OR lower(COALESCE(${indexedEvents.payloadJson}->>'curator', '')) = ${targetWallet}
-              OR lower(COALESCE(${indexedEvents.payloadJson}->>'contributor', '')) = ${targetWallet}
-              OR lower(COALESCE(${indexedEvents.payloadJson}->>'depositor', '')) = ${targetWallet}
-              OR lower(COALESCE(${indexedEvents.payloadJson}->>'recipient', '')) = ${targetWallet}
-              OR lower(COALESCE(${indexedEvents.payloadJson}->>'subscriber', '')) = ${targetWallet}
-              OR lower(COALESCE(${indexedEvents.payloadJson}->>'donor', '')) = ${targetWallet}
-              OR lower(COALESCE(${indexedEvents.payloadJson}->>'payout', '')) = ${targetWallet}
-              OR lower(COALESCE((${indexedEvents.payloadJson}->'recipients')::text, '')) LIKE ${`%${targetWallet}%`}
-            )`,
-          )
-          .orderBy(desc(indexedEvents.blockNumber))
-          .limit(200)
-      : [];
+    const [ledgerRows, [ledgerSumRow]] = await Promise.all([
+      db
+        .select({
+          entry: splitLedgerEntries,
+          projectSlug: projects.slug,
+          projectTitle: projects.title,
+        })
+        .from(splitLedgerEntries)
+        .innerJoin(projects, eq(splitLedgerEntries.projectId, projects.id))
+        .where(ledgerWhereCond)
+        .orderBy(desc(splitLedgerEntries.createdAt))
+        .limit(200),
+      db
+        .select({
+          total: sql<string>`COALESCE(SUM(${splitLedgerEntries.amountUsdc}), 0)::text`,
+        })
+        .from(splitLedgerEntries)
+        .where(ledgerWhereCond),
+    ]);
 
-    const totalLedgerUsdc = ledgerRows.reduce((sum, row) => sum + Number(row.entry.amountUsdc), 0);
+    const onChainWhereCond = targetWallet
+      ? sql`(
+          lower(COALESCE(${indexedEvents.payloadJson}->>'account', '')) = ${targetWallet}
+          OR lower(COALESCE(${indexedEvents.payloadJson}->>'payer', '')) = ${targetWallet}
+          OR lower(COALESCE(${indexedEvents.payloadJson}->>'curator', '')) = ${targetWallet}
+          OR lower(COALESCE(${indexedEvents.payloadJson}->>'contributor', '')) = ${targetWallet}
+          OR lower(COALESCE(${indexedEvents.payloadJson}->>'depositor', '')) = ${targetWallet}
+          OR lower(COALESCE(${indexedEvents.payloadJson}->>'recipient', '')) = ${targetWallet}
+          OR lower(COALESCE(${indexedEvents.payloadJson}->>'subscriber', '')) = ${targetWallet}
+          OR lower(COALESCE(${indexedEvents.payloadJson}->>'donor', '')) = ${targetWallet}
+          OR lower(COALESCE(${indexedEvents.payloadJson}->>'payout', '')) = ${targetWallet}
+          OR lower(COALESCE((${indexedEvents.payloadJson}->'recipients')::text, '')) LIKE ${`%${targetWallet}%`}
+        )`
+      : null;
 
-    const totalOnChainWithdrawnBaseUnits = matchingOnChainEvents
-      .filter((e) => e.eventName === "Withdrawn" || e.eventName === "BountyWithdrawn")
-      .reduce((sum, e) => {
-        const amt = e.payloadJson?.amount;
-        return sum + (typeof amt === "string" ? BigInt(amt) : 0n);
-      }, 0n);
+    // Filter indexedEvents directly in SQL rather than scanning global rows in JS
+    const [matchingOnChainEvents, [onChainWithdrawnSumRow]] = onChainWhereCond
+      ? await Promise.all([
+          db
+            .select()
+            .from(indexedEvents)
+            .where(onChainWhereCond)
+            .orderBy(desc(indexedEvents.blockNumber))
+            .limit(200),
+          db
+            .select({
+              total: sql<string>`COALESCE(SUM(CASE WHEN (${indexedEvents.payloadJson}->>'amount') ~ '^[0-9]+$' THEN (${indexedEvents.payloadJson}->>'amount')::numeric ELSE 0 END), 0)::text`,
+            })
+            .from(indexedEvents)
+            .where(
+              and(
+                sql`${indexedEvents.eventName} IN ('Withdrawn', 'BountyWithdrawn')`,
+                onChainWhereCond,
+              ),
+            ),
+        ])
+      : [[], [{ total: "0" }]];
+
+    const totalLedgerMicro = parseUsdcToBaseUnits(ledgerSumRow?.total ?? "0");
+    const totalOnChainWithdrawnBaseUnits = BigInt(
+      (onChainWithdrawnSumRow?.total ?? "0").split(".")[0] || "0",
+    );
 
     return {
       walletAddress: targetWallet,
@@ -276,8 +332,8 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
       })),
       onChainEvents: matchingOnChainEvents,
       summary: {
-        totalLedgerUsdc: totalLedgerUsdc.toFixed(6),
-        totalOnChainWithdrawnUsdc: (Number(totalOnChainWithdrawnBaseUnits) / 1e6).toFixed(6),
+        totalLedgerUsdc: formatBaseUnitsToUsdc(totalLedgerMicro),
+        totalOnChainWithdrawnUsdc: formatBaseUnitsToUsdc(totalOnChainWithdrawnBaseUnits),
       },
     };
   });

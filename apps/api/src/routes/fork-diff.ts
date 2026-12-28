@@ -1,30 +1,70 @@
 import type { FastifyInstance } from "fastify";
-import { ApiErrorCode } from "@forkplay/shared";
+import { z } from "zod";
+import { ApiErrorCode, SlugSchema } from "@forkplay/shared";
 import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import { getOrComputeForkDiff } from "../services/fork-diff.js";
 import { AppError } from "../utils/errors.js";
-import { getProjectBySlugOrThrow } from "./helpers.js";
+import { assertProjectVisibleToCaller, getProjectBySlugOrThrow } from "./helpers.js";
+
+const SlugParamSchema = z.object({
+  slug: SlugSchema,
+});
+
+const REFRESH_RATE_WINDOW_MS = 60_000;
+const REFRESH_RATE_MAX = 5;
+const MAX_RATE_ENTRIES = 1_000;
+const refreshRateBuckets = new Map<string, number[]>();
+
+export function resetForkDiffRefreshRateLimits(): void {
+  refreshRateBuckets.clear();
+}
+
+function enforceForkDiffRefreshRateLimit(userId: string, slug: string): void {
+  const now = Date.now();
+  const cutoff = now - REFRESH_RATE_WINDOW_MS;
+  const key = `${userId}:${slug}`;
+
+  if (refreshRateBuckets.size >= MAX_RATE_ENTRIES && !refreshRateBuckets.has(key)) {
+    for (const [k, stamps] of refreshRateBuckets.entries()) {
+      const fresh = stamps.filter((ts) => ts > cutoff);
+      if (fresh.length === 0) {
+        refreshRateBuckets.delete(k);
+      } else {
+        refreshRateBuckets.set(k, fresh);
+      }
+    }
+    if (refreshRateBuckets.size >= MAX_RATE_ENTRIES) {
+      const oldest = refreshRateBuckets.keys().next().value;
+      if (oldest !== undefined) refreshRateBuckets.delete(oldest);
+    }
+  }
+
+  const recent = (refreshRateBuckets.get(key) ?? []).filter((ts) => ts > cutoff);
+  if (recent.length >= REFRESH_RATE_MAX) {
+    throw new AppError(
+      429,
+      "RATE_LIMIT_EXCEEDED",
+      `Too many fork-diff refresh requests; limit is ${REFRESH_RATE_MAX} per minute`,
+    );
+  }
+  recent.push(now);
+  refreshRateBuckets.set(key, recent);
+}
 
 export async function forkDiffRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/projects/:slug/fork-diff", async (request) => {
-    const { slug } = request.params as { slug: string };
-    const project = await getProjectBySlugOrThrow(slug);
+    const { slug } = SlugParamSchema.parse(request.params);
+    const caller = await optionalAuth(request);
 
-    if (project.discoveryStatus === "DRAFT") {
-      const caller = await optionalAuth(request);
-      const allowed = Boolean(caller && (caller.isModerator || caller.id === project.creatorId));
-      if (!allowed) {
-        throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${slug}" not found`);
-      }
-    }
-
-    return getOrComputeForkDiff(slug);
+    return getOrComputeForkDiff(slug, { viewer: caller });
   });
 
   app.post("/api/projects/:slug/fork-diff/refresh", async (request) => {
     const user = await requireAuth(request);
-    const { slug } = request.params as { slug: string };
+    const { slug } = SlugParamSchema.parse(request.params);
     const project = await getProjectBySlugOrThrow(slug);
+
+    assertProjectVisibleToCaller(project, user);
 
     if (project.creatorId !== user.id && !user.isModerator) {
       throw new AppError(
@@ -34,6 +74,8 @@ export async function forkDiffRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
-    return getOrComputeForkDiff(slug, { forceRefresh: true });
+    enforceForkDiffRefreshRateLimit(user.id, slug);
+
+    return getOrComputeForkDiff(slug, { forceRefresh: true, viewer: user });
   });
 }

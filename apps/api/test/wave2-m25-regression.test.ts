@@ -481,6 +481,7 @@ describe("Wave 2 Milestone M2.5 Security & Integration Regression Suite (HIGH-09
       expect(createRes.statusCode).toBe(201);
       const proj = createRes.json().project as { id: string; onChainProjectId: string };
       createdProjectIds.push(proj.id);
+      await db.update(projects).set({ discoveryStatus: "PUBLIC" }).where(eq(projects.id, proj.id));
 
       const donateTx = randomHex32();
       createdTxHashes.push(donateTx);
@@ -1260,6 +1261,7 @@ describe("Wave 2 Milestone M2.5 Security & Integration Regression Suite (HIGH-09
     });
     const proj = projRes.json().project as { id: string; onChainProjectId: string };
     createdProjectIds.push(proj.id);
+    await db.update(projects).set({ discoveryStatus: "PUBLIC" }).where(eq(projects.id, proj.id));
 
     const tierRes = await app.inject({
       method: "POST",

@@ -187,12 +187,14 @@ describe("Social Layer Routes — Devlogs, Playtime-Gated Reviews, Inheritable L
         parentProjectId,
         childProjectId,
         forkType: "MOD",
+        verifiedLineage: true,
         upstreamBps: 1500,
       },
       {
         parentProjectId: childProjectId,
         childProjectId: grandchildProjectId,
         forkType: "FORK",
+        verifiedLineage: true,
         upstreamBps: 1500,
       },
     ]);

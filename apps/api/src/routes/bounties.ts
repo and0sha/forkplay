@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { verifyMessage, type Address, type Hex } from "viem";
+import { z } from "zod";
 import {
   ApiErrorCode,
   bountyEscrowAbi,
@@ -13,6 +14,7 @@ import {
   RefundBountyRequestSchema,
   resolveBountyPayoutSplits,
   SubmitBountyPrRequestSchema,
+  TxHashSchema,
 } from "@forkplay/shared";
 import { OctokitClient } from "@forkplay/provenance";
 import { env } from "../config/env.js";
@@ -26,22 +28,34 @@ import {
   subscriptions,
   users,
 } from "../db/index.js";
-import { requireAuth, toUserSummary } from "../services/auth/session.js";
+import { optionalAuth, requireAuth, toUserSummary } from "../services/auth/session.js";
 import {
   contractAddresses,
   executeSetPrSubmittedLock,
+  findMatchingEventInReceipt,
+  isRpcAvailable,
+  publicClient,
   recordIndexedEventTx,
   signBountyCreationApproval,
   verifyTxEvent,
 } from "../services/blockchain/client.js";
 import { dispatchNotification } from "../services/notifications/dispatcher.js";
 import { AppError } from "../utils/errors.js";
-import { getProjectBySlugOrThrow } from "./helpers.js";
+import { assertProjectVisibleToCaller, getProjectBySlugOrThrow } from "./helpers.js";
 
 export async function bountyRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/bounties", async (request) => {
+    const caller = await optionalAuth(request);
     const query = BountyListQuerySchema.parse(request.query);
     const conditions = [];
+
+    if (!caller) {
+      conditions.push(eq(projects.discoveryStatus, "PUBLIC"));
+    } else if (!caller.isModerator) {
+      conditions.push(
+        or(eq(projects.discoveryStatus, "PUBLIC"), eq(projects.creatorId, caller.id))!,
+      );
+    }
 
     if (query.status) {
       conditions.push(eq(bounties.status, query.status));
@@ -49,6 +63,7 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
 
     if (query.projectSlug) {
       const project = await getProjectBySlugOrThrow(query.projectSlug);
+      assertProjectVisibleToCaller(project, caller);
       conditions.push(eq(bounties.projectId, project.id));
     }
 
@@ -93,6 +108,23 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
     const user = await requireAuth(request);
     const body = CreateBountyRequestSchema.parse(request.body);
     const project = await getProjectBySlugOrThrow(body.projectSlug);
+    if (
+      project.discoveryStatus === "FROZEN" ||
+      project.discoveryStatus === "BANNED" ||
+      project.discoveryStatus === "SUSPECTED_PARASITE"
+    ) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        `Cannot create bounties on ${project.discoveryStatus} project "${project.slug}"`,
+      );
+    }
+    if (
+      project.discoveryStatus !== "PUBLIC" &&
+      !(project.discoveryStatus === "PENDING_BOND" && Boolean(project.onChainProjectId))
+    ) {
+      assertProjectVisibleToCaller(project, user);
+    }
 
     if (
       body.githubIssueOwner.toLowerCase() !== project.githubOwner.toLowerCase() ||
@@ -165,6 +197,46 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
           ApiErrorCode.CHAIN_TX_INVALID,
           "BountyFunded txHash contributor does not match authenticated wallet address",
         );
+      }
+
+      const expectedDeadlineSec = BigInt(Math.floor(deadlineDate.getTime() / 1000));
+      const createdEvt = findMatchingEventInReceipt({
+        receipt: verifiedFund.receipt,
+        contractAddress: contractAddresses.bountyEscrow,
+        abi: bountyEscrowAbi,
+        expectedEventNames: ["BountyCreated"],
+        predicate: (args) =>
+          typeof args.bountyId === "string" &&
+          args.bountyId.toLowerCase() === onChainBountyId.toLowerCase(),
+      });
+      if (createdEvt) {
+        const eventDeadline =
+          createdEvt.args.deadline !== undefined ? BigInt(String(createdEvt.args.deadline)) : null;
+        if (eventDeadline === null || eventDeadline !== expectedDeadlineSec) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "BountyCreated on-chain deadline does not match requested deadline",
+          );
+        }
+      } else if (verifiedFund.receipt && Array.isArray(verifiedFund.receipt.logs)) {
+        const rpc = await isRpcAvailable();
+        if (rpc.ok) {
+          const onChainBounty = (await publicClient.readContract({
+            address: contractAddresses.bountyEscrow,
+            abi: bountyEscrowAbi,
+            functionName: "bounties",
+            args: [onChainBountyId as Hex],
+          })) as readonly [bigint, bigint, string, number, boolean, bigint];
+          const onChainDeadline = onChainBounty[1];
+          if (onChainDeadline > 0n && onChainDeadline !== expectedDeadlineSec) {
+            throw new AppError(
+              400,
+              ApiErrorCode.CHAIN_TX_INVALID,
+              "On-chain bounty deadline does not match requested deadline",
+            );
+          }
+        }
       }
     }
 
@@ -316,6 +388,7 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/api/bounties/:id", async (request) => {
+    const caller = await optionalAuth(request);
     const { id } = request.params as { id: string };
 
     const [row] = await db
@@ -328,6 +401,9 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
           engine: projects.engine,
           githubOwner: projects.githubOwner,
           githubRepo: projects.githubRepo,
+          discoveryStatus: projects.discoveryStatus,
+          creatorId: projects.creatorId,
+          onChainProjectId: projects.onChainProjectId,
         },
         creator: users,
       })
@@ -339,6 +415,11 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
 
     if (!row) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Bounty not found");
+    }
+    if (!(
+      row.project.discoveryStatus === "PENDING_BOND" && Boolean(row.project.onChainProjectId)
+    )) {
+      assertProjectVisibleToCaller(row.project, caller);
     }
 
     const contributions = await db
@@ -680,6 +761,11 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/bounties/:id/cancel", async (request) => {
     const user = await requireAuth(request);
     const { id } = request.params as { id: string };
+    const body = z
+      .object({
+        txHash: TxHashSchema.optional(),
+      })
+      .parse(request.body ?? {});
 
     const [bounty] = await db.select().from(bounties).where(eq(bounties.id, id)).limit(1);
 
@@ -698,6 +784,13 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
     }
 
     if (!user.isModerator) {
+      const [bountyCreator] = await db
+        .select({ walletAddress: users.walletAddress })
+        .from(users)
+        .where(eq(users.id, bounty.creatorId))
+        .limit(1);
+      const creatorWalletLower = bountyCreator?.walletAddress?.toLowerCase() ?? null;
+
       const [externalContribution] = await db
         .select({ id: bountyContributions.id })
         .from(bountyContributions)
@@ -705,7 +798,18 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
           and(
             eq(bountyContributions.bountyId, bounty.id),
             eq(bountyContributions.refunded, false),
-            ne(bountyContributions.contributorId, bounty.creatorId),
+            creatorWalletLower
+              ? or(
+                  and(
+                    isNotNull(bountyContributions.contributorId),
+                    ne(bountyContributions.contributorId, bounty.creatorId),
+                  ),
+                  ne(sql`lower(${bountyContributions.contributorWallet})`, creatorWalletLower),
+                )
+              : or(
+                  isNull(bountyContributions.contributorId),
+                  ne(bountyContributions.contributorId, bounty.creatorId),
+                ),
           ),
         )
         .limit(1);
@@ -735,14 +839,114 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
       }
     }
 
-    const [updated] = await db
-      .update(bounties)
-      .set({
-        status: "CANCELLED",
-        updatedAt: new Date(),
-      })
-      .where(eq(bounties.id, bounty.id))
-      .returning();
+    const [unrefundedContrib] = await db
+      .select({ id: bountyContributions.id })
+      .from(bountyContributions)
+      .where(
+        and(eq(bountyContributions.bountyId, bounty.id), eq(bountyContributions.refunded, false)),
+      )
+      .limit(1);
+
+    let onChainEscrowFunded =
+      Boolean(bounty.onChainBountyId) &&
+      (Number(bounty.totalEscrowedUsdc) > 0 || Boolean(unrefundedContrib));
+
+    if (!onChainEscrowFunded && bounty.onChainBountyId) {
+      const rpc = await isRpcAvailable();
+      if (rpc.ok) {
+        try {
+          const onChainBounty = (await publicClient.readContract({
+            address: contractAddresses.bountyEscrow,
+            abi: bountyEscrowAbi,
+            functionName: "bounties",
+            args: [bounty.onChainBountyId as Hex],
+          })) as readonly [bigint, bigint, string, number, boolean, bigint];
+          if (onChainBounty[0] > 0n) {
+            onChainEscrowFunded = true;
+          }
+        } catch {
+          // Ignore RPC read failure when DB already records zero escrow
+        }
+      }
+    }
+
+    let verifiedCancel: Awaited<ReturnType<typeof verifyTxEvent>> | null = null;
+    if (onChainEscrowFunded && !body.txHash) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "txHash confirming on-chain BountyCancelled event is required when bounty escrow is funded",
+      );
+    }
+
+    if (body.txHash) {
+      verifiedCancel = await verifyTxEvent({
+        txHash: body.txHash as `0x${string}`,
+        contractAddress: contractAddresses.bountyEscrow,
+        abi: bountyEscrowAbi,
+        expectedEventName: "BountyCancelled",
+        predicate: bounty.onChainBountyId
+          ? (args) =>
+              typeof args.bountyId === "string" &&
+              args.bountyId.toLowerCase() === bounty.onChainBountyId!.toLowerCase()
+          : undefined,
+      });
+
+      const eventBountyId =
+        typeof verifiedCancel.args.bountyId === "string"
+          ? verifiedCancel.args.bountyId.toLowerCase()
+          : null;
+      if (
+        bounty.onChainBountyId &&
+        (!eventBountyId || eventBountyId !== bounty.onChainBountyId.toLowerCase())
+      ) {
+        throw new AppError(
+          400,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "BountyCancelled txHash does not match this bounty's onChainBountyId",
+        );
+      }
+    }
+
+    const updated = await db.transaction(async (tx) => {
+      if (verifiedCancel && body.txHash) {
+        const dedup = await recordIndexedEventTx(tx, {
+          chainId: env.CHAIN_ID,
+          contractAddress: verifiedCancel.contractAddress,
+          eventName: verifiedCancel.eventName,
+          txHash: body.txHash,
+          logIndex: verifiedCancel.logIndex,
+          blockNumber: verifiedCancel.blockNumber,
+          payloadJson: verifiedCancel.args,
+        });
+        if (!dedup.inserted) {
+          const [currentBounty] = await tx
+            .select()
+            .from(bounties)
+            .where(eq(bounties.id, bounty.id))
+            .limit(1);
+          if (currentBounty?.status !== "CANCELLED") {
+            throw new AppError(
+              409,
+              ApiErrorCode.CONFLICT,
+              `Transaction ${body.txHash} has already been processed`,
+            );
+          }
+          return currentBounty;
+        }
+      }
+
+      const [row] = await tx
+        .update(bounties)
+        .set({
+          status: "CANCELLED",
+          updatedAt: new Date(),
+        })
+        .where(eq(bounties.id, bounty.id))
+        .returning();
+
+      return row;
+    });
 
     return { bounty: updated };
   });

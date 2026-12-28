@@ -22,7 +22,7 @@ import {
   type UserSummary,
 } from "@forkplay/shared";
 import { getDictionary, type Locale } from "@forkplay/shared/i18n";
-import { api } from "@/lib/api";
+import { api, withCsrfHeaders } from "@/lib/api";
 import { playKeyClick } from "@/lib/sfx";
 import { cn } from "@/lib/utils";
 import { DialogModal } from "@/components/DialogModal";
@@ -498,7 +498,14 @@ export function PlaySandboxModal({
       mp.ws = ws;
 
       ws.onopen = () => {
-        if (mpStateRef.current !== mp) return;
+        if (mpStateRef.current !== mp) {
+          try {
+            ws.close(1000, "Session closed");
+          } catch {
+            // Ignore
+          }
+          return;
+        }
         try {
           ws.send(JSON.stringify({ type: "AUTH", token: res.joinToken }));
         } catch {
@@ -507,15 +514,24 @@ export function PlaySandboxModal({
       };
 
       const initiateRtcOfferIfNeeded = async (remotePeerId: string) => {
-        if (mp.mode === "WS_RELAY" || !useP2pWebRtcRef.current || mp.peerId >= remotePeerId) {
+        if (
+          mpStateRef.current !== mp ||
+          mp.mode === "WS_RELAY" ||
+          !useP2pWebRtcRef.current ||
+          mp.peerId >= remotePeerId
+        ) {
           return;
         }
         const pc = getOrCreatePeerConnection(mp, remotePeerId, true);
         if (!pc) return;
         try {
           const offer = await pc.createOffer();
+          if (mpStateRef.current !== mp) {
+            pc.close();
+            return;
+          }
           await pc.setLocalDescription(offer);
-          if (mp.ws && mp.ws.readyState === WebSocket.OPEN) {
+          if (mpStateRef.current === mp && mp.ws && mp.ws.readyState === WebSocket.OPEN) {
             mp.ws.send(
               JSON.stringify({
                 type: "RTC_OFFER",
@@ -530,6 +546,7 @@ export function PlaySandboxModal({
       };
 
       ws.onmessage = (evt) => {
+        if (mpStateRef.current !== mp) return;
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(String(evt.data)) as Record<string, unknown>;
@@ -639,9 +656,17 @@ export function PlaySandboxModal({
           void (async () => {
             try {
               await pc.setRemoteDescription(msg.payload as RTCSessionDescriptionInit);
+              if (mpStateRef.current !== mp) {
+                pc.close();
+                return;
+              }
               const answer = await pc.createAnswer();
+              if (mpStateRef.current !== mp) {
+                pc.close();
+                return;
+              }
               await pc.setLocalDescription(answer);
-              if (mp.ws && mp.ws.readyState === WebSocket.OPEN) {
+              if (mpStateRef.current === mp && mp.ws && mp.ws.readyState === WebSocket.OPEN) {
                 mp.ws.send(
                   JSON.stringify({
                     type: "RTC_ANSWER",
@@ -709,9 +734,14 @@ export function PlaySandboxModal({
     const token = sessionTokenRef.current;
     if (!token) return;
     try {
+      const headers = await withCsrfHeaders(
+        { method: "POST" },
+        "/api/telemetry/sessions/heartbeat",
+      );
+      headers.set("Content-Type", "application/json");
       const res = await fetch("/api/telemetry/sessions/heartbeat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         credentials: "include",
         cache: "no-store",
         keepalive,
@@ -765,9 +795,11 @@ export function PlaySandboxModal({
 
     async function startSession() {
       try {
+        const headers = await withCsrfHeaders({ method: "POST" }, "/api/telemetry/sessions/start");
+        headers.set("Content-Type", "application/json");
         const res = await fetch("/api/telemetry/sessions/start", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           credentials: "include",
           cache: "no-store",
           body: JSON.stringify({
@@ -1071,16 +1103,16 @@ export function PlaySandboxModal({
         setSdkNotice(`${boardKey}: ${score}`);
         void (async () => {
           try {
-            const res = await fetch(
-              `/api/projects/${encodeURIComponent(projectSlug)}/leaderboards/${encodeURIComponent(boardKey)}/scores`,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                credentials: "include",
-                cache: "no-store",
-                body: JSON.stringify({ score, metadata }),
-              },
-            );
+            const url = `/api/projects/${encodeURIComponent(projectSlug)}/leaderboards/${encodeURIComponent(boardKey)}/scores`;
+            const headers = await withCsrfHeaders({ method: "POST" }, url);
+            headers.set("Content-Type", "application/json");
+            const res = await fetch(url, {
+              method: "POST",
+              headers,
+              credentials: "include",
+              cache: "no-store",
+              body: JSON.stringify({ score, metadata }),
+            });
             if (res.ok) {
               onScoreSubmittedRef.current?.(boardKey, score);
             }
@@ -1101,14 +1133,14 @@ export function PlaySandboxModal({
         setSdkNotice(`Badge: ${code}`);
         void (async () => {
           try {
-            const res = await fetch(
-              `/api/projects/${encodeURIComponent(projectSlug)}/achievements/${encodeURIComponent(code)}/unlock`,
-              {
-                method: "POST",
-                credentials: "include",
-                cache: "no-store",
-              },
-            );
+            const url = `/api/projects/${encodeURIComponent(projectSlug)}/achievements/${encodeURIComponent(code)}/unlock`;
+            const headers = await withCsrfHeaders({ method: "POST" }, url);
+            const res = await fetch(url, {
+              method: "POST",
+              headers,
+              credentials: "include",
+              cache: "no-store",
+            });
             if (res.ok) {
               onAchievementUnlockedRef.current?.(code);
             }

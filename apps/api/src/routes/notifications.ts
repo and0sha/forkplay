@@ -1,10 +1,41 @@
+import { createHash, randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, desc, eq } from "drizzle-orm";
-import { ApiErrorCode, UpdateNotificationChannelRequestSchema } from "@forkplay/shared";
+import { z } from "zod";
+import {
+  ApiErrorCode,
+  NotificationChannelSchema,
+  UpdateNotificationChannelRequestSchema,
+} from "@forkplay/shared";
 import { resolveAndVerifyPublicIp, validateWebhookUrl } from "@forkplay/provenance";
+import { env } from "../config/env.js";
 import { db, notificationChannelConfigs, notifications } from "../db/index.js";
-import { requireAuth } from "../services/auth/session.js";
+import { constantTimeTokenEqual, requireAuth } from "../services/auth/session.js";
+import {
+  isValidSingleEmail,
+  isValidTelegramTarget,
+  sendChannelVerificationChallenge,
+} from "../services/notifications/dispatcher.js";
 import { AppError } from "../utils/errors.js";
+
+const VERIFICATION_TTL_MS = 30 * 60 * 1000;
+
+function sha256Hex(raw: string): string {
+  return createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+const VerifyChannelParamsSchema = z.object({
+  channel: NotificationChannelSchema,
+});
+
+const VerifyChannelBodySchema = z
+  .object({
+    token: z.string().trim().min(8).max(256).optional(),
+    verificationToken: z.string().trim().min(8).max(256).optional(),
+  })
+  .refine((v) => Boolean(v.token || v.verificationToken), {
+    message: "verificationToken is required",
+  });
 
 export async function notificationRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/notifications", async (request) => {
@@ -23,6 +54,7 @@ export async function notificationRoutes(app: FastifyInstance): Promise<void> {
         channel: notificationChannelConfigs.channel,
         endpointOrTarget: notificationChannelConfigs.endpointOrTarget,
         enabled: notificationChannelConfigs.enabled,
+        verifiedAt: notificationChannelConfigs.verifiedAt,
         updatedAt: notificationChannelConfigs.updatedAt,
       })
       .from(notificationChannelConfigs)
@@ -31,7 +63,10 @@ export async function notificationRoutes(app: FastifyInstance): Promise<void> {
     return {
       notifications: items,
       unreadCount: items.filter((n) => !n.isRead).length,
-      channels,
+      channels: channels.map((c) => ({
+        ...c,
+        verified: Boolean(c.verifiedAt),
+      })),
     };
   });
 
@@ -77,6 +112,54 @@ export async function notificationRoutes(app: FastifyInstance): Promise<void> {
         );
       }
       endpoint = check.normalizedUrl;
+    } else if (body.channel === "EMAIL") {
+      if (!isValidSingleEmail(endpoint)) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "EMAIL target must be a single valid email address without commas, spaces, angle brackets, or newlines",
+        );
+      }
+    } else if (body.channel === "TELEGRAM") {
+      if (!isValidTelegramTarget(endpoint)) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "TELEGRAM target must be a numeric chat ID or @username",
+        );
+      }
+    }
+
+    const now = new Date();
+    const [existing] = await db
+      .select()
+      .from(notificationChannelConfigs)
+      .where(
+        and(
+          eq(notificationChannelConfigs.userId, user.id),
+          eq(notificationChannelConfigs.channel, body.channel),
+        ),
+      )
+      .limit(1);
+
+    const requiresVerification = body.channel === "EMAIL" || body.channel === "TELEGRAM";
+    const alreadyVerifiedSameTarget =
+      existing && existing.endpointOrTarget === endpoint && existing.verifiedAt !== null;
+
+    let rawVerificationToken: string | null = null;
+    let verifiedAt: Date | null = alreadyVerifiedSameTarget ? existing.verifiedAt : null;
+    let verificationTokenHash: string | null = null;
+    let verificationExpiresAt: Date | null = null;
+
+    if (requiresVerification) {
+      if (!alreadyVerifiedSameTarget) {
+        rawVerificationToken = randomBytes(24).toString("hex");
+        verificationTokenHash = sha256Hex(rawVerificationToken);
+        verificationExpiresAt = new Date(now.getTime() + VERIFICATION_TTL_MS);
+        verifiedAt = null;
+      }
+    } else {
+      verifiedAt = existing?.verifiedAt ?? now;
     }
 
     const [config] = await db
@@ -87,7 +170,10 @@ export async function notificationRoutes(app: FastifyInstance): Promise<void> {
         endpointOrTarget: endpoint,
         secretOrToken: body.secretOrToken ?? null,
         enabled: body.enabled,
-        updatedAt: new Date(),
+        verifiedAt,
+        verificationTokenHash,
+        verificationExpiresAt,
+        updatedAt: now,
       })
       .onConflictDoUpdate({
         target: [notificationChannelConfigs.userId, notificationChannelConfigs.channel],
@@ -95,7 +181,10 @@ export async function notificationRoutes(app: FastifyInstance): Promise<void> {
           endpointOrTarget: endpoint,
           secretOrToken: body.secretOrToken ?? null,
           enabled: body.enabled,
-          updatedAt: new Date(),
+          verifiedAt,
+          verificationTokenHash,
+          verificationExpiresAt,
+          updatedAt: now,
         },
       })
       .returning({
@@ -103,9 +192,120 @@ export async function notificationRoutes(app: FastifyInstance): Promise<void> {
         channel: notificationChannelConfigs.channel,
         endpointOrTarget: notificationChannelConfigs.endpointOrTarget,
         enabled: notificationChannelConfigs.enabled,
+        verifiedAt: notificationChannelConfigs.verifiedAt,
         updatedAt: notificationChannelConfigs.updatedAt,
       });
 
-    return { channel: config };
+    if (rawVerificationToken && (body.channel === "EMAIL" || body.channel === "TELEGRAM")) {
+      await sendChannelVerificationChallenge({
+        channel: body.channel,
+        endpointOrTarget: endpoint,
+        token: rawVerificationToken,
+      });
+    }
+
+    return {
+      channel: {
+        ...config,
+        verified: Boolean(config?.verifiedAt),
+      },
+      verificationRequired: requiresVerification && !config?.verifiedAt,
+      verificationInstructions:
+        requiresVerification && !config?.verifiedAt
+          ? `Submit your verification token via POST /api/notifications/channels/${body.channel}/verify within 30 minutes to activate ${body.channel} delivery.`
+          : null,
+      ...(rawVerificationToken && env.NODE_ENV !== "production"
+        ? { verificationTokenPreview: rawVerificationToken }
+        : {}),
+    };
+  });
+
+  app.post("/api/notifications/channels/:channel/verify", async (request) => {
+    const user = await requireAuth(request);
+    const { channel } = VerifyChannelParamsSchema.parse(request.params);
+    const body = VerifyChannelBodySchema.parse(request.body);
+    const providedToken = (body.verificationToken ?? body.token ?? "").trim();
+
+    if (channel !== "EMAIL" && channel !== "TELEGRAM") {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Channel ${channel} does not require token verification`,
+      );
+    }
+
+    const [cfg] = await db
+      .select()
+      .from(notificationChannelConfigs)
+      .where(
+        and(
+          eq(notificationChannelConfigs.userId, user.id),
+          eq(notificationChannelConfigs.channel, channel),
+        ),
+      )
+      .limit(1);
+
+    if (!cfg) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, `No ${channel} channel configuration found`);
+    }
+
+    const now = new Date();
+    if (cfg.verifiedAt && !cfg.verificationTokenHash) {
+      return {
+        channel: {
+          id: cfg.id,
+          channel: cfg.channel,
+          endpointOrTarget: cfg.endpointOrTarget,
+          enabled: cfg.enabled,
+          verifiedAt: cfg.verifiedAt,
+          verified: true,
+          updatedAt: cfg.updatedAt,
+        },
+        alreadyVerified: true,
+      };
+    }
+
+    if (
+      !cfg.verificationTokenHash ||
+      !cfg.verificationExpiresAt ||
+      cfg.verificationExpiresAt <= now
+    ) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Verification token is missing or expired; reconfigure the channel to request a new token",
+      );
+    }
+
+    const providedHash = sha256Hex(providedToken);
+    if (!constantTimeTokenEqual(providedHash, cfg.verificationTokenHash)) {
+      throw new AppError(403, ApiErrorCode.FORBIDDEN, "Invalid verification token");
+    }
+
+    const [updated] = await db
+      .update(notificationChannelConfigs)
+      .set({
+        verifiedAt: now,
+        verificationTokenHash: null,
+        verificationExpiresAt: null,
+        updatedAt: now,
+      })
+      .where(eq(notificationChannelConfigs.id, cfg.id))
+      .returning({
+        id: notificationChannelConfigs.id,
+        channel: notificationChannelConfigs.channel,
+        endpointOrTarget: notificationChannelConfigs.endpointOrTarget,
+        enabled: notificationChannelConfigs.enabled,
+        verifiedAt: notificationChannelConfigs.verifiedAt,
+        updatedAt: notificationChannelConfigs.updatedAt,
+      });
+
+    return {
+      channel: {
+        ...updated,
+        verified: true,
+      },
+      alreadyVerified: false,
+    };
   });
 }

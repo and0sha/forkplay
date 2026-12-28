@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, ilike, ne } from "drizzle-orm";
+import { and, desc, eq, ilike, inArray, ne } from "drizzle-orm";
 import {
   ApiErrorCode,
   type DiscoveryProjectCard,
@@ -33,14 +33,21 @@ import {
   type DbExecutor,
 } from "../db/index.js";
 import { AppError } from "../utils/errors.js";
+import { loadProjectCardMetaMap } from "../routes/helpers.js";
 import {
   cosineSimilarityVectors,
   embedCrossModalTextGemini,
   embedCrossModalTextNeural,
   embedTextGemini,
   embedTextNeural,
+  safeExternalApiFetch,
+  validateEmbeddingBaseUrl,
 } from "./neural-embeddings.js";
 import { hasPgvectorSupport } from "./visual-search.js";
+
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[%_\\]/g, "\\$&");
+}
 
 export interface EmbeddingResult {
   vector: number[];
@@ -168,10 +175,7 @@ export async function generateProviderEmbedding(text: string): Promise<Embedding
   }
 
   if (provider === "openai") {
-    const baseUrl = (env.EMBEDDING_BASE_URL.trim() || "https://api.openai.com/v1").replace(
-      /\/+$/,
-      "",
-    );
+    const baseUrl = validateEmbeddingBaseUrl(env.EMBEDDING_BASE_URL, "https://api.openai.com/v1");
     const apiKey = env.EMBEDDING_API_KEY.trim();
     const model = env.EMBEDDING_MODEL.trim() || "text-embedding-3-small";
 
@@ -195,7 +199,7 @@ export async function generateProviderEmbedding(text: string): Promise<Embedding
     try {
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-      const res = await fetch(`${baseUrl}/embeddings`, {
+      const res = await safeExternalApiFetch(`${baseUrl}/embeddings`, {
         method: "POST",
         headers,
         body: JSON.stringify({ model, input: text }),
@@ -216,8 +220,9 @@ export async function generateProviderEmbedding(text: string): Promise<Embedding
           };
         }
       }
-    } catch {
+    } catch (err) {
       if (!env.EMBEDDING_ALLOW_FALLBACK) {
+        if (err instanceof AppError) throw err;
         throw new AppError(502, ApiErrorCode.INTERNAL_ERROR, "OpenAI embedding API request failed");
       }
     }
@@ -300,6 +305,46 @@ function extractEmbeddingInputFromProject(project: typeof projects.$inferSelect)
   };
 }
 
+let pgvector1536Ensured = false;
+
+async function hasOrEnsurePgvector1536Column(createIfMissing: boolean): Promise<boolean> {
+  if (!(await hasPgvectorSupport())) return false;
+  if (pgvector1536Ensured) return true;
+  try {
+    const colRows = await pgSql<Array<{ exists_1536: boolean }>>`
+      SELECT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'project_embeddings'
+          AND column_name = 'neural_pgvec_1536'
+      ) AS exists_1536
+    `;
+    if (colRows[0]?.exists_1536) {
+      pgvector1536Ensured = true;
+      return true;
+    }
+    if (!createIfMissing) {
+      return false;
+    }
+    await pgSql`
+      ALTER TABLE "project_embeddings"
+      ADD COLUMN IF NOT EXISTS "neural_pgvec_1536" vector(1536)
+    `;
+    await pgSql`
+      CREATE INDEX IF NOT EXISTS "project_embeddings_neural_1536_hnsw_idx"
+      ON "project_embeddings"
+      USING hnsw ("neural_pgvec_1536" vector_cosine_ops)
+      WITH (m = 16, ef_construction = 64)
+      WHERE "neural_pgvec_1536" IS NOT NULL
+    `;
+    pgvector1536Ensured = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function syncTextPgvectorColumns(params: {
   projectId: string;
   textVector: readonly number[];
@@ -308,49 +353,38 @@ async function syncTextPgvectorColumns(params: {
   if (!(await hasPgvectorSupport())) return;
   const textLiteral = `[${params.textVector.join(",")}]`;
   const textDim = params.textVector.length;
+  const clipDim = params.clipTextVector?.length ?? 0;
+  const clipLiteral = params.clipTextVector ? `[${params.clipTextVector.join(",")}]` : null;
+
+  const vec256 = textDim === 256 ? textLiteral : null;
+  const vec384 = textDim === 384 ? textLiteral : null;
+  const vec768 = textDim === 768 ? textLiteral : null;
+  const vec1024 = textDim === 1024 ? textLiteral : null;
+  const clip512 = clipDim === 512 ? clipLiteral : null;
+  const clip768 = clipDim === 768 ? clipLiteral : null;
+
+  const has1536 = await hasOrEnsurePgvector1536Column(textDim === 1536);
 
   try {
-    if (textDim === 384) {
-      await pgSql`
-        UPDATE project_embeddings
-        SET neural_pgvec_384 = ${textLiteral}::vector
-        WHERE project_id = ${params.projectId}::uuid
-      `;
-    } else if (textDim === 768) {
-      await pgSql`
-        UPDATE project_embeddings
-        SET neural_pgvec_768 = ${textLiteral}::vector
-        WHERE project_id = ${params.projectId}::uuid
-      `;
-    } else if (textDim === 1024) {
-      await pgSql`
-        UPDATE project_embeddings
-        SET neural_pgvec_1024 = ${textLiteral}::vector
-        WHERE project_id = ${params.projectId}::uuid
-      `;
-    } else if (textDim === 256) {
-      await pgSql`
-        UPDATE project_embeddings
-        SET embedding_pgvec = ${textLiteral}::vector
-        WHERE project_id = ${params.projectId}::uuid
-      `;
-    }
+    await pgSql`
+      UPDATE project_embeddings
+      SET
+        embedding_pgvec = ${vec256}::vector,
+        neural_pgvec_384 = ${vec384}::vector,
+        neural_pgvec_768 = ${vec768}::vector,
+        neural_pgvec_1024 = ${vec1024}::vector,
+        clip_pgvec_512 = ${clip512}::vector,
+        clip_pgvec_768 = ${clip768}::vector
+      WHERE project_id = ${params.projectId}::uuid
+    `;
 
-    if (params.clipTextVector) {
-      const clipLiteral = `[${params.clipTextVector.join(",")}]`;
-      if (params.clipTextVector.length === 512) {
-        await pgSql`
-          UPDATE project_embeddings
-          SET clip_pgvec_512 = ${clipLiteral}::vector
-          WHERE project_id = ${params.projectId}::uuid
-        `;
-      } else if (params.clipTextVector.length === 768) {
-        await pgSql`
-          UPDATE project_embeddings
-          SET clip_pgvec_768 = ${clipLiteral}::vector
-          WHERE project_id = ${params.projectId}::uuid
-        `;
-      }
+    if (has1536) {
+      const vec1536 = textDim === 1536 ? textLiteral : null;
+      await pgSql`
+        UPDATE project_embeddings
+        SET neural_pgvec_1536 = ${vec1536}::vector
+        WHERE project_id = ${params.projectId}::uuid
+      `;
     }
   } catch {
     // Non-fatal if optional pgvector columns are absent
@@ -457,6 +491,7 @@ export async function upsertProjectEmbedding(
 function toDiscoveryCard(
   project: typeof projects.$inferSelect,
   creator?: typeof users.$inferSelect,
+  meta?: { coverMediaUrl: string | null; hasSandbox: boolean },
 ): DiscoveryProjectCard {
   return {
     id: project.id,
@@ -473,6 +508,10 @@ function toDiscoveryCard(
     activePatronsCount: project.activePatronsCount,
     totalRaisedUsdc: project.totalRaisedUsdc,
     githubCommits30d: project.githubCommits30d,
+    coverMediaUrl: meta?.coverMediaUrl ?? null,
+    hasSandbox: Boolean(
+      meta?.hasSandbox || (project.forkplayJson as { sandbox?: unknown } | null)?.sandbox,
+    ),
     ...(creator
       ? {
           creator: {
@@ -555,43 +594,22 @@ export async function semanticSearchProjects(params: {
   const clipQuery = await generateCrossModalTextEmbedding(q);
   const pgvectorActive = await hasPgvectorSupport();
 
+  const enginePattern = params.engine?.trim()
+    ? `%${escapeLikePattern(params.engine.trim())}%`
+    : null;
+  const languagePattern = params.language?.trim()
+    ? `%${escapeLikePattern(params.language.trim())}%`
+    : null;
+  const genrePattern = params.genre?.trim() ? `%${escapeLikePattern(params.genre.trim())}%` : null;
+
   const conditions = [eq(projects.discoveryStatus, "PUBLIC")];
-  if (params.engine) conditions.push(ilike(projects.engine, `%${params.engine.trim()}%`));
-  if (params.language) conditions.push(ilike(projects.language, `%${params.language.trim()}%`));
-  if (params.genre) conditions.push(ilike(projects.genre, `%${params.genre.trim()}%`));
+  if (enginePattern) conditions.push(ilike(projects.engine, enginePattern));
+  if (languagePattern) conditions.push(ilike(projects.language, languagePattern));
+  if (genrePattern) conditions.push(ilike(projects.genre, genrePattern));
 
-  const rows = await db
-    .select({
-      project: projects,
-      creator: users,
-      embedding: projectEmbeddings,
-      visual: projectVisualEmbeddings,
-    })
-    .from(projects)
-    .innerJoin(users, eq(projects.creatorId, users.id))
-    .leftJoin(projectEmbeddings, eq(projects.id, projectEmbeddings.projectId))
-    .leftJoin(projectVisualEmbeddings, eq(projects.id, projectVisualEmbeddings.projectId))
-    .where(and(...conditions))
-    .limit(500);
+  const anchoredCandidateIds = new Set<string>();
 
-  if (rows.length === 0) {
-    return {
-      query: q,
-      expandedConcepts: expanded.matchedConcepts.map((c) => c.id),
-      expandedTerms: expanded.expandedTerms,
-      provider: providerQuery.provider,
-      models: {
-        text: providerQuery.model,
-        vision: clipQuery?.model ?? "none",
-        textDim: providerQuery.dim,
-        visionDim: clipQuery?.dim ?? 0,
-      },
-      pgvectorActive,
-      results: [],
-    };
-  }
-
-  // Signal 2: PostgreSQL Bilingual Full-Text (EN + RU) & pg_trgm similarity
+  // Signal 2: PostgreSQL Bilingual Full-Text (EN + RU) & pg_trgm similarity (indexed candidate anchor)
   const orQuery = sanitizeWebsearchOrQuery([
     ...expanded.tsQueryTerms,
     ...expanded.normalizedQuery.split(/\s+/),
@@ -600,6 +618,7 @@ export async function semanticSearchProjects(params: {
 
   if (orQuery) {
     try {
+      const ftsTopK = Math.max(limit * 6, 120);
       const lexRows = await pgSql<
         Array<{
           project_id: string;
@@ -622,6 +641,15 @@ export async function semanticSearchProjects(params: {
         FROM project_embeddings pe
         JOIN projects p ON p.id = pe.project_id
         WHERE p.discovery_status = 'PUBLIC'
+          AND (${enginePattern}::text IS NULL OR p.engine ILIKE ${enginePattern} ESCAPE '\\')
+          AND (${languagePattern}::text IS NULL OR p.language ILIKE ${languagePattern} ESCAPE '\\')
+          AND (${genrePattern}::text IS NULL OR p.genre ILIKE ${genrePattern} ESCAPE '\\')
+        ORDER BY (
+          ts_rank_cd(to_tsvector('english', pe.search_text), websearch_to_tsquery('english', ${orQuery})) +
+          ts_rank_cd(to_tsvector('russian', pe.search_text), websearch_to_tsquery('russian', ${orQuery})) +
+          similarity(pe.search_text, ${expanded.normalizedQuery})
+        ) DESC
+        LIMIT ${ftsTopK}
       `;
 
       let maxFts = 0;
@@ -636,54 +664,199 @@ export async function semanticSearchProjects(params: {
         const trgm = Math.max(0, Math.min(1, Number(lr.trgm_sim ?? 0) * 2.2));
         const combinedLex = Math.min(1, 0.72 * normFts + 0.28 * trgm);
         lexicalByProjectId.set(lr.project_id, Number(combinedLex.toFixed(6)));
+        if (combinedLex > 0) {
+          anchoredCandidateIds.add(lr.project_id);
+        }
       }
     } catch {
       // Fallback safely if FTS query cannot be parsed
     }
   }
 
-  // Optional pgvector HNSW pre-scored dense similarities
+  // Optional pgvector HNSW pre-scored dense similarities (model + dim filtered, anchored before join)
   const pgvecDenseByProjectId = new Map<string, number>();
   if (pgvectorActive && providerQuery.provider !== "hybrid-local") {
     try {
       const vecLiteral = `[${providerQuery.vector.join(",")}]`;
       const dim = providerQuery.dim;
-      const topK = Math.max(limit * 4, 60);
+      const topK = Math.max(limit * 6, 120);
+      const has1536 = dim === 1536 ? await hasOrEnsurePgvector1536Column(false) : false;
       const vecRows =
-        dim === 1024
+        dim === 1536 && has1536
           ? await pgSql<Array<{ project_id: string; sim: number }>>`
-              SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_1024 <=> ${vecLiteral}::vector))) AS sim
+              SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_1536 <=> ${vecLiteral}::vector))) AS sim
               FROM project_embeddings pe
               JOIN projects p ON p.id = pe.project_id
-              WHERE p.discovery_status = 'PUBLIC' AND pe.neural_pgvec_1024 IS NOT NULL
-              ORDER BY pe.neural_pgvec_1024 <=> ${vecLiteral}::vector ASC
+              WHERE p.discovery_status = 'PUBLIC'
+                AND pe.embedding_model = ${providerQuery.model}
+                AND pe.embedding_dim = ${providerQuery.dim}
+                AND pe.neural_pgvec_1536 IS NOT NULL
+                AND (${enginePattern}::text IS NULL OR p.engine ILIKE ${enginePattern} ESCAPE '\\')
+                AND (${languagePattern}::text IS NULL OR p.language ILIKE ${languagePattern} ESCAPE '\\')
+                AND (${genrePattern}::text IS NULL OR p.genre ILIKE ${genrePattern} ESCAPE '\\')
+              ORDER BY pe.neural_pgvec_1536 <=> ${vecLiteral}::vector ASC
               LIMIT ${topK}
             `
-          : dim === 768
+          : dim === 1024
             ? await pgSql<Array<{ project_id: string; sim: number }>>`
-                SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_768 <=> ${vecLiteral}::vector))) AS sim
+                SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_1024 <=> ${vecLiteral}::vector))) AS sim
                 FROM project_embeddings pe
                 JOIN projects p ON p.id = pe.project_id
-                WHERE p.discovery_status = 'PUBLIC' AND pe.neural_pgvec_768 IS NOT NULL
-                ORDER BY pe.neural_pgvec_768 <=> ${vecLiteral}::vector ASC
+                WHERE p.discovery_status = 'PUBLIC'
+                  AND pe.embedding_model = ${providerQuery.model}
+                  AND pe.embedding_dim = ${providerQuery.dim}
+                  AND pe.neural_pgvec_1024 IS NOT NULL
+                  AND (${enginePattern}::text IS NULL OR p.engine ILIKE ${enginePattern} ESCAPE '\\')
+                  AND (${languagePattern}::text IS NULL OR p.language ILIKE ${languagePattern} ESCAPE '\\')
+                  AND (${genrePattern}::text IS NULL OR p.genre ILIKE ${genrePattern} ESCAPE '\\')
+                ORDER BY pe.neural_pgvec_1024 <=> ${vecLiteral}::vector ASC
                 LIMIT ${topK}
               `
-            : dim === 384
+            : dim === 768
               ? await pgSql<Array<{ project_id: string; sim: number }>>`
-                  SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_384 <=> ${vecLiteral}::vector))) AS sim
+                  SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_768 <=> ${vecLiteral}::vector))) AS sim
                   FROM project_embeddings pe
                   JOIN projects p ON p.id = pe.project_id
-                  WHERE p.discovery_status = 'PUBLIC' AND pe.neural_pgvec_384 IS NOT NULL
-                  ORDER BY pe.neural_pgvec_384 <=> ${vecLiteral}::vector ASC
+                  WHERE p.discovery_status = 'PUBLIC'
+                    AND pe.embedding_model = ${providerQuery.model}
+                    AND pe.embedding_dim = ${providerQuery.dim}
+                    AND pe.neural_pgvec_768 IS NOT NULL
+                    AND (${enginePattern}::text IS NULL OR p.engine ILIKE ${enginePattern} ESCAPE '\\')
+                    AND (${languagePattern}::text IS NULL OR p.language ILIKE ${languagePattern} ESCAPE '\\')
+                    AND (${genrePattern}::text IS NULL OR p.genre ILIKE ${genrePattern} ESCAPE '\\')
+                  ORDER BY pe.neural_pgvec_768 <=> ${vecLiteral}::vector ASC
                   LIMIT ${topK}
                 `
-              : [];
+              : dim === 384
+                ? await pgSql<Array<{ project_id: string; sim: number }>>`
+                    SELECT pe.project_id, GREATEST(0, LEAST(1, 1 - (pe.neural_pgvec_384 <=> ${vecLiteral}::vector))) AS sim
+                    FROM project_embeddings pe
+                    JOIN projects p ON p.id = pe.project_id
+                    WHERE p.discovery_status = 'PUBLIC'
+                      AND pe.embedding_model = ${providerQuery.model}
+                      AND pe.embedding_dim = ${providerQuery.dim}
+                      AND pe.neural_pgvec_384 IS NOT NULL
+                      AND (${enginePattern}::text IS NULL OR p.engine ILIKE ${enginePattern} ESCAPE '\\')
+                      AND (${languagePattern}::text IS NULL OR p.language ILIKE ${languagePattern} ESCAPE '\\')
+                      AND (${genrePattern}::text IS NULL OR p.genre ILIKE ${genrePattern} ESCAPE '\\')
+                    ORDER BY pe.neural_pgvec_384 <=> ${vecLiteral}::vector ASC
+                    LIMIT ${topK}
+                  `
+                : [];
       for (const vr of vecRows) {
         pgvecDenseByProjectId.set(vr.project_id, Number(vr.sim));
+        anchoredCandidateIds.add(vr.project_id);
       }
     } catch {
       // Fallback to in-process cosine similarity
     }
+  }
+
+  // Optional cross-modal HNSW pre-fetch when clipQuery + pgvector are active
+  if (pgvectorActive && clipQuery) {
+    try {
+      const clipLiteral = `[${clipQuery.vector.join(",")}]`;
+      const topK = Math.max(limit * 4, 80);
+      const clipRows =
+        clipQuery.dim === 768
+          ? await pgSql<Array<{ project_id: string }>>`
+              SELECT pve.project_id
+              FROM project_visual_embeddings pve
+              JOIN projects p ON p.id = pve.project_id
+              WHERE p.discovery_status = 'PUBLIC'
+                AND pve.embedding_model = ${clipQuery.model}
+                AND pve.embedding_dim = ${clipQuery.dim}
+                AND pve.clip_pgvec_768 IS NOT NULL
+              ORDER BY pve.clip_pgvec_768 <=> ${clipLiteral}::vector ASC
+              LIMIT ${topK}
+            `
+          : clipQuery.dim === 512
+            ? await pgSql<Array<{ project_id: string }>>`
+                SELECT pve.project_id
+                FROM project_visual_embeddings pve
+                JOIN projects p ON p.id = pve.project_id
+                WHERE p.discovery_status = 'PUBLIC'
+                  AND pve.embedding_model = ${clipQuery.model}
+                  AND pve.embedding_dim = ${clipQuery.dim}
+                  AND pve.clip_pgvec_512 IS NOT NULL
+                ORDER BY pve.clip_pgvec_512 <=> ${clipLiteral}::vector ASC
+                LIMIT ${topK}
+              `
+            : [];
+      for (const cr of clipRows) {
+        anchoredCandidateIds.add(cr.project_id);
+      }
+    } catch {
+      // Fallback safely
+    }
+  }
+
+  if (expanded.anchorHint) {
+    const hintPattern = `%${escapeLikePattern(expanded.anchorHint.trim())}%`;
+    const anchorMatches = await db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(and(...conditions, ilike(projects.slug, hintPattern)))
+      .limit(10);
+    for (const am of anchorMatches) {
+      anchoredCandidateIds.add(am.id);
+    }
+  }
+
+  // Supplement with deterministic top-discovery projects so hybrid-local or non-pgvector catalogs
+  // still have full dense coverage without unordered .limit(500) truncation
+  const useAnchoredOnly =
+    pgvectorActive &&
+    providerQuery.provider !== "hybrid-local" &&
+    anchoredCandidateIds.size >= limit;
+  if (!useAnchoredOnly) {
+    const topPublic = await db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(and(...conditions))
+      .orderBy(desc(projects.discoveryScore), desc(projects.updatedAt))
+      .limit(
+        pgvectorActive && providerQuery.provider !== "hybrid-local"
+          ? Math.max(limit * 4, 80)
+          : 2000,
+      );
+    for (const tp of topPublic) {
+      anchoredCandidateIds.add(tp.id);
+    }
+  }
+
+  const candidateIdList = Array.from(anchoredCandidateIds);
+  const rows =
+    candidateIdList.length > 0
+      ? await db
+          .select({
+            project: projects,
+            creator: users,
+            embedding: projectEmbeddings,
+            visual: projectVisualEmbeddings,
+          })
+          .from(projects)
+          .innerJoin(users, eq(projects.creatorId, users.id))
+          .leftJoin(projectEmbeddings, eq(projects.id, projectEmbeddings.projectId))
+          .leftJoin(projectVisualEmbeddings, eq(projects.id, projectVisualEmbeddings.projectId))
+          .where(and(...conditions, inArray(projects.id, candidateIdList)))
+      : [];
+
+  if (rows.length === 0) {
+    return {
+      query: q,
+      expandedConcepts: expanded.matchedConcepts.map((c) => c.id),
+      expandedTerms: expanded.expandedTerms,
+      provider: providerQuery.provider,
+      models: {
+        text: providerQuery.model,
+        vision: clipQuery?.model ?? "none",
+        textDim: providerQuery.dim,
+        visionDim: clipQuery?.dim ?? 0,
+      },
+      pgvectorActive,
+      results: [],
+    };
   }
 
   // Optional "like <title/slug>" anchor hint resolution
@@ -709,6 +882,7 @@ export async function semanticSearchProjects(params: {
   }
 
   const maxDiscovery = Math.max(1, ...rows.map((r) => Math.max(0, r.project.discoveryScore)));
+  const cardMetaMap = await loadProjectCardMetaMap(rows.map((r) => r.project.id));
   const crossModalByProjectId = new Map<string, number>();
 
   const candidates = rows.map((row) => {
@@ -790,7 +964,7 @@ export async function semanticSearchProjects(params: {
       conceptScore: overlapScore,
       qualityPrior,
       payload: {
-        card: toDiscoveryCard(row.project, row.creator),
+        card: toDiscoveryCard(row.project, row.creator, cardMetaMap.get(row.project.id)),
       },
     };
   });
@@ -931,22 +1105,6 @@ export async function findSimilarProjects(params: {
   const anchorLocal = computeLocalEmbedding(extractEmbeddingInputFromProject(anchor));
   const anchorFacets = anchorEmbRow?.facetsJson ?? anchorLocal.facets;
 
-  const otherRows = await db
-    .select({
-      project: projects,
-      creator: users,
-      embedding: projectEmbeddings,
-    })
-    .from(projects)
-    .innerJoin(users, eq(projects.creatorId, users.id))
-    .leftJoin(projectEmbeddings, eq(projects.id, projectEmbeddings.projectId))
-    .where(and(eq(projects.discoveryStatus, "PUBLIC"), ne(projects.id, anchor.id)))
-    .limit(500);
-
-  if (otherRows.length === 0) {
-    return { anchorSlug: anchor.slug, results: [] };
-  }
-
   const allEdges = await db
     .select({
       parentProjectId: forkEdges.parentProjectId,
@@ -954,7 +1112,104 @@ export async function findSimilarProjects(params: {
     })
     .from(forkEdges);
 
+  const similarAnchorIds = new Set<string>();
+  for (const e of allEdges) {
+    if (e.parentProjectId === anchor.id) similarAnchorIds.add(e.childProjectId);
+    if (e.childProjectId === anchor.id) similarAnchorIds.add(e.parentProjectId);
+  }
+
+  const pgvectorActive = await hasPgvectorSupport();
+  if (pgvectorActive && anchorEmbRow && anchorEmbRow.embeddingVector.length > 0) {
+    try {
+      const vecLiteral = `[${anchorEmbRow.embeddingVector.join(",")}]`;
+      const dim = anchorEmbRow.embeddingDim;
+      const topK = Math.max(limit * 4, 80);
+      const vecRows =
+        dim === 1024
+          ? await pgSql<Array<{ project_id: string }>>`
+              SELECT pe.project_id
+              FROM project_embeddings pe
+              JOIN projects p ON p.id = pe.project_id
+              WHERE p.discovery_status = 'PUBLIC'
+                AND p.id <> ${anchor.id}::uuid
+                AND pe.embedding_model = ${anchorEmbRow.embeddingModel}
+                AND pe.embedding_dim = ${anchorEmbRow.embeddingDim}
+                AND pe.neural_pgvec_1024 IS NOT NULL
+              ORDER BY pe.neural_pgvec_1024 <=> ${vecLiteral}::vector ASC
+              LIMIT ${topK}
+            `
+          : dim === 768
+            ? await pgSql<Array<{ project_id: string }>>`
+                SELECT pe.project_id
+                FROM project_embeddings pe
+                JOIN projects p ON p.id = pe.project_id
+                WHERE p.discovery_status = 'PUBLIC'
+                  AND p.id <> ${anchor.id}::uuid
+                  AND pe.embedding_model = ${anchorEmbRow.embeddingModel}
+                  AND pe.embedding_dim = ${anchorEmbRow.embeddingDim}
+                  AND pe.neural_pgvec_768 IS NOT NULL
+                ORDER BY pe.neural_pgvec_768 <=> ${vecLiteral}::vector ASC
+                LIMIT ${topK}
+              `
+            : dim === 384
+              ? await pgSql<Array<{ project_id: string }>>`
+                  SELECT pe.project_id
+                  FROM project_embeddings pe
+                  JOIN projects p ON p.id = pe.project_id
+                  WHERE p.discovery_status = 'PUBLIC'
+                    AND p.id <> ${anchor.id}::uuid
+                    AND pe.embedding_model = ${anchorEmbRow.embeddingModel}
+                    AND pe.embedding_dim = ${anchorEmbRow.embeddingDim}
+                    AND pe.neural_pgvec_384 IS NOT NULL
+                  ORDER BY pe.neural_pgvec_384 <=> ${vecLiteral}::vector ASC
+                  LIMIT ${topK}
+                `
+              : [];
+      for (const vr of vecRows) {
+        similarAnchorIds.add(vr.project_id);
+      }
+    } catch {
+      // Fallback cleanly
+    }
+  }
+
+  const topSimilarSupplement = await db
+    .select({ id: projects.id })
+    .from(projects)
+    .where(and(eq(projects.discoveryStatus, "PUBLIC"), ne(projects.id, anchor.id)))
+    .orderBy(desc(projects.discoveryScore), desc(projects.updatedAt))
+    .limit(Math.max(limit * 8, 200));
+  for (const row of topSimilarSupplement) {
+    similarAnchorIds.add(row.id);
+  }
+
+  const similarCandidateList = Array.from(similarAnchorIds);
+  const otherRows =
+    similarCandidateList.length > 0
+      ? await db
+          .select({
+            project: projects,
+            creator: users,
+            embedding: projectEmbeddings,
+          })
+          .from(projects)
+          .innerJoin(users, eq(projects.creatorId, users.id))
+          .leftJoin(projectEmbeddings, eq(projects.id, projectEmbeddings.projectId))
+          .where(
+            and(
+              eq(projects.discoveryStatus, "PUBLIC"),
+              ne(projects.id, anchor.id),
+              inArray(projects.id, similarCandidateList),
+            ),
+          )
+      : [];
+
+  if (otherRows.length === 0) {
+    return { anchorSlug: anchor.slug, results: [] };
+  }
+
   const maxDiscovery = Math.max(1, ...otherRows.map((r) => Math.max(0, r.project.discoveryScore)));
+  const cardMetaMap = await loadProjectCardMetaMap(otherRows.map((r) => r.project.id));
 
   const candidates = otherRows.map((row) => {
     const candLocal = computeLocalEmbedding(extractEmbeddingInputFromProject(row.project));
@@ -1004,7 +1259,7 @@ export async function findSimilarProjects(params: {
       conceptScore: overlapScore,
       qualityPrior,
       payload: {
-        card: toDiscoveryCard(row.project, row.creator),
+        card: toDiscoveryCard(row.project, row.creator, cardMetaMap.get(row.project.id)),
         lineageRelation,
       },
     };

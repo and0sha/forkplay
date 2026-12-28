@@ -64,6 +64,13 @@
       "when": 1798783600000,
       "tag": "0008_wave2_security",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798870000000,
+      "tag": "0009_wave3_security",
+      "breakpoints": true
     }
   ]
 }

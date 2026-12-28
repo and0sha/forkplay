@@ -79,17 +79,64 @@ describe("SSRF & Link-Safety Validator", () => {
     expect(isPrivateOrReservedIp("8.8.8.8")).toBe(false);
   });
 
-  it("assigns TRUSTED_OFFICIAL to allowlisted hosts, warns on upload mirrors, and prevents lookalike domains", () => {
+  it("grants TRUSTED_OFFICIAL only to verified GitHub repositories and downgrades unverified github.com/itch.io URLs", () => {
     for (const host of TRUSTED_ASSET_HOSTS) {
       expect(isTrustedHost(host)).toBe(true);
-      const res = validateAssetUrl(`https://${host}/org/game-v1.0.tar.gz`, {
+      // Without verifiedRepo, even allowlisted hosts MUST NOT receive TRUSTED_OFFICIAL
+      const unverified = validateAssetUrl(
+        `https://${host}/org/repo/releases/download/v1/game.tar.gz`,
+        {
+          kind: "BUILD_BINARY",
+          sha256: VALID_SHA256,
+        },
+      );
+      expect(unverified.safe).toBe(true);
+      expect(unverified.trustTier).toBe("UNVERIFIED_WARNING");
+      expect(unverified.isTrustedHost).toBe(false);
+      expect(unverified.warnings.length).toBeGreaterThan(0);
+    }
+
+    // Verified matching GitHub repo grants TRUSTED_OFFICIAL
+    const verifiedGithub = validateAssetUrl(
+      "https://github.com/Org/My-Game/releases/download/v1.0/game.tar.gz",
+      {
         kind: "BUILD_BINARY",
         sha256: VALID_SHA256,
+        verifiedRepo: { owner: "org", repo: "my-game" },
+      },
+    );
+    expect(verifiedGithub.safe).toBe(true);
+    expect(verifiedGithub.trustTier).toBe("TRUSTED_OFFICIAL");
+    expect(verifiedGithub.isTrustedHost).toBe(true);
+    expect(verifiedGithub.warnings).toEqual([]);
+
+    // Mismatched owner/repo on github.com MUST NOT receive TRUSTED_OFFICIAL
+    for (const mismatchedUrl of [
+      "https://github.com/attacker/my-game/releases/download/v1.0/game.tar.gz",
+      "https://github.com/org/other-game/releases/download/v1.0/game.tar.gz",
+      "https://github.com/org/my-game-evil/releases/download/v1.0/game.tar.gz",
+      "https://gist.github.com/org/my-game/raw/game.tar.gz",
+    ]) {
+      const mismatched = validateAssetUrl(mismatchedUrl, {
+        kind: "BUILD_BINARY",
+        sha256: VALID_SHA256,
+        verifiedRepo: { owner: "org", repo: "my-game" },
       });
-      expect(res.safe).toBe(true);
-      expect(res.trustTier).toBe("TRUSTED_OFFICIAL");
-      expect(res.warnings).toEqual([]);
+      expect(mismatched.safe).toBe(true);
+      expect(mismatched.trustTier).toBe("UNVERIFIED_WARNING");
+      expect(mismatched.isTrustedHost).toBe(false);
     }
+
+    // itch.io is NOT trusted and MUST NEVER receive TRUSTED_OFFICIAL
+    expect(isTrustedHost("itch.io")).toBe(false);
+    const itchRes = validateAssetUrl("https://indie-dev.itch.io/game-v1.0.tar.gz", {
+      kind: "BUILD_BINARY",
+      sha256: VALID_SHA256,
+      verifiedRepo: { owner: "org", repo: "my-game" },
+    });
+    expect(itchRes.safe).toBe(true);
+    expect(itchRes.trustTier).toBe("UNVERIFIED_WARNING");
+    expect(itchRes.isTrustedHost).toBe(false);
 
     for (const unverifiedMirror of [
       "drive.google.com",
@@ -116,8 +163,18 @@ describe("SSRF & Link-Safety Validator", () => {
     expect(lookalike.warnings.length).toBeGreaterThan(0);
   });
 
-  it("blocks all dangerous executable suffixes on untrusted hosts (path and query params) and warns on trusted hosts", () => {
-    for (const ext of DANGEROUS_EXECUTABLE_EXTENSIONS) {
+  it("blocks dangerous executable suffixes (including .com/.pif/.wsf/.vbe/.cpl/.reg/.jse/.jar and trailing dots/spaces) on unverified hosts and warns on verified GitHub repos", () => {
+    for (const ext of [
+      ...DANGEROUS_EXECUTABLE_EXTENSIONS,
+      ".com",
+      ".pif",
+      ".wsf",
+      ".vbe",
+      ".cpl",
+      ".reg",
+      ".jse",
+      ".jar",
+    ]) {
       const untrusted = validateAssetUrl(`https://cdn.random-host.example/build${ext}`, {
         kind: "BUILD_BINARY",
         sha256: VALID_SHA256,
@@ -134,16 +191,52 @@ describe("SSRF & Link-Safety Validator", () => {
       expect(viaQuery.trustTier).toBe("BLOCKED");
       expect(viaQuery.dangerousExtension).toBe(ext);
 
-      const trusted = validateAssetUrl(
+      // Unverified github.com / itch.io executables are also BLOCKED
+      const unverifiedGithub = validateAssetUrl(
+        `https://github.com/attacker/malware/releases/download/v1/build${ext}`,
+        {
+          kind: "BUILD_BINARY",
+          sha256: VALID_SHA256,
+          verifiedRepo: { owner: "org", repo: "repo" },
+        },
+      );
+      expect(unverifiedGithub.safe).toBe(false);
+      expect(unverifiedGithub.trustTier).toBe("BLOCKED");
+
+      // Verified project GitHub repository warns rather than blocking
+      const verified = validateAssetUrl(
         `https://github.com/org/repo/releases/download/v1/build${ext}`,
         {
           kind: "BUILD_BINARY",
           sha256: VALID_SHA256,
+          verifiedRepo: { owner: "org", repo: "repo" },
         },
       );
-      expect(trusted.safe).toBe(true);
-      expect(trusted.trustTier).toBe("UNVERIFIED_WARNING");
-      expect(trusted.warnings.length).toBeGreaterThan(0);
+      expect(verified.safe).toBe(true);
+      expect(verified.trustTier).toBe("UNVERIFIED_WARNING");
+      expect(verified.warnings.length).toBeGreaterThan(0);
+    }
+
+    // Trailing dot / space bypass vectors (MED-19)
+    for (const bypassUrl of [
+      "https://cdn.random-host.example/payload.exe.",
+      "https://cdn.random-host.example/payload.exe..",
+      "https://cdn.random-host.example/payload.exe%20",
+      "https://cdn.random-host.example/payload.exe.%20/",
+      "https://cdn.random-host.example/dl?filename=payload.pif.",
+      "https://cdn.random-host.example/dl?filename=payload.wsf%20",
+      "https://cdn.random-host.example/blob?response-content-disposition=attachment%3B%20filename%3D%22payload.exe.%20%22",
+      "https://attacker.itch.io/payload.exe.",
+    ]) {
+      const res = validateAssetUrl(bypassUrl, {
+        kind: "BUILD_BINARY",
+        sha256: VALID_SHA256,
+      });
+      expect(res.safe, `Expected trailing dot/space executable to be blocked: ${bypassUrl}`).toBe(
+        false,
+      );
+      expect(res.trustTier).toBe("BLOCKED");
+      expect(res.dangerousExtension).not.toBeNull();
     }
 
     const viaDisposition = validateAssetUrl(
