@@ -117,16 +117,25 @@ function formatMmSs(totalSeconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
-function resolveSandboxLaunchUrl(launchUrl: string): string {
+function normalizeOriginOrEmpty(raw?: string | null): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return "";
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
+function resolveSandboxLaunchUrl(launchUrl: string, healthSandboxUrl?: string): string {
   const trimmed = launchUrl.trim();
   if (!trimmed.startsWith("/api/sandbox/")) {
     return trimmed;
   }
-  const configuredOrigin = (
-    process.env.NEXT_PUBLIC_SANDBOX_URL?.trim() ||
-    process.env.NEXT_PUBLIC_API_URL?.trim() ||
-    ""
-  ).replace(/\/+$/, "");
+  const configuredOrigin =
+    normalizeOriginOrEmpty(process.env.NEXT_PUBLIC_SANDBOX_URL) ||
+    normalizeOriginOrEmpty(healthSandboxUrl) ||
+    normalizeOriginOrEmpty(process.env.NEXT_PUBLIC_API_URL);
   if (configuredOrigin) {
     return `${configuredOrigin}${trimmed}`;
   }
@@ -254,6 +263,10 @@ export function PlaySandboxModal({
   const [verifiedSeconds, setVerifiedSeconds] = useState(0);
   const [sdkNotice, setSdkNotice] = useState<string | null>(null);
   const [useP2pWebRtc, setUseP2pWebRtc] = useState(false);
+  const [healthSandboxUrl, setHealthSandboxUrl] = useState("");
+  const [healthResolved, setHealthResolved] = useState(() =>
+    Boolean(process.env.NEXT_PUBLIC_SANDBOX_URL?.trim()),
+  );
   const [pendingConsent, setPendingConsent] = useState<PendingMultiplayerConsent | null>(null);
   const [activeRoomBanner, setActiveRoomBanner] = useState<{
     roomCode: string;
@@ -277,6 +290,32 @@ export function PlaySandboxModal({
   const onAchievementUnlockedRef = useRef(onAchievementUnlocked);
   const onCloudSaveUpdatedRef = useRef(onCloudSaveUpdated);
   const onMultiplayerUpdatedRef = useRef(onMultiplayerUpdated);
+
+  useEffect(() => {
+    if (process.env.NEXT_PUBLIC_SANDBOX_URL?.trim()) {
+      setHealthResolved(true);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .health()
+      .then((h) => {
+        if (cancelled) return;
+        const url = h.features?.sandboxPublicUrl?.trim();
+        if (url) {
+          setHealthSandboxUrl(url);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) {
+          setHealthResolved(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     elapsedSecondsRef.current = elapsedSeconds;
@@ -464,6 +503,42 @@ export function PlaySandboxModal({
     [postToIframe],
   );
 
+  const sendRtcOfferToPeer = useCallback(
+    async (mp: HostMultiplayerState, remotePeerId: string) => {
+      if (
+        mpStateRef.current !== mp ||
+        mp.mode === "WS_RELAY" ||
+        !useP2pWebRtcRef.current ||
+        !mp.ws ||
+        mp.ws.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+      const pc = getOrCreatePeerConnection(mp, remotePeerId, true);
+      if (!pc) return;
+      try {
+        const offer = await pc.createOffer();
+        if (mpStateRef.current !== mp) {
+          pc.close();
+          return;
+        }
+        await pc.setLocalDescription(offer);
+        if (mpStateRef.current === mp && mp.ws && mp.ws.readyState === WebSocket.OPEN) {
+          mp.ws.send(
+            JSON.stringify({
+              type: "RTC_OFFER",
+              targetPeerId: remotePeerId,
+              payload: offer,
+            }),
+          );
+        }
+      } catch {
+        // Non-fatal: WS relay fallback remains active
+      }
+    },
+    [getOrCreatePeerConnection],
+  );
+
   const connectMultiplayerSession = useCallback(
     async (res: CreateOrJoinRoomResponse) => {
       await teardownMultiplayerSession(false);
@@ -514,35 +589,10 @@ export function PlaySandboxModal({
       };
 
       const initiateRtcOfferIfNeeded = async (remotePeerId: string) => {
-        if (
-          mpStateRef.current !== mp ||
-          mp.mode === "WS_RELAY" ||
-          !useP2pWebRtcRef.current ||
-          mp.peerId >= remotePeerId
-        ) {
+        if (mp.peerId >= remotePeerId) {
           return;
         }
-        const pc = getOrCreatePeerConnection(mp, remotePeerId, true);
-        if (!pc) return;
-        try {
-          const offer = await pc.createOffer();
-          if (mpStateRef.current !== mp) {
-            pc.close();
-            return;
-          }
-          await pc.setLocalDescription(offer);
-          if (mpStateRef.current === mp && mp.ws && mp.ws.readyState === WebSocket.OPEN) {
-            mp.ws.send(
-              JSON.stringify({
-                type: "RTC_OFFER",
-                targetPeerId: remotePeerId,
-                payload: offer,
-              }),
-            );
-          }
-        } catch {
-          // Non-fatal: WS relay fallback remains active
-        }
+        await sendRtcOfferToPeer(mp, remotePeerId);
       };
 
       ws.onmessage = (evt) => {
@@ -720,7 +770,7 @@ export function PlaySandboxModal({
         }
       };
     },
-    [getOrCreatePeerConnection, postToIframe, teardownMultiplayerSession],
+    [getOrCreatePeerConnection, postToIframe, sendRtcOfferToPeer, teardownMultiplayerSession],
   );
 
   useEffect(() => {
@@ -977,19 +1027,17 @@ export function PlaySandboxModal({
           const body = JoinRoomRequestSchema.parse({
             password: rawParams.password,
             peerDisplayName: rawParams.peerDisplayName,
+            expectedProjectSlug: projectSlug,
           });
           const hostInitiated = hostInitiatedRoomsRef.current.has(roomCode);
           if (!hostInitiated) {
-            const lineageRooms = await api.listMultiplayerRooms(projectSlug, true);
-            const matchedRoom = lineageRooms.find((r) => r.roomCode.toUpperCase() === roomCode);
-            if (!matchedRoom) {
-              throw new Error("Room does not belong to this project or its verified lineage");
-            }
+            const publicRooms = await api.listMultiplayerRooms(projectSlug, true).catch(() => []);
+            const matchedRoom = publicRooms.find((r) => r.roomCode.toUpperCase() === roomCode);
             const allowed = await requestMultiplayerConsent({
               action: "join",
               roomCode,
-              roomName: matchedRoom.name,
-              mode: matchedRoom.mode,
+              roomName: matchedRoom?.name ?? roomCode,
+              mode: matchedRoom?.mode ?? "HYBRID",
             });
             if (!allowed || epoch !== iframeEpochRef.current) {
               throw new Error("Multiplayer room connection denied by user");
@@ -1237,6 +1285,13 @@ export function PlaySandboxModal({
         } else {
           mp.mode = mp.serverMode;
           mp.iceServers = mp.serverIceServers;
+          if (mp.mode !== "WS_RELAY") {
+            for (const peer of mp.peers) {
+              if (peer.peerId !== mp.peerId && !mp.rtcPeers.has(peer.peerId)) {
+                void sendRtcOfferToPeer(mp, peer.peerId);
+              }
+            }
+          }
         }
         setActiveRoomBanner({
           roomCode: mp.roomCode,
@@ -1284,10 +1339,11 @@ export function PlaySandboxModal({
   }
 
   const sandboxAttr = allowPointerLock ? "allow-scripts allow-pointer-lock" : "allow-scripts";
-  const resolvedLaunchUrl = resolveSandboxLaunchUrl(launchUrl);
-  const iframeSrc = open
-    ? `${resolvedLaunchUrl}${resolvedLaunchUrl.includes("?") ? "&" : "?"}v=${reloadNonce}`
-    : "about:blank";
+  const resolvedLaunchUrl = resolveSandboxLaunchUrl(launchUrl, healthSandboxUrl);
+  const iframeSrc =
+    open && healthResolved
+      ? `${resolvedLaunchUrl}${resolvedLaunchUrl.includes("?") ? "&" : "?"}v=${reloadNonce}`
+      : "about:blank";
 
   useEffect(() => {
     iframeBootedRef.current = false;

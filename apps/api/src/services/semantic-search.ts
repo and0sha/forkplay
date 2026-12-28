@@ -24,7 +24,6 @@ import {
 import { env } from "../config/env.js";
 import {
   db,
-  forkEdges,
   projectEmbeddings,
   projects,
   projectVisualEmbeddings,
@@ -305,11 +304,12 @@ function extractEmbeddingInputFromProject(project: typeof projects.$inferSelect)
   };
 }
 
-let pgvector1536Ensured = false;
+let pgvector1536Checked = false;
+let pgvector1536Exists = false;
 
-async function hasOrEnsurePgvector1536Column(createIfMissing: boolean): Promise<boolean> {
+async function hasOrEnsurePgvector1536Column(): Promise<boolean> {
   if (!(await hasPgvectorSupport())) return false;
-  if (pgvector1536Ensured) return true;
+  if (pgvector1536Checked && pgvector1536Exists) return true;
   try {
     const colRows = await pgSql<Array<{ exists_1536: boolean }>>`
       SELECT EXISTS (
@@ -320,26 +320,9 @@ async function hasOrEnsurePgvector1536Column(createIfMissing: boolean): Promise<
           AND column_name = 'neural_pgvec_1536'
       ) AS exists_1536
     `;
-    if (colRows[0]?.exists_1536) {
-      pgvector1536Ensured = true;
-      return true;
-    }
-    if (!createIfMissing) {
-      return false;
-    }
-    await pgSql`
-      ALTER TABLE "project_embeddings"
-      ADD COLUMN IF NOT EXISTS "neural_pgvec_1536" vector(1536)
-    `;
-    await pgSql`
-      CREATE INDEX IF NOT EXISTS "project_embeddings_neural_1536_hnsw_idx"
-      ON "project_embeddings"
-      USING hnsw ("neural_pgvec_1536" vector_cosine_ops)
-      WITH (m = 16, ef_construction = 64)
-      WHERE "neural_pgvec_1536" IS NOT NULL
-    `;
-    pgvector1536Ensured = true;
-    return true;
+    pgvector1536Exists = Boolean(colRows[0]?.exists_1536);
+    pgvector1536Checked = true;
+    return pgvector1536Exists;
   } catch {
     return false;
   }
@@ -363,7 +346,7 @@ async function syncTextPgvectorColumns(params: {
   const clip512 = clipDim === 512 ? clipLiteral : null;
   const clip768 = clipDim === 768 ? clipLiteral : null;
 
-  const has1536 = await hasOrEnsurePgvector1536Column(textDim === 1536);
+  const has1536 = await hasOrEnsurePgvector1536Column();
 
   try {
     await pgSql`
@@ -680,7 +663,7 @@ export async function semanticSearchProjects(params: {
       const vecLiteral = `[${providerQuery.vector.join(",")}]`;
       const dim = providerQuery.dim;
       const topK = Math.max(limit * 6, 120);
-      const has1536 = dim === 1536 ? await hasOrEnsurePgvector1536Column(false) : false;
+      const has1536 = dim === 1536 ? await hasOrEnsurePgvector1536Column() : false;
       const vecRows =
         dim === 1536 && has1536
           ? await pgSql<Array<{ project_id: string; sim: number }>>`
@@ -767,6 +750,9 @@ export async function semanticSearchProjects(params: {
                 AND pve.embedding_model = ${clipQuery.model}
                 AND pve.embedding_dim = ${clipQuery.dim}
                 AND pve.clip_pgvec_768 IS NOT NULL
+                AND (${enginePattern}::text IS NULL OR p.engine ILIKE ${enginePattern} ESCAPE '\\')
+                AND (${languagePattern}::text IS NULL OR p.language ILIKE ${languagePattern} ESCAPE '\\')
+                AND (${genrePattern}::text IS NULL OR p.genre ILIKE ${genrePattern} ESCAPE '\\')
               ORDER BY pve.clip_pgvec_768 <=> ${clipLiteral}::vector ASC
               LIMIT ${topK}
             `
@@ -779,6 +765,9 @@ export async function semanticSearchProjects(params: {
                   AND pve.embedding_model = ${clipQuery.model}
                   AND pve.embedding_dim = ${clipQuery.dim}
                   AND pve.clip_pgvec_512 IS NOT NULL
+                  AND (${enginePattern}::text IS NULL OR p.engine ILIKE ${enginePattern} ESCAPE '\\')
+                  AND (${languagePattern}::text IS NULL OR p.language ILIKE ${languagePattern} ESCAPE '\\')
+                  AND (${genrePattern}::text IS NULL OR p.genre ILIKE ${genrePattern} ESCAPE '\\')
                 ORDER BY pve.clip_pgvec_512 <=> ${clipLiteral}::vector ASC
                 LIMIT ${topK}
               `
@@ -1092,7 +1081,7 @@ export async function findSimilarProjects(params: {
   const isCreatorOrMod = Boolean(
     params.viewerIsModerator || (params.viewerUserId && params.viewerUserId === anchor.creatorId),
   );
-  if (anchor.discoveryStatus === "DRAFT" && !isCreatorOrMod) {
+  if (anchor.discoveryStatus !== "PUBLIC" && !isCreatorOrMod) {
     throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${params.slug}" not found`);
   }
 
@@ -1105,17 +1094,53 @@ export async function findSimilarProjects(params: {
   const anchorLocal = computeLocalEmbedding(extractEmbeddingInputFromProject(anchor));
   const anchorFacets = anchorEmbRow?.facetsJson ?? anchorLocal.facets;
 
-  const allEdges = await db
-    .select({
-      parentProjectId: forkEdges.parentProjectId,
-      childProjectId: forkEdges.childProjectId,
-    })
-    .from(forkEdges);
+  const lineageRows = await pgSql<Array<{ parent_project_id: string; child_project_id: string }>>`
+    WITH RECURSIVE
+      anc AS (
+        SELECT fe.parent_project_id, fe.child_project_id, 1 AS depth
+        FROM fork_edges fe
+        WHERE fe.child_project_id = ${anchor.id}::uuid
+        UNION
+        SELECT fe.parent_project_id, fe.child_project_id, anc.depth + 1
+        FROM fork_edges fe
+        JOIN anc ON fe.child_project_id = anc.parent_project_id
+        WHERE anc.depth < 16
+      ),
+      desc_tree AS (
+        SELECT fe.parent_project_id, fe.child_project_id, 1 AS depth
+        FROM fork_edges fe
+        WHERE fe.parent_project_id = ${anchor.id}::uuid
+        UNION
+        SELECT fe.parent_project_id, fe.child_project_id, desc_tree.depth + 1
+        FROM fork_edges fe
+        JOIN desc_tree ON fe.parent_project_id = desc_tree.child_project_id
+        WHERE desc_tree.depth < 16
+      ),
+      sibs AS (
+        SELECT fe.parent_project_id, fe.child_project_id
+        FROM fork_edges fe
+        WHERE fe.parent_project_id IN (
+          SELECT parent_project_id FROM fork_edges WHERE child_project_id = ${anchor.id}::uuid
+        )
+      )
+    SELECT DISTINCT parent_project_id, child_project_id FROM (
+      SELECT parent_project_id, child_project_id FROM anc
+      UNION ALL
+      SELECT parent_project_id, child_project_id FROM desc_tree
+      UNION ALL
+      SELECT parent_project_id, child_project_id FROM sibs
+    ) rel
+  `;
+
+  const allEdges = lineageRows.map((r) => ({
+    parentProjectId: r.parent_project_id,
+    childProjectId: r.child_project_id,
+  }));
 
   const similarAnchorIds = new Set<string>();
   for (const e of allEdges) {
-    if (e.parentProjectId === anchor.id) similarAnchorIds.add(e.childProjectId);
-    if (e.childProjectId === anchor.id) similarAnchorIds.add(e.parentProjectId);
+    if (e.parentProjectId !== anchor.id) similarAnchorIds.add(e.parentProjectId);
+    if (e.childProjectId !== anchor.id) similarAnchorIds.add(e.childProjectId);
   }
 
   const pgvectorActive = await hasPgvectorSupport();
@@ -1124,9 +1149,23 @@ export async function findSimilarProjects(params: {
       const vecLiteral = `[${anchorEmbRow.embeddingVector.join(",")}]`;
       const dim = anchorEmbRow.embeddingDim;
       const topK = Math.max(limit * 4, 80);
+      const has1536 = dim === 1536 ? await hasOrEnsurePgvector1536Column() : false;
       const vecRows =
-        dim === 1024
+        dim === 1536 && has1536
           ? await pgSql<Array<{ project_id: string }>>`
+              SELECT pe.project_id
+              FROM project_embeddings pe
+              JOIN projects p ON p.id = pe.project_id
+              WHERE p.discovery_status = 'PUBLIC'
+                AND p.id <> ${anchor.id}::uuid
+                AND pe.embedding_model = ${anchorEmbRow.embeddingModel}
+                AND pe.embedding_dim = ${anchorEmbRow.embeddingDim}
+                AND pe.neural_pgvec_1536 IS NOT NULL
+              ORDER BY pe.neural_pgvec_1536 <=> ${vecLiteral}::vector ASC
+              LIMIT ${topK}
+            `
+          : dim === 1024
+            ? await pgSql<Array<{ project_id: string }>>`
               SELECT pe.project_id
               FROM project_embeddings pe
               JOIN projects p ON p.id = pe.project_id
@@ -1138,8 +1177,8 @@ export async function findSimilarProjects(params: {
               ORDER BY pe.neural_pgvec_1024 <=> ${vecLiteral}::vector ASC
               LIMIT ${topK}
             `
-          : dim === 768
-            ? await pgSql<Array<{ project_id: string }>>`
+            : dim === 768
+              ? await pgSql<Array<{ project_id: string }>>`
                 SELECT pe.project_id
                 FROM project_embeddings pe
                 JOIN projects p ON p.id = pe.project_id
@@ -1151,8 +1190,8 @@ export async function findSimilarProjects(params: {
                 ORDER BY pe.neural_pgvec_768 <=> ${vecLiteral}::vector ASC
                 LIMIT ${topK}
               `
-            : dim === 384
-              ? await pgSql<Array<{ project_id: string }>>`
+              : dim === 384
+                ? await pgSql<Array<{ project_id: string }>>`
                   SELECT pe.project_id
                   FROM project_embeddings pe
                   JOIN projects p ON p.id = pe.project_id
@@ -1164,7 +1203,7 @@ export async function findSimilarProjects(params: {
                   ORDER BY pe.neural_pgvec_384 <=> ${vecLiteral}::vector ASC
                   LIMIT ${topK}
                 `
-              : [];
+                : [];
       for (const vr of vecRows) {
         similarAnchorIds.add(vr.project_id);
       }

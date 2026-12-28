@@ -186,6 +186,11 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
         contractAddress: contractAddresses.bountyEscrow,
         abi: bountyEscrowAbi,
         expectedEventName: "BountyFunded",
+        predicate: (args) =>
+          typeof args.bountyId === "string" &&
+          args.bountyId.toLowerCase() === onChainBountyId.toLowerCase() &&
+          typeof args.contributor === "string" &&
+          args.contributor.toLowerCase() === user.walletAddress!.toLowerCase(),
       });
       const eventContributor =
         typeof verifiedFund.args.contributor === "string"
@@ -470,6 +475,12 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
       contractAddress: contractAddresses.bountyEscrow,
       abi: bountyEscrowAbi,
       expectedEventName: "BountyFunded",
+      predicate: (args) =>
+        (!bounty.onChainBountyId ||
+          (typeof args.bountyId === "string" &&
+            args.bountyId.toLowerCase() === bounty.onChainBountyId.toLowerCase())) &&
+        typeof args.contributor === "string" &&
+        args.contributor.toLowerCase() === user.walletAddress!.toLowerCase(),
     });
 
     const eventBountyId =
@@ -981,6 +992,13 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
       contractAddress: contractAddresses.bountyEscrow,
       abi: bountyEscrowAbi,
       expectedEventName: "BountyRefunded",
+      predicate: (args) =>
+        (!bounty.onChainBountyId ||
+          (typeof args.bountyId === "string" &&
+            args.bountyId.toLowerCase() === bounty.onChainBountyId.toLowerCase())) &&
+        (!user.walletAddress ||
+          (typeof args.contributor === "string" &&
+            args.contributor.toLowerCase() === user.walletAddress.toLowerCase())),
     });
 
     const eventBountyId =

@@ -72,11 +72,7 @@ const EnvSchema = z.object({
   PROTOCOL_TREASURY_ADDRESS: OptionalAddressSchema,
   PROTOCOL_FEE_BPS: z.coerce.number().int().min(0).max(500).default(0),
 
-  DEPLOYER_PRIVATE_KEY: z
-    .string()
-    .regex(/^0x[a-fA-F0-9]{64}$/)
-    .optional()
-    .default(ANVIL_DEFAULT_KEY_0),
+  DEPLOYER_PRIVATE_KEY: OptionalPrivateKeySchema,
   ORACLE_PRIVATE_KEY: z
     .string()
     .regex(/^0x[a-fA-F0-9]{64}$/)
@@ -84,6 +80,11 @@ const EnvSchema = z.object({
     .default(ANVIL_DEFAULT_KEY_0),
   REGISTRAR_PRIVATE_KEY: OptionalPrivateKeySchema,
   LOCKER_PRIVATE_KEY: OptionalPrivateKeySchema,
+  ARBITRATOR_PRIVATE_KEY: OptionalPrivateKeySchema,
+  SLASHER_PRIVATE_KEY: OptionalPrivateKeySchema,
+  RESOLVER_PRIVATE_KEY: OptionalPrivateKeySchema,
+  MANIFEST_SIGNING_PRIVATE_KEY: z.string().optional().default(""),
+  SANDBOX_PUBLIC_URL: z.string().optional().default(""),
 
   SESSION_SECRET: z.string().min(16).default(DEFAULT_DEV_SESSION_SECRET),
 
@@ -214,23 +215,42 @@ export function validateProductionEnv(
       `All contract addresses for CHAIN_ID=${parsed.CHAIN_ID} must be configured to non-zero addresses in production`,
     );
   }
-  if (parsed.DEPLOYER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
+  if (
+    parsed.DEPLOYER_PRIVATE_KEY &&
+    parsed.DEPLOYER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0
+  ) {
     errors.push("DEPLOYER_PRIVATE_KEY must not use the default Anvil #0 key in production");
   }
   if (parsed.ORACLE_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
     errors.push("ORACLE_PRIVATE_KEY must not use the default Anvil #0 key in production");
   }
-  if (
-    parsed.REGISTRAR_PRIVATE_KEY &&
-    parsed.REGISTRAR_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0
-  ) {
+  if (!parsed.REGISTRAR_PRIVATE_KEY) {
+    errors.push("REGISTRAR_PRIVATE_KEY must be configured in production");
+  } else if (parsed.REGISTRAR_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
     errors.push("REGISTRAR_PRIVATE_KEY must not use the default Anvil #0 key in production");
   }
-  if (
-    parsed.LOCKER_PRIVATE_KEY &&
-    parsed.LOCKER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0
-  ) {
+  if (!parsed.LOCKER_PRIVATE_KEY) {
+    errors.push("LOCKER_PRIVATE_KEY must be configured in production");
+  } else if (parsed.LOCKER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
     errors.push("LOCKER_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (!parsed.ARBITRATOR_PRIVATE_KEY) {
+    errors.push("ARBITRATOR_PRIVATE_KEY must be configured in production");
+  } else if (parsed.ARBITRATOR_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
+    errors.push("ARBITRATOR_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (!parsed.SLASHER_PRIVATE_KEY) {
+    errors.push("SLASHER_PRIVATE_KEY must be configured in production");
+  } else if (parsed.SLASHER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
+    errors.push("SLASHER_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (!parsed.RESOLVER_PRIVATE_KEY) {
+    errors.push("RESOLVER_PRIVATE_KEY must be configured in production");
+  } else if (parsed.RESOLVER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
+    errors.push("RESOLVER_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (!parsed.MANIFEST_SIGNING_PRIVATE_KEY || !parsed.MANIFEST_SIGNING_PRIVATE_KEY.trim()) {
+    errors.push("MANIFEST_SIGNING_PRIVATE_KEY must be configured in production");
   }
   if (!parsed.GITHUB_TOKEN || parsed.GITHUB_TOKEN.trim().length === 0) {
     errors.push("GITHUB_TOKEN must be set to a non-empty token in production");

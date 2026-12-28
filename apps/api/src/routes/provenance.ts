@@ -1,8 +1,9 @@
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, or } from "drizzle-orm";
 import { z } from "zod";
 import {
   ApiErrorCode,
+  computeOnChainProjectId,
   CreateDisputeRequestSchema,
   formatBaseUnitsToUsdc,
   listingAndCurationStakeAbi,
@@ -27,7 +28,12 @@ import {
   sql as pgSql,
   users,
 } from "../db/index.js";
-import { requireAuth, requireModerator, toUserSummary } from "../services/auth/session.js";
+import {
+  optionalAuth,
+  requireAuth,
+  requireModerator,
+  toUserSummary,
+} from "../services/auth/session.js";
 import {
   contractAddresses,
   executeAttachUpstreamSplitWithReceipt,
@@ -36,7 +42,7 @@ import {
   executeSetListingBondLock,
   executeSlashCurationWithReceipt,
   executeSlashListingBond,
-  getDeployerAccount,
+  getSlasherAccount,
   isRpcAvailable,
   readOnChainListingBond,
   recordIndexedEventTx,
@@ -46,6 +52,7 @@ import { dispatchNotification } from "../services/notifications/dispatcher.js";
 import { lockProjectStakesAndBond, scanProjectProvenance } from "../services/provenance.js";
 import { AppError } from "../utils/errors.js";
 import {
+  assertProjectVisibleToCaller,
   buildSplitsFromProjectChain,
   getFlattenedSplitsForProject,
   getProjectBySlugOrThrow,
@@ -102,7 +109,17 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/api/disputes", async (request) => {
+    const caller = await optionalAuth(request);
     const query = DisputesListQuerySchema.parse(request.query ?? {});
+    const visibilityCond = caller?.isModerator
+      ? undefined
+      : caller
+        ? or(
+            inArray(projects.discoveryStatus, ["PUBLIC", "SUSPECTED_PARASITE"]),
+            eq(projects.creatorId, caller.id),
+          )
+        : inArray(projects.discoveryStatus, ["PUBLIC", "SUSPECTED_PARASITE"]);
+
     const rows = await db
       .select({
         dispute: disputes,
@@ -119,6 +136,7 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       .from(disputes)
       .innerJoin(projects, eq(disputes.projectId, projects.id))
       .innerJoin(users, eq(disputes.reporterId, users.id))
+      .where(visibilityCond)
       .orderBy(desc(disputes.createdAt))
       .limit(query.limit)
       .offset(query.offset);
@@ -152,6 +170,29 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
     const user = await requireAuth(request);
     const body = CreateDisputeRequestSchema.parse(request.body);
     const project = await getProjectBySlugOrThrow(body.projectSlug);
+    if (project.discoveryStatus !== "PUBLIC" && project.discoveryStatus !== "SUSPECTED_PARASITE") {
+      assertProjectVisibleToCaller(project, user);
+    }
+
+    const [existingOpen] = await db
+      .select({ id: disputes.id })
+      .from(disputes)
+      .where(
+        and(
+          eq(disputes.projectId, project.id),
+          eq(disputes.reporterId, user.id),
+          eq(disputes.status, "OPEN"),
+        ),
+      )
+      .limit(1);
+
+    if (existingOpen) {
+      throw new AppError(
+        409,
+        ApiErrorCode.CONFLICT,
+        "You already have an OPEN dispute on this project",
+      );
+    }
 
     let verifiedReport: typeof provenanceReports.$inferSelect | null = null;
     if (body.provenanceReportId) {
@@ -170,19 +211,7 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       verifiedReport = foundReport;
     }
 
-    const [dispute] = await db
-      .insert(disputes)
-      .values({
-        projectId: project.id,
-        reporterId: user.id,
-        provenanceReportId: body.provenanceReportId ?? null,
-        reason: body.reason,
-        evidenceJson: body.evidenceJson,
-        status: "OPEN",
-      })
-      .returning();
-
-    // Only moderators, active bond/stake holders, or server-verified high-confidence detector matches
+    // Only moderators, active bond/stake holders on THIS project, or server-verified high-confidence detector matches
     // may trigger on-chain bond/stake locking (prevents griefing DoS on-chain locks).
     let callerAuthorizedToLock =
       user.isModerator || (project.creatorId === user.id && project.listingBondStatus === "BONDED");
@@ -193,6 +222,7 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
         .from(curationEntries)
         .where(
           and(
+            eq(curationEntries.projectId, project.id),
             eq(curationEntries.curatorId, user.id),
             inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
             isNotNull(curationEntries.onChainStakeId),
@@ -226,6 +256,37 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       ) {
         callerAuthorizedToLock = true;
       }
+    }
+
+    let dispute: typeof disputes.$inferSelect | undefined;
+    try {
+      const [inserted] = await db
+        .insert(disputes)
+        .values({
+          projectId: project.id,
+          reporterId: user.id,
+          provenanceReportId: body.provenanceReportId ?? null,
+          reason: body.reason,
+          evidenceJson: {
+            ...body.evidenceJson,
+            _authorizedLock: callerAuthorizedToLock,
+          },
+          status: "OPEN",
+        })
+        .returning();
+      dispute = inserted;
+    } catch (err) {
+      const pgCode =
+        (err as { code?: string; cause?: { code?: string } })?.code ??
+        (err as { cause?: { code?: string } })?.cause?.code;
+      if (pgCode === "23505") {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          "You already have an OPEN dispute on this project",
+        );
+      }
+      throw err;
     }
 
     let onChainLocked = false;
@@ -270,12 +331,19 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       })
       .parse(request.body ?? {});
 
+    const expectedOnChainProjectId = (
+      project.onChainProjectId ?? computeOnChainProjectId(project.slug)
+    ).toLowerCase();
+
     if (project.listingBondStatus === "RELEASED" && body.txHash) {
       const verified = await verifyTxEvent({
         txHash: body.txHash as `0x${string}`,
         contractAddress: contractAddresses.listingAndCurationStake,
         abi: listingAndCurationStakeAbi,
         expectedEventName: "ListingBondReleased",
+        predicate: (args) =>
+          typeof args.projectId === "string" &&
+          args.projectId.toLowerCase() === expectedOnChainProjectId,
       });
       const eventProjectId =
         typeof verified.args.projectId === "string" ? verified.args.projectId.toLowerCase() : null;
@@ -313,17 +381,38 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
-    const [openDispute] = await db
-      .select({ id: disputes.id })
+    const activeDisputes = await db
+      .select({
+        dispute: disputes,
+        report: provenanceReports,
+      })
       .from(disputes)
-      .where(and(eq(disputes.projectId, project.id), eq(disputes.status, "OPEN")))
-      .limit(1);
+      .leftJoin(provenanceReports, eq(disputes.provenanceReportId, provenanceReports.id))
+      .where(
+        and(eq(disputes.projectId, project.id), inArray(disputes.status, ["OPEN", "UNDER_REVIEW"])),
+      );
 
-    if (openDispute) {
+    const hasBlockingDispute = activeDisputes.some(({ dispute, report }) => {
+      if (dispute.status === "UNDER_REVIEW") return true;
+      const ev = dispute.evidenceJson as Record<string, unknown> | null;
+      if (ev?._authorizedLock === true) return true;
+      if (
+        report &&
+        (report.verdict === "SUSPECTED_PARASITE" ||
+          report.verdict === "CONFIRMED_PARASITE" ||
+          report.jaccardScore >= 0.45 ||
+          (report.jaccardScore >= 0.25 && report.simhashDistance <= 12))
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    if (hasBlockingDispute) {
       throw new AppError(
         409,
         ApiErrorCode.CONFLICT,
-        "Cannot release listing bond while an OPEN provenance dispute exists",
+        "Cannot release listing bond while a verified or under-review provenance dispute exists",
       );
     }
 
@@ -335,6 +424,9 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
         contractAddress: contractAddresses.listingAndCurationStake,
         abi: listingAndCurationStakeAbi,
         expectedEventName: "ListingBondReleased",
+        predicate: (args) =>
+          typeof args.projectId === "string" &&
+          args.projectId.toLowerCase() === expectedOnChainProjectId,
       });
 
       const eventProjectId =
@@ -405,16 +497,25 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
         project: txResult,
         txHash: body.txHash.toLowerCase(),
       };
-    } else if (project.onChainProjectId) {
-      releaseTxHash = await executeReleaseListingBond(project.onChainProjectId as `0x${string}`);
-      if (!releaseTxHash) {
-        const liveBond = await readOnChainListingBond(project.onChainProjectId as `0x${string}`);
-        if (liveBond.active || liveBond.slashed) {
-          throw new AppError(
-            409,
-            ApiErrorCode.CONFLICT,
-            `On-chain listing bond cannot be released (active=${liveBond.active}, slashed=${liveBond.slashed})`,
-          );
+    } else {
+      if (!user.isModerator) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Creators must submit a txHash confirming on-chain releaseListingBond(); server-side release without txHash is restricted to moderators",
+        );
+      }
+      if (project.onChainProjectId) {
+        releaseTxHash = await executeReleaseListingBond(project.onChainProjectId as `0x${string}`);
+        if (!releaseTxHash) {
+          const liveBond = await readOnChainListingBond(project.onChainProjectId as `0x${string}`);
+          if (liveBond.active || liveBond.slashed) {
+            throw new AppError(
+              409,
+              ApiErrorCode.CONFLICT,
+              `On-chain listing bond cannot be released (active=${liveBond.active}, slashed=${liveBond.slashed})`,
+            );
+          }
         }
       }
     }
@@ -476,11 +577,18 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       const now = new Date();
 
       // Route slashed funds to victim parent project's payoutAddress (if matched) or protocolTreasury — NEVER moderator
+      const hasTreasury =
+        Boolean(env.PROTOCOL_TREASURY_ADDRESS) &&
+        env.PROTOCOL_TREASURY_ADDRESS.toLowerCase() !== ZERO_ADDRESS;
+      if (env.NODE_ENV === "production" && !hasTreasury) {
+        throw new AppError(
+          501,
+          ApiErrorCode.NOT_CONFIGURED,
+          "PROTOCOL_TREASURY_ADDRESS must be configured in production",
+        );
+      }
       let slashRecipient = (
-        env.PROTOCOL_TREASURY_ADDRESS &&
-        env.PROTOCOL_TREASURY_ADDRESS.toLowerCase() !== ZERO_ADDRESS
-          ? env.PROTOCOL_TREASURY_ADDRESS
-          : getDeployerAccount().address
+        hasTreasury ? env.PROTOCOL_TREASURY_ADDRESS : getSlasherAccount().address
       ) as `0x${string}`;
 
       if (body.outcome === "RESOLVED_PARASITE" && initialDispute.provenanceReportId) {

@@ -366,38 +366,113 @@ export class ApiSessionClient {
 export async function subscribeOnChain(params: {
   subscriberPrivateKey: Hex;
   projectSlug: string;
+  tierId?: string;
   tierIndexOrId?: bigint;
   amountUsdc: string;
   durationSeconds?: bigint;
   curatorAddress?: Address;
   curatorSplitBps?: number;
+  apiClient?: ApiSessionClient;
 }): Promise<Hex> {
   const wallet = createAnvilWalletClient(params.subscriberPrivateKey);
   const addresses = getAddresses();
   const amountBase = parseUsdcToBaseUnits(params.amountUsdc);
-  const projectId = computeOnChainProjectId(params.projectSlug);
+  const fallbackProjectId = computeOnChainProjectId(params.projectSlug);
 
-  await ensureUsdcBalance(wallet.account.address, params.amountUsdc);
+  let projectId: Hex = fallbackProjectId;
+  let tierIdVal = params.tierIndexOrId ?? 1n;
+  let minAmount = amountBase;
+  let durationSeconds = params.durationSeconds ?? 30n * 24n * 60n * 60n;
+  let sigExpiry: bigint;
+  let nonce: bigint;
+  let quoteSignature: Hex;
+
+  if (params.apiClient && params.tierId) {
+    const quoteRes = await params.apiClient.request<{
+      quote: {
+        projectId: Hex;
+        tierId: string;
+        minAmount: string;
+        durationSeconds: string;
+        sigExpiry: string;
+        nonce: string;
+        signature: Hex;
+      };
+    }>(`/api/projects/${params.projectSlug}/subscription-quote`, {
+      method: "POST",
+      body: JSON.stringify({ tierId: params.tierId }),
+    });
+    expect(
+      quoteRes.ok,
+      `POST /api/projects/${params.projectSlug}/subscription-quote failed: ${JSON.stringify(quoteRes.data)}`,
+    ).toBe(true);
+    projectId = quoteRes.data.quote.projectId;
+    tierIdVal = BigInt(quoteRes.data.quote.tierId);
+    minAmount = BigInt(quoteRes.data.quote.minAmount);
+    durationSeconds = BigInt(quoteRes.data.quote.durationSeconds);
+    sigExpiry = BigInt(quoteRes.data.quote.sigExpiry);
+    nonce = BigInt(quoteRes.data.quote.nonce);
+    quoteSignature = quoteRes.data.quote.signature;
+  } else {
+    const latestBlock = await publicClient.getBlock({ blockTag: "latest" });
+    sigExpiry = latestBlock.timestamp + 900n;
+    nonce = BigInt(`0x${randomBytes(8).toString("hex")}`);
+    const oracleClient = createAnvilWalletClient(ANVIL_ACCOUNTS[0].privateKey);
+    quoteSignature = await oracleClient.signTypedData({
+      domain: {
+        name: "ForkPlayPatronageVault",
+        version: "1",
+        chainId: CHAIN_ID,
+        verifyingContract: addresses.patronageVault,
+      },
+      types: {
+        TierQuote: [
+          { name: "projectId", type: "bytes32" },
+          { name: "tierId", type: "uint256" },
+          { name: "minAmount", type: "uint256" },
+          { name: "durationSeconds", type: "uint64" },
+          { name: "sigExpiry", type: "uint256" },
+          { name: "nonce", type: "uint256" },
+        ],
+      },
+      primaryType: "TierQuote",
+      message: {
+        projectId,
+        tierId: tierIdVal,
+        minAmount,
+        durationSeconds,
+        sigExpiry,
+        nonce,
+      },
+    });
+  }
+
+  const payAmount = amountBase > minAmount ? amountBase : minAmount;
+  await ensureUsdcBalance(wallet.account.address, formatBaseUnitsToUsdc(payAmount));
 
   const approveTx = await wallet.writeContract({
     address: addresses.mockUsdc,
     abi: mockUsdcAbi,
     functionName: "approve",
-    args: [addresses.patronageVault, amountBase],
+    args: [addresses.patronageVault, payAmount],
   });
   await publicClient.waitForTransactionReceipt({ hash: approveTx });
 
   const subTx = await wallet.writeContract({
     address: addresses.patronageVault,
     abi: patronageVaultAbi,
-    functionName: "subscribe",
+    functionName: "subscribeWithSig",
     args: [
       projectId,
-      params.tierIndexOrId ?? 1n,
-      amountBase,
-      params.durationSeconds ?? 30n * 24n * 60n * 60n,
+      tierIdVal,
+      payAmount,
+      minAmount,
+      durationSeconds,
       params.curatorAddress ?? ZERO_ADDRESS,
       params.curatorSplitBps ?? 0,
+      sigExpiry,
+      nonce,
+      quoteSignature,
     ],
   });
   await publicClient.waitForTransactionReceipt({ hash: subTx });

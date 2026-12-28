@@ -414,6 +414,10 @@ export const CreatorProfileUpdateRequestSchema = z.object({
 });
 export type CreatorProfileUpdateRequest = z.infer<typeof CreatorProfileUpdateRequestSchema>;
 
+export function buildCreatorPayoutSigningMessage(userId: string, payoutAddress: string): string {
+  return `ForkPlayCreatorPayout:${userId}:${payoutAddress.toLowerCase()}`;
+}
+
 // ==============================================================================
 // Projects, Tiers, Releases & Forks Schemas
 // ==============================================================================
@@ -517,6 +521,18 @@ export const CheckoutSessionRequestSchema = z
         code: z.ZodIssueCode.custom,
         path: ["amountUsdc"],
         message: "amountUsdc is required for DONATION checkout sessions",
+      });
+    }
+    if (
+      val.kind === "DONATION" &&
+      val.amountUsdc &&
+      val.provider === "FIAT_ADAPTER" &&
+      Number(val.amountUsdc) < 0.5
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["amountUsdc"],
+        message: "Minimum fiat checkout amount is 0.50 USDC",
       });
     }
   });

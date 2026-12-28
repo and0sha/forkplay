@@ -59,7 +59,9 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     address public oracleSigner;
     uint256 public challengeWindowSeconds = 48 hours;
     uint256 public challengeBondUsdc = 10e6;
+    uint256 public totalAccountedUsdc;
 
+    mapping(address => bool) public authorizedResolvers;
     mapping(bytes32 => Bounty) public bounties;
     mapping(bytes32 => mapping(address => uint256)) public contributions;
     mapping(bytes32 => PendingClaim) private _pendingClaims;
@@ -97,9 +99,12 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     error AlreadyChallenged();
     error NotChallenged();
     error ClaimIsChallenged();
+    error InsufficientExcess();
 
     event OracleSignerUpdated(address indexed oldSigner, address indexed newSigner);
+    event AuthorizedResolverUpdated(address indexed resolver, bool allowed);
     event ChallengeWindowUpdated(uint256 oldWindow, uint256 newWindow);
+    event ExcessSwept(address indexed token, address indexed to, uint256 amount);
     event ChallengeBondUpdated(uint256 oldBond, uint256 newBond);
     event PrSubmittedLockUpdated(bytes32 indexed bountyId, bool locked);
     event BountyCreated(
@@ -157,6 +162,12 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         address oldSigner = oracleSigner;
         oracleSigner = newSigner;
         emit OracleSignerUpdated(oldSigner, newSigner);
+    }
+
+    function setAuthorizedResolver(address resolver, bool allowed) external onlyOwner {
+        if (resolver == address(0)) revert ZeroAddress();
+        authorizedResolvers[resolver] = allowed;
+        emit AuthorizedResolverUpdated(resolver, allowed);
     }
 
     function setChallengeWindow(uint256 windowSeconds) external onlyOwner {
@@ -226,6 +237,7 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             b.totalEscrowed = initialAmount;
             b.contributorCount = 1;
             contributions[bountyId][msg.sender] = initialAmount;
+            totalAccountedUsdc += initialAmount;
             usdc.safeTransferFrom(msg.sender, address(this), initialAmount);
             emit BountyFunded(bountyId, msg.sender, initialAmount, initialAmount, deadline);
         }
@@ -247,6 +259,7 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         }
         contributions[bountyId][msg.sender] += amount;
         b.totalEscrowed += amount;
+        totalAccountedUsdc += amount;
 
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit BountyFunded(bountyId, msg.sender, amount, b.totalEscrowed, b.deadline);
@@ -279,6 +292,7 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
         contributions[bountyId][msg.sender] = 0;
         b.totalEscrowed -= amount;
+        totalAccountedUsdc -= amount;
 
         usdc.safeTransfer(msg.sender, amount);
         emit BountyRefunded(bountyId, msg.sender, amount);
@@ -343,8 +357,12 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         if (msg.sender != owner()) {
             uint256 contrib = contributions[bountyId][msg.sender];
             if (contrib == 0) revert Unauthorized();
-            if (contrib < MIN_CONTRIBUTION_USDC && contrib * 100 < b.totalEscrowed) {
-                revert InsufficientChallengeStake(contrib, MIN_CONTRIBUTION_USDC);
+            uint256 minRequired = (b.totalEscrowed + 99) / 100;
+            if (minRequired < MIN_CONTRIBUTION_USDC) {
+                minRequired = MIN_CONTRIBUTION_USDC;
+            }
+            if (contrib < MIN_CONTRIBUTION_USDC || contrib * 100 < b.totalEscrowed) {
+                revert InsufficientChallengeStake(contrib, minRequired);
             }
             bond = challengeBondUsdc;
         }
@@ -353,13 +371,15 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         claimChallenger[bountyId] = msg.sender;
         if (bond > 0) {
             claimChallengeBond[bountyId] = bond;
+            totalAccountedUsdc += bond;
             usdc.safeTransferFrom(msg.sender, address(this), bond);
         }
 
         emit BountyClaimChallenged(bountyId, msg.sender);
     }
 
-    function resolveChallenge(bytes32 bountyId, bool rejectClaim) external nonReentrant onlyOwner {
+    function resolveChallenge(bytes32 bountyId, bool rejectClaim) external nonReentrant {
+        if (msg.sender != owner() && !authorizedResolvers[msg.sender]) revert Unauthorized();
         Bounty storage b = bounties[bountyId];
         if (b.status != BountyStatus.PendingSettlement) revert ClaimNotPending();
 
@@ -375,7 +395,7 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             delete _pendingClaims[bountyId];
             b.status = BountyStatus.Open;
             if (bond > 0 && challenger != address(0)) {
-                usdc.safeTransfer(challenger, bond);
+                claimable[challenger] += bond;
                 emit ChallengeBondRefunded(bountyId, challenger, bond);
             }
             emit BountyChallengeResolved(bountyId, true);
@@ -396,7 +416,8 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         _creditClaimMemory(bountyId, b, recipients, bps, prNumber);
     }
 
-    function ownerCancelPendingClaim(bytes32 bountyId) external nonReentrant onlyOwner {
+    function ownerCancelPendingClaim(bytes32 bountyId) external nonReentrant {
+        if (msg.sender != owner() && !authorizedResolvers[msg.sender]) revert Unauthorized();
         Bounty storage b = bounties[bountyId];
         if (b.status != BountyStatus.PendingSettlement) revert ClaimNotPending();
 
@@ -409,7 +430,7 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         b.status = BountyStatus.Cancelled;
 
         if (bond > 0 && challenger != address(0)) {
-            usdc.safeTransfer(challenger, bond);
+            claimable[challenger] += bond;
             emit ChallengeBondRefunded(bountyId, challenger, bond);
         }
 
@@ -438,8 +459,20 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         if (amount == 0) revert NothingToWithdraw();
 
         claimable[msg.sender] = 0;
+        totalAccountedUsdc -= amount;
         usdc.safeTransfer(msg.sender, amount);
         emit BountyWithdrawn(msg.sender, amount);
+    }
+
+    function sweepExcess(address token, address to) external onlyOwner nonReentrant {
+        if (token == address(0) || to == address(0)) revert ZeroAddress();
+        uint256 balance = IERC20(token).balanceOf(address(this));
+        uint256 accounted = token == address(usdc) ? totalAccountedUsdc : 0;
+        uint256 excess = balance > accounted ? balance - accounted : 0;
+        if (excess == 0) revert InsufficientExcess();
+
+        IERC20(token).safeTransfer(to, excess);
+        emit ExcessSwept(token, to, excess);
     }
 
     function getPendingClaim(

@@ -48,8 +48,10 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     uint256 public minListingBondUsdc = 10e6;
     uint256 public minCurationStakeUsdc = 5e6;
     address public protocolTreasury;
+    uint256 public totalAccountedUsdc;
 
     mapping(address => bool) public authorizedLockers;
+    mapping(address => bool) public authorizedSlashers;
     mapping(bytes32 => ListingBond) public listingBonds;
     mapping(bytes32 => CurationStake) public curationStakes;
     mapping(bytes32 => mapping(address => uint256)) public activeCuratorProjectStakeCount;
@@ -76,13 +78,16 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     error Unauthorized();
     error InvalidSlashBps(uint16 slashBps);
     error NothingToWithdraw();
+    error InsufficientExcess();
 
     event MinListingBondUpdated(uint256 oldMinBond, uint256 newMinBond);
     event MinCurationStakeUpdated(uint256 oldMinStake, uint256 newMinStake);
     event ProtocolTreasuryUpdated(address indexed oldTreasury, address indexed newTreasury);
     event AuthorizedLockerUpdated(address indexed locker, bool allowed);
+    event AuthorizedSlasherUpdated(address indexed slasher, bool allowed);
     event SplitDagUpdated(address indexed oldDag, address indexed newDag);
     event RefundWithdrawn(address indexed curator, uint256 amount);
+    event ExcessSwept(address indexed token, address indexed to, uint256 amount);
 
     event ListingBondPosted(bytes32 indexed projectId, address indexed depositor, uint256 amount);
     event ListingBondLockUpdated(bytes32 indexed projectId, bool locked);
@@ -150,6 +155,12 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         emit AuthorizedLockerUpdated(locker, allowed);
     }
 
+    function setAuthorizedSlasher(address slasher, bool allowed) external onlyOwner {
+        if (slasher == address(0)) revert ZeroAddress();
+        authorizedSlashers[slasher] = allowed;
+        emit AuthorizedSlasherUpdated(slasher, allowed);
+    }
+
     function setSplitDag(address newSplitDag) external onlyOwner {
         address old = address(splitDag);
         splitDag = IRevenueSplitDAGMinimal(newSplitDag);
@@ -165,15 +176,26 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     }
 
     function postListingBond(bytes32 projectId, uint256 amount) external nonReentrant whenNotPaused {
+        _postListingBond(projectId, amount, msg.sender);
+    }
+
+    function postListingBondFor(bytes32 projectId, uint256 amount, address depositor)
+        external
+        nonReentrant
+        whenNotPaused
+    {
+        if (depositor == address(0)) revert ZeroAddress();
+        _postListingBond(projectId, amount, depositor);
+    }
+
+    function _postListingBond(bytes32 projectId, uint256 amount, address depositor) internal {
         if (projectId == bytes32(0)) revert InvalidProjectId();
         if (amount == 0) revert ZeroAmount();
         if (amount < minListingBondUsdc) revert InsufficientListingBond(amount, minListingBondUsdc);
         if (address(splitDag) != address(0)) {
-            if (
-                msg.sender != owner() &&
-                !authorizedLockers[msg.sender] &&
-                splitDag.getPayout(projectId) != msg.sender
-            ) {
+            address registeredPayout = splitDag.getPayout(projectId);
+            bool isPrivileged = msg.sender == owner() || authorizedLockers[msg.sender];
+            if (!isPrivileged && (registeredPayout == address(0) || registeredPayout != msg.sender)) {
                 revert Unauthorized();
             }
         }
@@ -182,14 +204,15 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         if (bond.active) revert BondAlreadyActive();
         if (bond.slashed) revert BondSlashed();
 
-        bond.depositor = msg.sender;
+        bond.depositor = depositor;
         bond.amount = amount;
         bond.postedAt = uint64(block.timestamp);
         bond.active = true;
         bond.locked = false;
 
+        totalAccountedUsdc += amount;
         usdc.safeTransferFrom(msg.sender, address(this), amount);
-        emit ListingBondPosted(projectId, msg.sender, amount);
+        emit ListingBondPosted(projectId, depositor, amount);
     }
 
     function setListingBondLock(bytes32 projectId, bool locked) external {
@@ -212,7 +235,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         if (!bond.active) revert BondNotActive();
         if (bond.locked) revert BondLocked();
 
-        if (msg.sender != owner()) {
+        if (msg.sender != owner() && !authorizedSlashers[msg.sender]) {
             if (msg.sender != bond.depositor) revert Unauthorized();
             if (block.timestamp < bond.postedAt + BOND_CLEAN_PERIOD) revert BondCleanPeriodActive();
         }
@@ -222,6 +245,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         bond.active = false;
         bond.amount = 0;
         bond.postedAt = 0;
+        totalAccountedUsdc -= amount;
 
         usdc.safeTransfer(depositor, amount);
         emit ListingBondReleased(projectId, depositor, amount);
@@ -230,7 +254,8 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     function slashListingBond(
         bytes32 projectId,
         address recipient
-    ) external nonReentrant onlyOwner {
+    ) external nonReentrant {
+        if (msg.sender != owner() && !authorizedSlashers[msg.sender]) revert Unauthorized();
         address target = recipient == address(0) ? protocolTreasury : recipient;
         if (target == address(0)) revert ZeroAddress();
 
@@ -244,6 +269,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         bond.slashed = true;
         bond.amount = 0;
         bond.postedAt = 0;
+        totalAccountedUsdc -= amount;
 
         usdc.safeTransfer(target, amount);
         emit ListingBondSlashed(projectId, depositor, target, amount);
@@ -281,6 +307,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         stake.locked = false;
 
         activeCuratorProjectStakeCount[projectId][msg.sender] += 1;
+        totalAccountedUsdc += amount;
 
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit CurationStaked(stakeId, projectId, msg.sender, amount);
@@ -327,6 +354,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         stake.active = false;
         stake.amount = 0;
         stake.unbondingEndsAt = 0;
+        totalAccountedUsdc -= amount;
 
         usdc.safeTransfer(msg.sender, amount);
         emit CurationUnstaked(stakeId, projectId, msg.sender, amount);
@@ -336,7 +364,8 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         bytes32 stakeId,
         uint16 slashBps,
         address recipient
-    ) external nonReentrant onlyOwner {
+    ) external nonReentrant {
+        if (msg.sender != owner() && !authorizedSlashers[msg.sender]) revert Unauthorized();
         address target = recipient == address(0) ? protocolTreasury : recipient;
         if (target == address(0)) revert ZeroAddress();
         if (slashBps > TOTAL_BPS) revert InvalidSlashBps(slashBps);
@@ -362,6 +391,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         uint256 refundAmount = totalAmount - slashAmount;
 
         if (slashAmount > 0) {
+            totalAccountedUsdc -= slashAmount;
             usdc.safeTransfer(target, slashAmount);
         }
         if (refundAmount > 0) {
@@ -375,7 +405,19 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         uint256 amount = withdrawableRefunds[msg.sender];
         if (amount == 0) revert NothingToWithdraw();
         withdrawableRefunds[msg.sender] = 0;
+        totalAccountedUsdc -= amount;
         usdc.safeTransfer(msg.sender, amount);
         emit RefundWithdrawn(msg.sender, amount);
+    }
+
+    function sweepExcess(address token, address to) external onlyOwner nonReentrant {
+        if (token == address(0) || to == address(0)) revert ZeroAddress();
+        uint256 balance = IERC20(token).balanceOf(address(this));
+        uint256 accounted = token == address(usdc) ? totalAccountedUsdc : 0;
+        uint256 excess = balance > accounted ? balance - accounted : 0;
+        if (excess == 0) revert InsufficientExcess();
+
+        IERC20(token).safeTransfer(to, excess);
+        emit ExcessSwept(token, to, excess);
     }
 }

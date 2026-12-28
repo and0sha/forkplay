@@ -1,4 +1,4 @@
-import { and, eq, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import {
   compareFingerprints,
   computeFileWinnowingHashes,
@@ -6,6 +6,8 @@ import {
   extractSimHashBuckets,
   fingerprintCodebase,
   OctokitClient,
+  WINNOWING_K,
+  WINNOWING_W,
   type CodebaseFingerprint,
   type SourceFileInput,
 } from "@forkplay/provenance";
@@ -88,8 +90,13 @@ export function selectWinnowingPrefilterSamples(params: {
   if (params.files && params.files.length > 0) {
     const perFile = params.files
       .map((file) => {
-        const raw = computeFileWinnowingHashes(file.content);
-        const struct = computeStructuralWinnowingHashes(file.content);
+        const raw = computeFileWinnowingHashes(file.content, WINNOWING_K, WINNOWING_W, file.path);
+        const struct = computeStructuralWinnowingHashes(
+          file.content,
+          WINNOWING_K,
+          WINNOWING_W,
+          file.path,
+        );
         return { raw, struct, total: raw.length + struct.length };
       })
       .filter((entry) => entry.total > 0);
@@ -160,7 +167,12 @@ export async function lockProjectStakesAndBond(projectId: string): Promise<void>
   const activeStakes = await db
     .select({ onChainStakeId: curationEntries.onChainStakeId })
     .from(curationEntries)
-    .where(and(eq(curationEntries.projectId, projectId), eq(curationEntries.status, "ACTIVE")));
+    .where(
+      and(
+        eq(curationEntries.projectId, projectId),
+        inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+      ),
+    );
 
   for (const stake of activeStakes) {
     if (stake.onChainStakeId) {
@@ -282,6 +294,10 @@ export async function scanProjectProvenance(params: {
     );
   }
 
+  const refVisibilityCond = params.triggeredByUserId
+    ? or(eq(projects.discoveryStatus, "PUBLIC"), eq(projects.creatorId, params.triggeredByUserId))
+    : eq(projects.discoveryStatus, "PUBLIC");
+
   const references = await db
     .select({
       fingerprint: projectFingerprints,
@@ -289,7 +305,13 @@ export async function scanProjectProvenance(params: {
     })
     .from(projectFingerprints)
     .innerJoin(projects, eq(projectFingerprints.projectId, projects.id))
-    .where(and(ne(projectFingerprints.projectId, candidate.id), or(...prefilterClauses)))
+    .where(
+      and(
+        ne(projectFingerprints.projectId, candidate.id),
+        refVisibilityCond,
+        or(...prefilterClauses),
+      ),
+    )
     .limit(200);
 
   const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });

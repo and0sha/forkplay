@@ -60,6 +60,8 @@ jobs:
         env:
           NEXT_PUBLIC_RPC_URL: http://127.0.0.1:8545
           API_INTERNAL_URL: http://127.0.0.1:3001
+          SANDBOX_PUBLIC_URL: http://127.0.0.1:3001
+          NEXT_PUBLIC_SANDBOX_URL: http://127.0.0.1:3001
 
   supply-chain-audit:
     name: Dependency Security Audit
@@ -153,6 +155,12 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test
 
+      - name: Security audit Rust dependencies (cargo-audit)
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: apps/desktop/src-tauri
+
   python-checks:
     name: Python ML & Native Headless Checks
     runs-on: ubuntu-latest
@@ -168,11 +176,10 @@ jobs:
       - name: Run native game headless check
         run: python apps/api/assets/eyes-of-a-squirrel-native/squirrel_world/main.py --headless-check
 
-      - name: Install Python ML dependencies (CPU)
+      - name: Install Python ML dependencies (pinned CPU wheels)
         run: |
           python -m pip install --upgrade pip
-          pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install numpy pillow transformers sentencepiece protobuf defusedxml
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r apps/api/python/requirements-ml.txt
 
       - name: Run neural embedder self-test
         run: python apps/api/python/neural_embedder.py --self-test
@@ -365,23 +372,98 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
+      - name: Validate Compose configurations (dev & prod)
+        env:
+          POSTGRES_USER: forkplay
+          POSTGRES_PASSWORD: ci-smoke-postgres-password
+          POSTGRES_DB: forkplay
+          REDIS_PASSWORD: ci-smoke-redis-password
+          CHAIN_ID: 84532
+          RPC_URL: https://sepolia.base.org
+          USDC_ADDRESS: "0x0000000000000000000000000000000000000001"
+          REVENUE_SPLIT_DAG_ADDRESS: "0x0000000000000000000000000000000000000002"
+          PATRONAGE_VAULT_ADDRESS: "0x0000000000000000000000000000000000000003"
+          BOUNTY_ESCROW_ADDRESS: "0x0000000000000000000000000000000000000004"
+          LISTING_AND_CURATION_STAKE_ADDRESS: "0x0000000000000000000000000000000000000005"
+          GOVERNANCE_TIMELOCK_ADDRESS: "0x0000000000000000000000000000000000000006"
+          PROTOCOL_TREASURY_ADDRESS: "0x0000000000000000000000000000000000000007"
+          ORACLE_PRIVATE_KEY: "0x1111111111111111111111111111111111111111111111111111111111111111"
+          REGISTRAR_PRIVATE_KEY: "0x2222222222222222222222222222222222222222222222222222222222222222"
+          LOCKER_PRIVATE_KEY: "0x3333333333333333333333333333333333333333333333333333333333333333"
+          ARBITRATOR_PRIVATE_KEY: "0x4444444444444444444444444444444444444444444444444444444444444444"
+          SLASHER_PRIVATE_KEY: "0x5555555555555555555555555555555555555555555555555555555555555555"
+          RESOLVER_PRIVATE_KEY: "0x6666666666666666666666666666666666666666666666666666666666666666"
+          MANIFEST_SIGNING_PRIVATE_KEY: "7777777777777777777777777777777777777777777777777777777777777777"
+          SESSION_SECRET: ci-smoke-session-secret-minimum-32-characters
+          GITHUB_TOKEN: ghp_cismoketesttoken00000000000000000000
+          GITHUB_WEBHOOK_SECRET: ci-smoke-github-webhook-secret
+          WEB_PUBLIC_URL: https://forkplay.example
+          API_PUBLIC_URL: https://api.forkplay.example
+          NEXT_PUBLIC_API_URL: https://api.forkplay.example
+          SANDBOX_PUBLIC_URL: https://sandbox.forkplay.example
+          NEXT_PUBLIC_SANDBOX_URL: https://sandbox.forkplay.example
+          CORS_ORIGIN: https://forkplay.example
+          NEXT_PUBLIC_APP_DOMAIN: forkplay.example
+          NEXT_PUBLIC_CHAIN_ID: 84532
+          NEXT_PUBLIC_RPC_URL: https://sepolia.base.org
+        run: |
+          docker compose -f docker-compose.yml config >/dev/null
+          docker compose -f docker-compose.prod.yml config >/dev/null
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build @forkplay/api migrator image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: Dockerfile.api
+          target: migrator
+          load: true
+          tags: forkplay-api-migrator:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke check migrator offline as non-root node user
+        run: |
+          docker run --rm --network none forkplay-api-migrator:ci ./node_modules/.bin/drizzle-kit --help >/dev/null
+          docker run --rm --network none forkplay-api-migrator:ci pnpm --version >/dev/null
 
       - name: Build @forkplay/api Docker image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.api
-          push: false
+          target: runner
+          load: true
+          tags: forkplay-api:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Smoke check @forkplay/api entrypoint
+        run: |
+          docker run --rm --network none forkplay-api:ci node --check dist/index.js
+          docker run --rm --network none \
+            -e NODE_ENV=development \
+            -e CHAIN_ID=31337 \
+            -e RPC_URL=http://127.0.0.1:8545 \
+            -e DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/forkplay \
+            forkplay-api:ci node -e "import('./dist/config/env.js').then((m) => { if (m.env.CHAIN_ID !== 31337) process.exit(1); })"
 
       - name: Build @forkplay/web Docker image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.web
-          push: false
+          target: runner
+          load: true
+          tags: forkplay-web:ci
+          build-args: |
+            NEXT_PUBLIC_SANDBOX_URL=http://127.0.0.1:3001
+            NEXT_PUBLIC_API_URL=http://localhost:3001
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Smoke check @forkplay/web entrypoint
+        run: |
+          docker run --rm --network none forkplay-web:ci ./node_modules/.bin/next --version

@@ -100,7 +100,7 @@ export async function processGithubWebhookEvent(params: {
       | undefined;
     const prs = checkSuite?.pull_requests ?? [];
     const conclusion = checkSuite?.conclusion;
-    const nextCiStatus =
+    const nextCiStatus: "PENDING" | "PASSING" | "FAILING" =
       checkSuite?.status !== "completed"
         ? "PENDING"
         : conclusion === "success"
@@ -109,6 +109,7 @@ export async function processGithubWebhookEvent(params: {
             ? "PENDING"
             : "FAILING";
 
+    const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
     let updatedCount = 0;
     const openBounties = await db
       .select()
@@ -123,15 +124,28 @@ export async function processGithubWebhookEvent(params: {
 
     for (const pr of prs) {
       if (!pr.number) continue;
+      let resolvedCiStatus: "PENDING" | "PASSING" | "FAILING" = nextCiStatus;
+      let usedLivePr = false;
+      if (octokit.isLive) {
+        try {
+          const livePr = await octokit.getPullRequest(owner, repo, pr.number);
+          resolvedCiStatus = livePr.ciStatus;
+          usedLivePr = true;
+        } catch {
+          // Fall back to check_suite status without overwriting FAILING -> PASSING
+        }
+      }
       for (const bounty of openBounties) {
         const res = await db
           .update(bountySubmissions)
-          .set({ ciStatus: nextCiStatus, updatedAt: new Date() })
+          .set({ ciStatus: resolvedCiStatus, updatedAt: new Date() })
           .where(
             and(
               eq(bountySubmissions.bountyId, bounty.id),
               eq(bountySubmissions.prNumber, pr.number),
-              ...(nextCiStatus === "PENDING" ? [ne(bountySubmissions.ciStatus, "FAILING")] : []),
+              ...((resolvedCiStatus === "PENDING" || resolvedCiStatus === "PASSING") && !usedLivePr
+                ? [ne(bountySubmissions.ciStatus, "FAILING")]
+                : []),
             ),
           )
           .returning({ id: bountySubmissions.id });
@@ -338,15 +352,11 @@ export async function processGithubWebhookEvent(params: {
         );
       }
 
-      // Verify CI status is PASSING
+      // Verify CI status is PASSING (always re-verify live PR check runs when Octokit is live)
       let effectiveCiStatus = matchedSubmission.ciStatus;
-      if (effectiveCiStatus !== "PASSING" && octokit.isLive) {
-        try {
-          const livePr = await octokit.getPullRequest(owner, repo, pr.number);
-          effectiveCiStatus = livePr.ciStatus;
-        } catch {
-          // keep stored status
-        }
+      if (octokit.isLive) {
+        const livePr = await octokit.getPullRequest(owner, repo, pr.number);
+        effectiveCiStatus = livePr.ciStatus;
       }
       if (effectiveCiStatus !== "PASSING") {
         throw new AppError(

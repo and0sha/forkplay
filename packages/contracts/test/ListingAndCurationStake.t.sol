@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {MockUSDC} from "../src/MockUSDC.sol";
 import {RevenueSplitDAG} from "../src/RevenueSplitDAG.sol";
 import {ListingAndCurationStake} from "../src/ListingAndCurationStake.sol";
@@ -366,6 +367,93 @@ contract ListingAndCurationStakeTest is Test {
         blStake.withdrawRefund();
         assertEq(blUsdc.balanceOf(curator), 50e6);
         assertEq(blStake.withdrawableRefunds(curator), 0);
+    }
+
+    function test_R2High09Med12Low03_AuthorizedSlasherPostBondForAndSweepExcess() public {
+        address slasher = makeAddr("slasher");
+        address recovery = makeAddr("recovery");
+        stakeContract.setAuthorizedSlasher(slasher, true);
+
+        // Slasher cannot call onlyOwner admin functions
+        vm.startPrank(slasher);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, slasher));
+        stakeContract.setProtocolTreasury(stranger);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, slasher));
+        stakeContract.setMinListingBondUsdc(1e6);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, slasher));
+        stakeContract.pause();
+        vm.stopPrank();
+
+        // Locker cannot early-release before 30 days
+        vm.startPrank(creator);
+        usdc.approve(address(stakeContract), 50e6);
+        stakeContract.postListingBond(PROJECT_ID, 20e6);
+        vm.stopPrank();
+
+        vm.prank(locker);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
+        stakeContract.releaseListingBond(PROJECT_ID);
+
+        // Authorized slasher can early-release bond cleanly
+        vm.prank(slasher);
+        stakeContract.releaseListingBond(PROJECT_ID);
+        assertEq(stakeContract.totalAccountedUsdc(), 0);
+
+        // postListingBondFor allows locker to post bond on behalf of creator (with splitDag set)
+        RevenueSplitDAG dag = new RevenueSplitDAG();
+        dag.registerProject(PROJECT_ID, creator, bytes32(0), 0, 1000);
+        stakeContract.setSplitDag(address(dag));
+
+        vm.prank(stranger);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
+        stakeContract.postListingBondFor(PROJECT_ID, 15e6, creator);
+
+        usdc.mint(locker, 50e6);
+        vm.startPrank(locker);
+        usdc.approve(address(stakeContract), 15e6);
+        stakeContract.postListingBondFor(PROJECT_ID, 15e6, creator);
+        vm.stopPrank();
+
+        (address depositor, uint256 bondAmt, , bool active, , ) = stakeContract.listingBonds(PROJECT_ID);
+        assertEq(depositor, creator);
+        assertEq(bondAmt, 15e6);
+        assertTrue(active);
+        assertEq(stakeContract.totalAccountedUsdc(), 15e6);
+
+        // Accidental USDC + stray ERC20 can be swept without touching accounted 15e6 bond
+        vm.prank(attacker);
+        usdc.transfer(address(stakeContract), 9e6);
+        MockUSDC stray = new MockUSDC();
+        stray.mint(address(stakeContract), 33e6);
+
+        stakeContract.sweepExcess(address(usdc), recovery);
+        stakeContract.sweepExcess(address(stray), recovery);
+        assertEq(usdc.balanceOf(recovery), 9e6);
+        assertEq(stray.balanceOf(recovery), 33e6);
+        assertEq(usdc.balanceOf(address(stakeContract)), 15e6);
+
+        vm.expectRevert(ListingAndCurationStake.InsufficientExcess.selector);
+        stakeContract.sweepExcess(address(usdc), recovery);
+
+        // Slasher can slash listing bond and curation stake
+        vm.prank(slasher);
+        stakeContract.slashListingBond(PROJECT_ID, treasury);
+        assertEq(usdc.balanceOf(treasury), 15e6);
+        assertEq(stakeContract.totalAccountedUsdc(), 0);
+
+        vm.startPrank(curator);
+        usdc.approve(address(stakeContract), 40e6);
+        bytes32 stakeId = stakeContract.stakeCuration(PROJECT_ID, LIST_SALT, 40e6);
+        vm.stopPrank();
+
+        vm.prank(slasher);
+        stakeContract.slashCuration(stakeId, 2500, treasury);
+        assertEq(stakeContract.totalAccountedUsdc(), 30e6);
+
+        vm.prank(curator);
+        stakeContract.withdrawRefund();
+        assertEq(stakeContract.totalAccountedUsdc(), 0);
+        assertEq(usdc.balanceOf(address(stakeContract)), 0);
     }
 }
 

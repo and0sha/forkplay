@@ -26,13 +26,29 @@ const SAFE_OS_ENV_ALLOWLIST: &[&str] = &[
     "PROGRAMDATA",
     "ALLUSERSPROFILE",
     "WINDIR",
-    "LOCALAPPDATA",
     "TEMP",
     "TMP",
-    "HOME",
-    "USERPROFILE",
     "DISPLAY",
     "WAYLAND_DISPLAY",
+];
+
+const ALLOWED_LAUNCH_LONG_FLAGS: &[&str] = &[
+    "play-seconds",
+    "headless-check",
+    "fullscreen",
+    "windowed",
+    "resolution",
+    "seed",
+    "verbose",
+    "width",
+    "height",
+    "fps",
+    "quality",
+    "lang",
+    "locale",
+    "mute",
+    "no-audio",
+    "vsync",
 ];
 
 pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
@@ -423,8 +439,12 @@ pub fn validate_launch_extra_args(
     for arg in &cleaned {
         if let Some(rest) = arg.strip_prefix("--") {
             let valid_long = match rest.split_once('=') {
-                Some((flag, val)) => is_safe_flag_name(flag) && is_safe_value_token(val),
-                None => is_safe_flag_name(rest),
+                Some((flag, val)) => {
+                    is_safe_flag_name(flag)
+                        && ALLOWED_LAUNCH_LONG_FLAGS.contains(&flag)
+                        && is_safe_value_token(val)
+                }
+                None => is_safe_flag_name(rest) && ALLOWED_LAUNCH_LONG_FLAGS.contains(&rest),
             };
             if !valid_long {
                 return Err(DesktopError::InvalidArgument(format!(
@@ -781,6 +801,9 @@ mod tests {
             })
             .collect();
         assert!(!envs.contains_key("FORKPLAY_TEST_SECRET_TOKEN"));
+        assert!(!envs.contains_key("LOCALAPPDATA"));
+        assert!(!envs.contains_key("HOME"));
+        assert!(!envs.contains_key("USERPROFILE"));
         assert_eq!(envs.get("PYTHONNOUSERSITE").map(String::as_str), Some("1"));
         assert_eq!(
             envs.get("FORKPLAY_PROJECT_SLUG").map(String::as_str),
@@ -998,6 +1021,13 @@ mod tests {
             vec!["--eval".to_string(), "1+1".to_string()],
             vec!["--exec".to_string(), "cmd".to_string()],
             vec!["--unknown_snake".to_string()],
+            vec!["--log-file".to_string(), "out.log".to_string()],
+            vec!["--log-file=out.log".to_string()],
+            vec!["--user-data-dir".to_string(), "data".to_string()],
+            vec!["--write-movie".to_string(), "cap.avi".to_string()],
+            vec!["--scene".to_string(), "evil.tscn".to_string()],
+            vec!["--doctool".to_string()],
+            vec!["--arbitrary-unlisted-flag".to_string()],
         ] {
             assert_eq!(
                 validate_launch_extra_args(&bad_args, 0)
@@ -1022,7 +1052,10 @@ mod tests {
             &[
                 "--play-seconds".to_string(),
                 "3".to_string(),
-                "--headless-check".to_string()
+                "--headless-check".to_string(),
+                "--fullscreen".to_string(),
+                "--seed=42".to_string(),
+                "--resolution=1280x720".to_string(),
             ],
             0
         )

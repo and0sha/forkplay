@@ -213,6 +213,54 @@ export default function PublishProjectPage() {
       const amountUnits = parseUsdcToBaseUnits(bondAmount);
       const onChainId = computeOnChainProjectId(createdSlug);
 
+      const node = (await publicClient.readContract({
+        address: contracts.revenueSplitDag,
+        abi: revenueSplitDagAbi,
+        functionName: "nodes",
+        args: [onChainId],
+      })) as readonly [
+        `0x${string}`,
+        `0x${string}`,
+        `0x${string}`,
+        number,
+        number,
+        number,
+        boolean,
+      ];
+
+      let registeredPayout = node[0];
+      const isRegistered = node[6];
+
+      if (!isRegistered) {
+        const parsedPct = Number.parseFloat(minUpstreamPct);
+        const minUpstreamBps = Math.max(
+          0,
+          Math.min(5000, Math.round((Number.isFinite(parsedPct) ? parsedPct : 10) * 100)),
+        );
+        const sig = await api.createSlugRegistrationSig(createdSlug, {
+          payoutAddress: walletAddress,
+          upstreamBps: 0,
+          minUpstreamBps,
+        });
+        const regTx = await writeContractAsync({
+          address: contracts.revenueSplitDag,
+          abi: revenueSplitDagAbi,
+          functionName: "registerProjectWithSig",
+          args: [
+            sig.projectId,
+            sig.payout,
+            sig.parentId,
+            sig.upstreamBps,
+            sig.minUpstreamBps,
+            BigInt(sig.deadline),
+            BigInt(sig.nonce),
+            sig.signature,
+          ],
+        });
+        await publicClient.waitForTransactionReceipt({ hash: regTx });
+        registeredPayout = sig.payout;
+      }
+
       const allowance = (await publicClient.readContract({
         address: contracts.mockUsdc,
         abi: mockUsdcAbi,
@@ -230,12 +278,24 @@ export default function PublishProjectPage() {
         await publicClient.waitForTransactionReceipt({ hash: approveHash });
       }
 
-      const bondTx = await writeContractAsync({
-        address: contracts.listingAndCurationStake,
-        abi: listingAndCurationStakeAbi,
-        functionName: "postListingBond",
-        args: [onChainId, amountUnits],
-      });
+      const usePostFor =
+        registeredPayout && registeredPayout.toLowerCase() !== walletAddress.toLowerCase();
+
+      const bondTx = await writeContractAsync(
+        usePostFor
+          ? {
+              address: contracts.listingAndCurationStake,
+              abi: listingAndCurationStakeAbi,
+              functionName: "postListingBondFor",
+              args: [onChainId, amountUnits, registeredPayout],
+            }
+          : {
+              address: contracts.listingAndCurationStake,
+              abi: listingAndCurationStakeAbi,
+              functionName: "postListingBond",
+              args: [onChainId, amountUnits],
+            },
+      );
       await publicClient.waitForTransactionReceipt({ hash: bondTx });
 
       await api.confirmBond(createdSlug, bondTx);

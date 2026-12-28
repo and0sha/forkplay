@@ -125,7 +125,7 @@ export function normalizeSandboxAssetPath(
   }
 
   const normalized = segments.join("/");
-  const lower = normalized.toLowerCase();
+  const lower = normalized.toLowerCase().replace(/[.\s/;]+$/, "");
   for (const dangerousExt of ALL_BLOCKED_SANDBOX_EXTENSIONS) {
     if (lower.endsWith(dangerousExt)) {
       throw new AppError(
@@ -139,6 +139,10 @@ export function normalizeSandboxAssetPath(
   return normalized;
 }
 
+const SANDBOX_ZIP_CACHE_MAX_ENTRIES = 32;
+const SANDBOX_ZIP_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+const SANDBOX_ZIP_CACHE_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
+
 interface ParsedZipMetaEntry {
   normalizedName: string;
   compressionMethod: number;
@@ -151,20 +155,32 @@ function parseZipMetaForSandbox(
   options?: { maxEntries?: number; maxTotalBytes?: number },
 ): { metaEntries: ParsedZipMetaEntry[]; maxTotalBytes: number } {
   const maxEntries = options?.maxEntries ?? MAX_SANDBOX_ZIP_ENTRIES;
-  const maxTotalBytes = options?.maxTotalBytes ?? env.MAX_UPLOAD_BYTES * 2;
+  const maxTotalBytes = options?.maxTotalBytes ?? SANDBOX_ZIP_CACHE_MAX_BUNDLE_BYTES;
 
   if (zipBuffer.length < 22) {
     throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Invalid ZIP archive (too small)");
   }
 
-  // Locate End of Central Directory (0x06054b50)
+  // Locate End of Central Directory (0x06054b50) with exact comment-length boundary check
   const minOffset = Math.max(0, zipBuffer.length - 65_557);
   let eocdOffset = -1;
+  let signatureCount = 0;
   for (let i = zipBuffer.length - 22; i >= minOffset; i -= 1) {
     if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
+      signatureCount += 1;
+      const commentLen = zipBuffer.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === zipBuffer.length && eocdOffset === -1) {
+        eocdOffset = i;
+      }
     }
+  }
+
+  if (signatureCount > 1) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      "Corrupt ZIP archive (multiple EOCD signatures)",
+    );
   }
 
   if (eocdOffset === -1) {
@@ -191,12 +207,11 @@ function parseZipMetaForSandbox(
     );
   }
 
-  if (entryCount === 0 && (centralDirOffset !== 0 || centralDirSize !== 0)) {
-    throw new AppError(
-      400,
-      ApiErrorCode.VALIDATION_ERROR,
-      "Unexpected preamble bytes before empty ZIP archive",
-    );
+  if (
+    entryCount === 0 &&
+    (zipBuffer.length > 22 || centralDirOffset !== 0 || centralDirSize !== 0)
+  ) {
+    throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Unexpected bytes in empty ZIP archive");
   }
 
   const metaEntries: ParsedZipMetaEntry[] = [];
@@ -240,6 +255,15 @@ function parseZipMetaForSandbox(
     }
 
     if (rawName.endsWith("/")) {
+      const dirCandidate = rawName.replace(/[.\s/;]+$/, "");
+      normalizeSandboxAssetPath(dirCandidate, { decodeUri: false });
+      if (compressedSize !== 0 || uncompressedSize !== 0) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `ZIP directory entry "${rawName}" must not contain payload bytes`,
+        );
+      }
       continue;
     }
 
@@ -394,20 +418,18 @@ export async function extractZipEntriesSafeAsync(
   return files;
 }
 
-const SANDBOX_ZIP_CACHE_MAX_ENTRIES = 32;
-const SANDBOX_ZIP_CACHE_MAX_BYTES = 128 * 1024 * 1024;
-const SANDBOX_ZIP_CACHE_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
-
 interface SandboxZipCacheEntry {
   entries: Map<string, Buffer>;
   totalBytes: number;
 }
 
 const sandboxZipCache = new Map<string, SandboxZipCacheEntry>();
+const inFlightZipExtracts = new Map<string, Promise<Map<string, Buffer> | null>>();
 let sandboxZipCacheBytes = 0;
 
 export function clearSandboxZipCache(): void {
   sandboxZipCache.clear();
+  inFlightZipExtracts.clear();
   sandboxZipCacheBytes = 0;
 }
 
@@ -456,14 +478,28 @@ export async function getCachedSandboxZipEntries(params: {
     return cached.entries;
   }
 
-  const zipBuf = await readSandboxBundleBuffer(params.bundleStorageKey);
-  if (!zipBuf) {
-    return null;
+  const existingInFlight = inFlightZipExtracts.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  const entries = await extractZipEntriesSafeAsync(zipBuf);
-  setSandboxZipCacheEntry(cacheKey, entries);
-  return entries;
+  const promise = (async () => {
+    const zipBuf = await readSandboxBundleBuffer(params.bundleStorageKey);
+    if (!zipBuf) {
+      return null;
+    }
+
+    const entries = await extractZipEntriesSafeAsync(zipBuf);
+    setSandboxZipCacheEntry(cacheKey, entries);
+    return entries;
+  })();
+
+  inFlightZipExtracts.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightZipExtracts.delete(cacheKey);
+  }
 }
 
 function sha256Hex(data: string | Buffer): string {
@@ -964,8 +1000,10 @@ export function buildSandboxCspHeader(params: {
 
   const configuredWeb = tryExtractOrigin(env.WEB_PUBLIC_URL);
   const configuredApi = tryExtractOrigin(env.API_PUBLIC_URL);
+  const configuredSandbox = tryExtractOrigin(env.SANDBOX_PUBLIC_URL);
   if (configuredWeb) webOrigins.add(configuredWeb);
   if (configuredApi) apiOrigins.add(configuredApi);
+  if (configuredSandbox) apiOrigins.add(configuredSandbox);
 
   for (const origin of env.CORS_ORIGIN.split(",")) {
     const parsed = tryExtractOrigin(origin);

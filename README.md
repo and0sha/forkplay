@@ -90,7 +90,8 @@ ForkPlay is an open-source alternative to closed storefronts and rigid patronage
                       v                                          v
 +---------------------------------------------------------------------------------+
 |                   Fastify 5 API, WS Relay & Workers (apps/api :3001)            |
-|  SIWE · GitHub OAuth · TON Proof · Dev Auth  |  Drizzle ORM (51 Tables)         |
+| `ForkPlay` (Fastify 5 API, WS Relay & Workers) |
+|  SIWE · GitHub OAuth · TON Proof · Dev Auth  |  Drizzle ORM (53 Tables)         |
 |  WebRTC/WS Relay · S3/R2 + MalwareScanner    |  viem Indexer · Octokit Webhooks |
 +----------+-------------------+------------------------+-------------------------+
            |                   |                        |
@@ -98,7 +99,7 @@ ForkPlay is an open-source alternative to closed storefronts and rigid patronage
 +--------------------+  +---------------------+  +--------------------------------+
 | PostgreSQL 16/18   |  | Python Neural Worker|  | Foundry Anvil / EVM L2 (:8545) |
 | pgvector HNSW      |  | BGE-M3 (1024-D)     |  | MockUSDC · RevenueSplitDAG     |
-| 51 Drizzle Tables  |  | SigLIP / CLIP (768) |  | PatronageVault · BountyEscrow  |
+| 53 Drizzle Tables  |  | SigLIP / CLIP (768) |  | PatronageVault · BountyEscrow  |
 | (+ Redis BullMQ)   |  | (+ Gemini REST opt.)|  | ListingAndCurationStake        |
 +--------------------+  +---------------------+  +--------------------------------+
                                                  ^
@@ -114,17 +115,20 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for full database schemas, contract invar
 
 ## Quick Start (Docker Compose)
 
-Prerequisites: **Docker** and **Docker Compose v2**.
+Prerequisites: **Docker**, **Docker Compose v2**, and **Foundry** (or `pnpm contracts:install` on the host before starting `contracts-deploy`).
 
-1. **Clone and prepare environment variables:**
+1. **Clone, install Solidity dependencies, and prepare environment variables:**
 
    ```bash
    git clone https://github.com/and0sha/forkplay.git
    cd forkplay
+   pnpm contracts:install
    cp .env.example .env
    ```
 
-2. **Start the full stack in one command:**
+   > **Demo Seeding:** `AUTO_SEED` defaults to `false`. To automatically seed the showcase demo world on first boot in local dev, set `AUTO_SEED=true` in `.env` (or run `pnpm db:seed` after startup).
+
+2. **Start the local Anvil dev stack (`docker-compose.yml`):**
 
    ```bash
    docker compose up --build
@@ -133,9 +137,12 @@ Prerequisites: **Docker** and **Docker Compose v2**.
 This automatically:
 
 - Starts `postgres` (`pgvector/pgvector:pg16`, port `5432`), `redis` (port `6379`), and `anvil` (port `8545`, chain ID `31337`) with persistent volumes and healthchecks.
-- Runs `contracts-deploy` to deploy all 5 Solidity contracts onto Anvil via `DeployLocal.s.sol`.
-- Applies all 7 Drizzle migrations (`0000`–`0006`), seeds the demo world (`AUTO_SEED=true` when empty), and starts the Fastify API on **http://localhost:3001**.
+- Runs `db-migrate` (`Dockerfile.api` `migrator` target) to apply all 11 Drizzle migrations (`0000`–`0010`) before the API starts.
+- Runs `contracts-deploy` to deploy all 5 Solidity contracts onto Anvil via `DeployLocal.s.sol` (using cached `packages/contracts/lib` from `pnpm contracts:install`).
+- Starts the Fastify API on **http://localhost:3001** (with isolated sandbox origin `SANDBOX_PUBLIC_URL=http://127.0.0.1:3001`).
 - Builds and launches the Next.js frontend on **http://localhost:3000** (hydrating contract addresses dynamically from `/api/health`).
+
+> **Production Compose (`docker-compose.prod.yml`):** Production deployments use `docker compose -f docker-compose.prod.yml up -d --build`, which runs `NODE_ENV=production`, omits Anvil/`contracts-deploy`, and strictly requires all non-default secrets, operational keys (`ORACLE_PRIVATE_KEY`, `REGISTRAR_PRIVATE_KEY`, `LOCKER_PRIVATE_KEY`, `ARBITRATOR_PRIVATE_KEY`, `SLASHER_PRIVATE_KEY`, `RESOLVER_PRIVATE_KEY`, `MANIFEST_SIGNING_PRIVATE_KEY`), `GOVERNANCE_TIMELOCK_ADDRESS`, contract addresses, and distinct `SANDBOX_PUBLIC_URL` / `NEXT_PUBLIC_SANDBOX_URL` origins via `${VAR:?}` checks.
 
 ---
 
@@ -274,11 +281,12 @@ When `AUTO_SEED=true` (or via `pnpm db:seed`), ForkPlay provisions a complete en
 
 ```text
 forkplay/
-├── .github/workflows/ci.yml              # Lint, typecheck, build, Forge, unit/integration & E2E CI
-├── docker-compose.yml                    # Full local/demo container stack (pgvector + Redis + Anvil)
-├── Dockerfile.api                        # Multi-stage @forkplay/api image
+├── .github/workflows/ci.yml              # Lint, typecheck, build, Forge, cargo audit, unit/integration & E2E CI
+├── docker-compose.yml                    # Local dev/demo container stack (pgvector + Redis + Anvil + db-migrate)
+├── docker-compose.prod.yml               # Hardened production container stack (strict ${VAR:?} secrets, no Anvil)
+├── Dockerfile.api                        # Multi-stage @forkplay/api image (base, builder, migrator, runner)
 ├── Dockerfile.web                        # Multi-stage @forkplay/web image
-├── ARCHITECTURE.md                       # System architecture, 51-table DB schema & contract math
+├── ARCHITECTURE.md                       # System architecture, 53-table DB schema & contract math
 ├── CONTRIBUTING.md                       # Development workflow & PR guidelines
 ├── SECURITY.md                           # Threat model & responsible disclosure
 ├── LICENSE                               # MIT License for the ForkPlay platform
@@ -286,15 +294,15 @@ forkplay/
 │   ├── AGENT_MODDING_PROTOCOL.md         # Guide for AI coding agents & modders
 │   └── FORKPLAY_REVENUE_SHARE_LICENSE.md # Source-available revenue-share license template
 ├── packages/
-│   ├── contracts/                        # Solidity ^0.8.24 + Foundry unit/fuzz/invariant tests (35)
+│   ├── contracts/                        # Solidity ^0.8.24 + Foundry unit/fuzz/invariant tests
 │   ├── shared/                           # Zod schemas, forkplay.json, split math, ABIs & EN/RU/JA i18n
 │   ├── provenance/                       # Winnowing/SimHash clone detector, Fork-Diff, visual & ranking
 │   └── mcp/                              # @forkplay/mcp stdio server & `forkplay` agent CLI
 ├── apps/
-│   ├── api/                              # Fastify 5 API, WS Relay, Drizzle (51 tables), Python embedder
+│   ├── api/                              # Fastify 5 API, WS Relay, Drizzle (53 tables, 0000–0010), Python embedder
 │   ├── web/                              # Next.js 15 App Router, Play Sandbox, Sankey, React Flow DAG
 │   └── desktop/                          # Rust + Tauri v2 native desktop platform & Cartridge Deck shell
-└── e2e/                                  # Playwright full-stack E2E suite (scenarios 1–9 + UI, 28 tests)
+└── e2e/                                  # Playwright full-stack E2E suite (scenarios 1–9 + UI)
 ```
 
 ---
@@ -304,16 +312,16 @@ forkplay/
 Run the full verification suite locally before opening a pull request:
 
 ```bash
-pnpm contracts:test   # Runs `forge test -vvv` in packages/contracts (35 unit/fuzz/invariant tests)
+pnpm contracts:test   # Runs `forge test -vvv` in packages/contracts
 pnpm lint             # ESLint across the monorepo
 pnpm typecheck        # Strict TypeScript checks across all packages/apps
 pnpm format:check     # Prettier formatting check across the workspace
-pnpm test             # Vitest unit & integration tests (169 tests; requires Postgres)
+pnpm test             # Vitest unit & integration tests (requires Postgres)
 pnpm build            # Production build for all packages and Next.js
-pnpm test:e2e         # Full-stack Playwright + Anvil + API + Web E2E suite (28 tests)
+pnpm test:e2e         # Full-stack Playwright + Anvil + API + Web E2E suite
 
 # Rust desktop & Python neural/native checks
-cd apps/desktop/src-tauri && cargo fmt --check && cargo clippy -- -D warnings && cargo test
+cd apps/desktop/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 python apps/api/python/neural_embedder.py --self-test
 python apps/api/assets/eyes-of-a-squirrel-native/squirrel_world/main.py --headless-check
 ```

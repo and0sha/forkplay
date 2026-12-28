@@ -17,6 +17,7 @@ import { curationEntries, curationLists, db, projects, users } from "../db/index
 import { requireAuth, toUserSummary } from "../services/auth/session.js";
 import {
   contractAddresses,
+  readOnChainCurationStake,
   recordIndexedEventTx,
   verifyTxAnyEvent,
   verifyTxEvent,
@@ -198,13 +199,6 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
-      verifiedStake = await verifyTxEvent({
-        txHash: body.txHash as `0x${string}`,
-        contractAddress: contractAddresses.listingAndCurationStake,
-        abi: listingAndCurationStakeAbi,
-        expectedEventName: "CurationStaked",
-      });
-
       const targetOnChainProjectId = (
         project.onChainProjectId ?? computeOnChainProjectId(project.slug)
       ).toLowerCase();
@@ -213,6 +207,15 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
         targetOnChainProjectId,
         list.slug,
       ).toLowerCase();
+
+      verifiedStake = await verifyTxEvent({
+        txHash: body.txHash as `0x${string}`,
+        contractAddress: contractAddresses.listingAndCurationStake,
+        abi: listingAndCurationStakeAbi,
+        expectedEventName: "CurationStaked",
+        predicate: (args) =>
+          typeof args.stakeId === "string" && args.stakeId.toLowerCase() === onChainStakeId,
+      });
 
       const eventProjectId =
         typeof verifiedStake.args.projectId === "string"
@@ -373,6 +376,9 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
         contractAddress: contractAddresses.listingAndCurationStake,
         abi: listingAndCurationStakeAbi,
         expectedEventNames: expectedEvents,
+        predicate: (args) =>
+          typeof args.stakeId === "string" &&
+          args.stakeId.toLowerCase() === entry.onChainStakeId!.toLowerCase(),
       });
 
       const eventStakeId =
@@ -386,7 +392,35 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
+      const liveStake = await readOnChainCurationStake(entry.onChainStakeId as `0x${string}`);
+      if (verified.eventName === "CurationUnstakeRequested") {
+        if (!liveStake.active || liveStake.slashed || liveStake.unbondingEndsAt === 0n) {
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            "On-chain curation stake is not in UNBONDING state",
+          );
+        }
+      } else if (verified.eventName === "CurationUnstaked") {
+        if (liveStake.active || liveStake.slashed) {
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            "On-chain curation stake is still active or slashed",
+          );
+        }
+      }
+
       const updated = await db.transaction(async (tx) => {
+        const [lockedEntry] = await tx
+          .select()
+          .from(curationEntries)
+          .where(eq(curationEntries.id, entry.id))
+          .for("update");
+        if (!lockedEntry) {
+          throw new AppError(404, ApiErrorCode.NOT_FOUND, "Curation entry not found");
+        }
+
         const dedup = await recordIndexedEventTx(tx, {
           chainId: env.CHAIN_ID,
           contractAddress: verified.contractAddress,
@@ -397,17 +431,20 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
           payloadJson: verified.args,
         });
         if (!dedup.inserted) {
-          // eventStakeId === entry.onChainStakeId was verified above; if passive indexer already
-          // transitioned this entry's status, return the current entry idempotently.
-          if (verified.eventName === "CurationUnstakeRequested" && entry.status === "UNBONDING") {
-            return entry;
+          if (
+            verified.eventName === "CurationUnstakeRequested" &&
+            (lockedEntry.status === "UNBONDING" || lockedEntry.status === "UNSTAKED")
+          ) {
+            return lockedEntry;
           }
-          if (verified.eventName === "CurationUnstaked" && entry.status === "UNSTAKED") {
-            return entry;
+          if (verified.eventName === "CurationUnstaked" && lockedEntry.status === "UNSTAKED") {
+            return lockedEntry;
           }
-          if (verified.eventName === "CurationUnstakeRequested" && entry.status === "UNSTAKED") {
-            return entry;
-          }
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            `Transaction ${body.txHash} has already been processed and does not match current stake state (${lockedEntry.status})`,
+          );
         }
 
         if (verified.eventName === "CurationUnstakeRequested") {

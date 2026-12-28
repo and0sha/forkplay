@@ -4,11 +4,13 @@
   "windows": ["main"],
   "remote": {
     "urls": [
+      "https://forkplay.app/*",
+      "https://*.forkplay.app/*",
       "http://localhost:3000/*",
       "https://localhost:3000/*",
       "http://127.0.0.1:3000/*",
       "https://127.0.0.1:3000/*"
     ]
   },
-  "permissions": ["core:default"]
+  "permissions": ["core:app:allow-version", "core:event:allow-listen", "core:event:allow-unlisten"]
 }

@@ -725,7 +725,12 @@ export async function getProjectAnalytics(params: {
 
   const nowMs = Date.now();
   const sinceDate = getWindowSinceDate(params.window, nowMs);
-  const descendants = await getProjectDescendants(project.id);
+  const allDescendants = await getProjectDescendants(project.id);
+  const canViewNonPublicProject = (projectCreatorId: string): boolean =>
+    Boolean(params.caller && (params.caller.isModerator || params.caller.id === projectCreatorId));
+  const descendants = allDescendants.filter(
+    (d) => d.discoveryStatus === "PUBLIC" || canViewNonPublicProject(d.creatorId),
+  );
   const descendantById = new Map(descendants.map((d) => [d.projectId, d]));
   const descendantIds = descendants.map((d) => d.projectId);
   const scopeProjectIds = [project.id, ...descendantIds];
@@ -1050,7 +1055,6 @@ export async function getCreatorAnalytics(params: {
   const curatorReferredGrossMicro = await computeCuratorReferredGrossMicro({
     scopeProjectIds: ecosystemProjectIds,
     curatorLedgerEntries: paidOutCuratorEntries,
-    curatorUserIdFilter: user.id,
     publicOnly: !includeNonPublic,
     caller: params.caller ?? null,
     sinceDate,

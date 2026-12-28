@@ -399,7 +399,7 @@ export function DevlogsPanel({
                     ) : null}
                   </div>
                   <div className="mt-1 font-mono text-[11px] text-[#4e5258]">
-                    {item.authorName} · {formatRelativeDate(item.createdAt)}
+                    {item.authorName} · {formatRelativeDate(item.createdAt, locale)}
                   </div>
                 </div>
 

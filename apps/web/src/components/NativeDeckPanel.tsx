@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Check, Copy, Cpu, Download, Play, ShieldCheck, Square } from "lucide-react";
+import { Check, Copy, Cpu, Download, Lock, Play, ShieldCheck, Square } from "lucide-react";
 import type { DesktopActiveSession, NativeLaunchConfig } from "@forkplay/shared";
 import { api } from "@/lib/api";
 import {
@@ -21,11 +21,15 @@ import { useAuth } from "@/components/Providers";
 import { playKeyClick } from "@/lib/sfx";
 import { cn, formatPlaytime, toSafeHref } from "@/lib/utils";
 
+type NativeLaunchDisplay = Omit<NativeLaunchConfig, "downloadUrl"> & {
+  downloadUrl: string | null;
+};
+
 interface NativeAssetSummary {
   id: string;
   versionTag: string;
   title: string;
-  url: string;
+  url: string | null;
   sha256: string | null;
   sizeBytes: number | null;
   trustTier: string;
@@ -35,7 +39,8 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
   const { user } = useAuth();
   const { locale, dict } = useT();
   const [desktopMode, setDesktopMode] = useState(false);
-  const [nativeLaunch, setNativeLaunch] = useState<NativeLaunchConfig | null>(null);
+  const [gatedLocked, setGatedLocked] = useState(false);
+  const [nativeLaunch, setNativeLaunch] = useState<NativeLaunchDisplay | null>(null);
   const [releaseAsset, setReleaseAsset] = useState<NativeAssetSummary | null>(null);
   const [installedGame, setInstalledGame] = useState<InstalledNativeGame | null>(null);
   const [activeSession, setActiveSession] = useState<DesktopActiveSession | null>(null);
@@ -69,11 +74,13 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
       try {
         const res = await api.getProjectNativeManifest(slug);
         if (!cancelled) {
+          setGatedLocked(Boolean(res.gatedLocked));
           setNativeLaunch(res.nativeLaunch);
           setReleaseAsset(res.releaseAsset);
         }
       } catch {
         if (!cancelled) {
+          setGatedLocked(false);
           setNativeLaunch(null);
           setReleaseAsset(null);
         }
@@ -123,7 +130,8 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
     return null;
   }
 
-  const expectedSha = releaseAsset?.sha256 || nativeLaunch.sha256;
+  const expectedSha = releaseAsset?.sha256 || nativeLaunch.sha256 || null;
+  const safeDownloadUrl = toSafeHref(nativeLaunch.downloadUrl);
   const isRunning = Boolean(activeSession) || Boolean(installedGame?.running);
 
   async function handleInstall() {
@@ -199,6 +207,7 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
   }
 
   async function handleCopySha() {
+    if (!expectedSha) return;
     try {
       await navigator.clipboard.writeText(expectedSha);
       setCopiedSha(true);
@@ -239,18 +248,20 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
             </span>
           ) : null}
         </div>
-        <button
-          type="button"
-          onClick={() => void handleCopySha()}
-          className="mt-1.5 inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#45494f] hover:text-[#b83600]"
-        >
-          {copiedSha ? (
-            <Check className="h-3.5 w-3.5 text-[#0b6b49]" aria-hidden="true" />
-          ) : (
-            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-          )}
-          SHA-256: {expectedSha.slice(0, 16)}…
-        </button>
+        {expectedSha ? (
+          <button
+            type="button"
+            onClick={() => void handleCopySha()}
+            className="mt-1.5 inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#45494f] hover:text-[#b83600]"
+          >
+            {copiedSha ? (
+              <Check className="h-3.5 w-3.5 text-[#0b6b49]" aria-hidden="true" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            SHA-256: {expectedSha.slice(0, 12)}…
+          </button>
+        ) : null}
       </div>
 
       {desktopMode && (isRunning || livePlaytimeSecs > 0) ? (
@@ -285,18 +296,29 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
       {desktopMode ? (
         <div className="mt-3 flex flex-wrap gap-2">
           {!installedGame ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                playKeyClick();
-                void handleInstall();
-              }}
-              className="hw-btn-orange inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 font-mono text-xs font-bold uppercase"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              {dict.desktop.install}
-            </button>
+            gatedLocked ? (
+              <a
+                href="#tiers"
+                onClick={playKeyClick}
+                className="hw-btn-yellow inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 font-mono text-xs font-bold uppercase"
+              >
+                <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                {dict.desktop.unlock}
+              </a>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  playKeyClick();
+                  void handleInstall();
+                }}
+                className="hw-btn-orange inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 font-mono text-xs font-bold uppercase"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                {dict.desktop.install}
+              </button>
+            )
           ) : isRunning ? (
             <button
               type="button"
@@ -341,15 +363,26 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
         </div>
       ) : (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-          <a
-            href={toSafeHref(nativeLaunch.downloadUrl) ?? "#"}
-            download
-            onClick={playKeyClick}
-            className="hw-btn-dark inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 font-mono text-xs font-bold uppercase"
-          >
-            <Download className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
-            {dict.desktop.install}
-          </a>
+          {gatedLocked || !safeDownloadUrl ? (
+            <a
+              href="#tiers"
+              onClick={playKeyClick}
+              className="hw-btn-yellow inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 font-mono text-xs font-bold uppercase"
+            >
+              <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+              {dict.desktop.unlock}
+            </a>
+          ) : (
+            <a
+              href={safeDownloadUrl}
+              download
+              onClick={playKeyClick}
+              className="hw-btn-dark inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 font-mono text-xs font-bold uppercase"
+            >
+              <Download className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
+              {dict.desktop.install}
+            </a>
+          )}
           <span className="font-mono text-[10px] uppercase text-[#4e5258]">Tauri v2</span>
         </div>
       )}

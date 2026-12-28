@@ -18,9 +18,11 @@ contract VaultDAGHandler is Test {
     address public immutable creatorA;
     address public immutable creatorB;
     address public immutable treasury;
+    uint256 public immutable quotePk;
 
     uint256 public totalPaid;
     uint256 public totalWithdrawn;
+    uint256 public nextNonce = 1;
 
     constructor(
         MockUSDC usdc_,
@@ -30,7 +32,8 @@ contract VaultDAGHandler is Test {
         bytes32 projectB_,
         address creatorA_,
         address creatorB_,
-        address treasury_
+        address treasury_,
+        uint256 quotePk_
     ) {
         usdc = usdc_;
         dag = dag_;
@@ -40,17 +43,46 @@ contract VaultDAGHandler is Test {
         creatorA = creatorA_;
         creatorB = creatorB_;
         treasury = treasury_;
+        quotePk = quotePk_;
     }
 
     function subscribe(uint160 patronSeed, uint256 amountSeed, uint64 durationSeed) external {
         address patron = address(uint160(bound(patronSeed, 600, 610)));
         uint256 amount = bound(amountSeed, vault.MIN_SUBSCRIPTION_AMOUNT(), 10_000e6);
         uint64 duration = uint64(bound(durationSeed, 1 days, 365 days));
+        uint256 nonce = nextNonce++;
+        uint256 sigExpiry = block.timestamp + 1 hours;
+
+        bytes32 structHash = keccak256(
+            abi.encode(
+                vault.TIER_QUOTE_TYPEHASH(),
+                projectB,
+                uint256(1),
+                vault.MIN_SUBSCRIPTION_AMOUNT(),
+                duration,
+                sigExpiry,
+                nonce
+            )
+        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", vault.domainSeparator(), structHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(quotePk, digest);
+        bytes memory sig = abi.encodePacked(r, s, v);
 
         usdc.mint(patron, amount);
         vm.startPrank(patron);
         usdc.approve(address(vault), amount);
-        vault.subscribe(projectB, 1, amount, duration, address(0), 0);
+        vault.subscribeWithSig(
+            projectB,
+            1,
+            amount,
+            vault.MIN_SUBSCRIPTION_AMOUNT(),
+            duration,
+            address(0),
+            0,
+            sigExpiry,
+            nonce,
+            sig
+        );
         vm.stopPrank();
 
         totalPaid += amount;
@@ -113,6 +145,11 @@ contract PatronageVaultTest is Test {
 
         quoteSigner = vm.addr(quotePk);
         vault.setQuoteSigner(quoteSigner);
+
+        vm.startPrank(creatorB);
+        vault.setTierConfig(FORK_B, 1, 10e6, 30 days, true);
+        vault.setTierConfig(FORK_B, 2, 10e6, 30 days, true);
+        vm.stopPrank();
 
         usdc.mint(patron, 1_000e6);
         usdc.mint(curator, 100e6);
@@ -367,6 +404,134 @@ contract PatronageVaultTest is Test {
         assertEq(dag.accountedBalances(address(usdc)), 39);
         assertEq(usdc.balanceOf(address(vault)), 0);
     }
+
+    function test_R2High08_UnconfiguredTierRevertsTierInactive() public {
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 50e6);
+
+        // Tier 99 was never configured -> fail-closed TierInactive()
+        vm.expectRevert(PatronageVault.TierInactive.selector);
+        vault.subscribe(FORK_B, 99, 10e6, 30 days, address(0), 0);
+
+        // Unknown project with unconfigured tier 1 -> fail-closed TierInactive()
+        vm.expectRevert(PatronageVault.TierInactive.selector);
+        vault.subscribe(GAME_A, 1, 10e6, 30 days, address(0), 0);
+        vm.stopPrank();
+    }
+
+    function test_R2Crit02_TierSwitchConvertsProportionalRateInsteadOfStacking() public {
+        uint256 startTs = 1_700_000_000;
+        vm.warp(startTs);
+
+        // Configure Cheap tier (1: $1 / 365 days) and VIP tier (2: $100 / 30 days) on GAME_A
+        vm.startPrank(creatorA);
+        vault.setTierConfig(GAME_A, 1, 1e6, 365 days, true);
+        vault.setTierConfig(GAME_A, 2, 100e6, 30 days, true);
+        vault.setTierConfig(GAME_A, 3, 5e6, 30 days, true);
+        vm.stopPrank();
+
+        usdc.mint(patron, 500e6);
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 500e6);
+
+        // 1. Buy Cheap tier ($1 / 365d) twice -> same-tier stacks to 730 days
+        vault.subscribe(GAME_A, 1, 1e6, 365 days, address(0), 0);
+        vault.subscribe(GAME_A, 1, 1e6, 365 days, address(0), 0);
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(startTs) + 730 days);
+        assertEq(vault.subscriptionTier(GAME_A, patron), 1);
+
+        // 2. Switch from Cheap ($1/365d, 730d remaining = $2 value) to VIP ($100/30d)
+        // Expected converted = (730d * 1e6 * 30d) / (365d * 100e6) = 0.6 days = 51840 seconds
+        vault.subscribe(GAME_A, 2, 100e6, 30 days, address(0), 0);
+        uint64 expectedVipCarry = uint64((uint256(730 days) * 1e6 * uint256(30 days)) / (uint256(365 days) * 100e6));
+        assertEq(expectedVipCarry, 51840);
+        assertEq(vault.subscriptionTier(GAME_A, patron), 2);
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(startTs) + expectedVipCarry + 30 days);
+
+        // 3. Downgrade from VIP ($100/30d, ~25d remaining) to Mid ($5/30d)
+        // Carryover is capped at remaining (no infinite duration amplification!)
+        vm.warp(startTs + 5 days + expectedVipCarry);
+        uint64 remainingVip = vault.subscriptionExpiry(GAME_A, patron) - uint64(block.timestamp);
+        assertEq(remainingVip, 25 days);
+
+        vault.subscribe(GAME_A, 3, 5e6, 30 days, address(0), 0);
+        assertEq(vault.subscriptionTier(GAME_A, patron), 3);
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(block.timestamp) + 25 days + 30 days);
+        vm.stopPrank();
+    }
+
+    function test_Gate2_OverpaymentDoesNotAmplifyTierSwitch() public {
+        uint256 startTs = 1_700_000_000;
+        vm.warp(startTs);
+
+        // Tier 1 ($1 / 30d) and VIP Tier 2 ($100 / 30d)
+        vm.startPrank(creatorA);
+        vault.setTierConfig(GAME_A, 1, 1e6, 30 days, true);
+        vault.setTierConfig(GAME_A, 2, 100e6, 30 days, true);
+        vm.stopPrank();
+
+        usdc.mint(patron, 500e6);
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 500e6);
+
+        // Attacker buys Tier 1 ($1/30d) x2 = 60d, then overpays $100 once on Tier 1 -> 90d total
+        vault.subscribe(GAME_A, 1, 1e6, 30 days, address(0), 0);
+        vault.subscribe(GAME_A, 1, 1e6, 30 days, address(0), 0);
+        vault.subscribe(GAME_A, 1, 100e6, 30 days, address(0), 0);
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(startTs) + 90 days);
+        // Unit price stored must still be cfg.minAmount (1e6), NOT overpaid 100e6
+        assertEq(vault.subscriptionLastAmount(GAME_A, patron), 1e6);
+
+        // Switch to VIP Tier 2 ($100/30d): 90d of $1/30d = 0.9 days of VIP (77760s), NOT 90 days!
+        vault.subscribe(GAME_A, 2, 100e6, 30 days, address(0), 0);
+        uint64 expectedCarry = uint64((uint256(90 days) * 1e6 * uint256(30 days)) / (uint256(30 days) * 100e6));
+        assertEq(expectedCarry, 77760);
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(startTs) + expectedCarry + 30 days);
+        vm.stopPrank();
+    }
+
+    function test_Gate2_TierIdZeroReverts() public {
+        vm.prank(creatorA);
+        vm.expectRevert(PatronageVault.InvalidTierId.selector);
+        vault.setTierConfig(GAME_A, 0, 10e6, 30 days, true);
+
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 50e6);
+
+        vm.expectRevert(PatronageVault.InvalidTierId.selector);
+        vault.subscribe(GAME_A, 0, 10e6, 30 days, address(0), 0);
+
+        bytes memory sig = _signTierQuote(quotePk, GAME_A, 0, 10e6, 30 days, block.timestamp + 1 hours, 9001);
+        vm.expectRevert(PatronageVault.InvalidTierId.selector);
+        vault.subscribeWithSig(GAME_A, 0, 10e6, 10e6, 30 days, address(0), 0, block.timestamp + 1 hours, 9001, sig);
+        vm.stopPrank();
+    }
+
+    function test_Gate2_DeactivatedZeroedTierBlocksSubscribeWithSig() public {
+        uint256 sigExpiry = block.timestamp + 1 hours;
+        bytes memory sig1 = _signTierQuote(quotePk, GAME_A, 5, 10e6, 30 days, sigExpiry, 9101);
+        bytes memory sig2 = _signTierQuote(quotePk, GAME_A, 5, 10e6, 30 days, sigExpiry, 9102);
+
+        // Deactivate tier 5 with zeroed (0, 0, false)
+        vm.prank(creatorA);
+        vault.setTierConfig(GAME_A, 5, 0, 0, false);
+        assertTrue(vault.tierDeactivated(GAME_A, 5));
+
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 50e6);
+        vm.expectRevert(PatronageVault.TierInactive.selector);
+        vault.subscribeWithSig(GAME_A, 5, 10e6, 10e6, 30 days, address(0), 0, sigExpiry, 9101, sig1);
+        vm.stopPrank();
+
+        // Re-activating clears tierDeactivated and allows subscribeWithSig again
+        vm.prank(creatorA);
+        vault.setTierConfig(GAME_A, 5, 10e6, 30 days, true);
+        assertFalse(vault.tierDeactivated(GAME_A, 5));
+
+        vm.prank(patron);
+        vault.subscribeWithSig(GAME_A, 5, 10e6, 10e6, 30 days, address(0), 0, sigExpiry, 9102, sig2);
+        assertEq(vault.subscriptionTier(GAME_A, patron), 5);
+    }
 }
 
 contract PatronageVaultDAGInvariantTest is Test {
@@ -375,6 +540,7 @@ contract PatronageVaultDAGInvariantTest is Test {
     PatronageVault internal vault;
     VaultDAGHandler internal handler;
 
+    uint256 internal constant QUOTE_PK = 0xCAFE;
     address internal creatorA = makeAddr("invCreatorA");
     address internal creatorB = makeAddr("invCreatorB");
     address internal treasury = makeAddr("invTreasury");
@@ -386,13 +552,14 @@ contract PatronageVaultDAGInvariantTest is Test {
         usdc = new MockUSDC();
         dag = new RevenueSplitDAG();
         vault = new PatronageVault(address(usdc), address(dag), treasury, 250);
+        vault.setQuoteSigner(vm.addr(QUOTE_PK));
 
         dag.setAllowedToken(address(usdc), true);
         dag.setAuthorizedRouter(address(vault), true);
         dag.registerProject(GAME_A, creatorA, bytes32(0), 0, 1500);
         dag.registerProject(FORK_B, creatorB, GAME_A, 3750, 1500);
 
-        handler = new VaultDAGHandler(usdc, dag, vault, GAME_A, FORK_B, creatorA, creatorB, treasury);
+        handler = new VaultDAGHandler(usdc, dag, vault, GAME_A, FORK_B, creatorA, creatorB, treasury, QUOTE_PK);
         targetContract(address(handler));
     }
 

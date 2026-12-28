@@ -475,124 +475,127 @@ export async function upsertCloudSaveSlot(params: {
     "Cloud save stateJson",
   );
 
-  const [existing] = await db
-    .select()
-    .from(cloudSaves)
-    .where(
-      and(
-        eq(cloudSaves.userId, user.id),
-        eq(cloudSaves.projectId, project.id),
-        eq(cloudSaves.slotKey, slotKey),
-      ),
-    )
-    .limit(1);
-
   const now = new Date();
+  const ancestors = await walkVerifiedLineageAncestors(project.id, user, MAX_LINEAGE_DEPTH);
+  const rootProject = ancestors.length > 0 ? ancestors[ancestors.length - 1]!.project : project;
 
-  if (existing) {
-    if (body.expectedRevision !== undefined && existing.revision !== body.expectedRevision) {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`${user.id}:${project.id}`}))`);
+
+    const [existing] = await tx
+      .select()
+      .from(cloudSaves)
+      .where(
+        and(
+          eq(cloudSaves.userId, user.id),
+          eq(cloudSaves.projectId, project.id),
+          eq(cloudSaves.slotKey, slotKey),
+        ),
+      )
+      .limit(1);
+
+    if (existing) {
+      if (body.expectedRevision !== undefined && existing.revision !== body.expectedRevision) {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          `Optimistic concurrency conflict on slot "${slotKey}": expected revision ${body.expectedRevision}, current revision is ${existing.revision}`,
+          { expectedRevision: body.expectedRevision, currentRevision: existing.revision },
+        );
+      }
+
+      await assertCloudSaveQuota(tx, {
+        userId: user.id,
+        projectId: project.id,
+        slotKey,
+        newSizeBytes: sizeBytes,
+        isNewSlot: false,
+      });
+
+      const [updated] = await tx
+        .update(cloudSaves)
+        .set({
+          schemaVersion: body.schemaVersion,
+          stateJson: body.state,
+          stateSha256: sha256,
+          sizeBytes,
+          playtimeSeconds: Math.max(existing.playtimeSeconds, body.playtimeSeconds),
+          revision: existing.revision + 1,
+          updatedAt: now,
+        })
+        .where(and(eq(cloudSaves.id, existing.id), eq(cloudSaves.revision, existing.revision)))
+        .returning();
+
+      if (!updated) {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          `Concurrent modification detected on slot "${slotKey}"`,
+        );
+      }
+
+      return {
+        save: formatCloudSaveRecord(updated, project.slug),
+        created: false,
+      };
+    }
+
+    if (body.expectedRevision !== undefined) {
       throw new AppError(
         409,
         ApiErrorCode.CONFLICT,
-        `Optimistic concurrency conflict on slot "${slotKey}": expected revision ${body.expectedRevision}, current revision is ${existing.revision}`,
-        { expectedRevision: body.expectedRevision, currentRevision: existing.revision },
+        `Optimistic concurrency conflict on slot "${slotKey}": slot does not exist yet (expected revision ${body.expectedRevision})`,
+        { expectedRevision: body.expectedRevision, currentRevision: null },
       );
     }
 
-    await assertCloudSaveQuota(db, {
+    await assertCloudSaveQuota(tx, {
       userId: user.id,
       projectId: project.id,
       slotKey,
       newSizeBytes: sizeBytes,
-      isNewSlot: false,
+      isNewSlot: true,
     });
 
-    const [updated] = await db
-      .update(cloudSaves)
-      .set({
-        schemaVersion: body.schemaVersion,
-        stateJson: body.state,
-        stateSha256: sha256,
-        sizeBytes,
-        playtimeSeconds: Math.max(existing.playtimeSeconds, body.playtimeSeconds),
-        revision: existing.revision + 1,
-        updatedAt: now,
-      })
-      .where(and(eq(cloudSaves.id, existing.id), eq(cloudSaves.revision, existing.revision)))
-      .returning();
+    try {
+      const [inserted] = await tx
+        .insert(cloudSaves)
+        .values({
+          userId: user.id,
+          projectId: project.id,
+          slotKey,
+          revision: 1,
+          schemaVersion: body.schemaVersion,
+          lineageRootProjectId: rootProject.id,
+          stateJson: body.state,
+          stateSha256: sha256,
+          sizeBytes,
+          playtimeSeconds: body.playtimeSeconds,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
 
-    if (!updated) {
-      throw new AppError(
-        409,
-        ApiErrorCode.CONFLICT,
-        `Concurrent modification detected on slot "${slotKey}"`,
-      );
+      if (!inserted) {
+        throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to persist cloud save");
+      }
+
+      return {
+        save: formatCloudSaveRecord(inserted, project.slug),
+        created: true,
+      };
+    } catch (err) {
+      const pgErr = err as { code?: string; cause?: { code?: string } } | null;
+      if (pgErr?.code === "23505" || pgErr?.cause?.code === "23505") {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          `Concurrent creation conflict on slot "${slotKey}"`,
+        );
+      }
+      throw err;
     }
-
-    return {
-      save: formatCloudSaveRecord(updated, project.slug),
-      created: false,
-    };
-  }
-
-  if (body.expectedRevision !== undefined) {
-    throw new AppError(
-      409,
-      ApiErrorCode.CONFLICT,
-      `Optimistic concurrency conflict on slot "${slotKey}": slot does not exist yet (expected revision ${body.expectedRevision})`,
-      { expectedRevision: body.expectedRevision, currentRevision: null },
-    );
-  }
-
-  await assertCloudSaveQuota(db, {
-    userId: user.id,
-    projectId: project.id,
-    slotKey,
-    newSizeBytes: sizeBytes,
-    isNewSlot: true,
   });
-
-  const ancestors = await walkVerifiedLineageAncestors(project.id, user, MAX_LINEAGE_DEPTH);
-  const rootProject = ancestors.length > 0 ? ancestors[ancestors.length - 1]!.project : project;
-
-  try {
-    const [inserted] = await db
-      .insert(cloudSaves)
-      .values({
-        userId: user.id,
-        projectId: project.id,
-        slotKey,
-        revision: 1,
-        schemaVersion: body.schemaVersion,
-        lineageRootProjectId: rootProject.id,
-        stateJson: body.state,
-        stateSha256: sha256,
-        sizeBytes,
-        playtimeSeconds: body.playtimeSeconds,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-
-    if (!inserted) {
-      throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to persist cloud save");
-    }
-
-    return {
-      save: formatCloudSaveRecord(inserted, project.slug),
-      created: true,
-    };
-  } catch (err) {
-    const pgErr = err as { code?: string; cause?: { code?: string } } | null;
-    if (pgErr?.code === "23505" || pgErr?.cause?.code === "23505") {
-      throw new AppError(
-        409,
-        ApiErrorCode.CONFLICT,
-        `Concurrent creation conflict on slot "${slotKey}"`,
-      );
-    }
-    throw err;
-  }
 }
 
 export async function deleteCloudSaveSlot(params: {
@@ -705,31 +708,70 @@ export async function migrateCloudSaveFromAncestor(params: {
   const lineageRootProjectId = sourceSave.lineageRootProjectId ?? rootProject.id;
   const now = new Date();
 
-  const [existingTarget] = await db
-    .select()
-    .from(cloudSaves)
-    .where(
-      and(
-        eq(cloudSaves.userId, user.id),
-        eq(cloudSaves.projectId, targetProject.id),
-        eq(cloudSaves.slotKey, finalTargetSlotKey),
-      ),
-    )
-    .limit(1);
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`${user.id}:${targetProject.id}`}))`,
+    );
 
-  if (existingTarget) {
-    await assertCloudSaveQuota(db, {
+    const [existingTarget] = await tx
+      .select()
+      .from(cloudSaves)
+      .where(
+        and(
+          eq(cloudSaves.userId, user.id),
+          eq(cloudSaves.projectId, targetProject.id),
+          eq(cloudSaves.slotKey, finalTargetSlotKey),
+        ),
+      )
+      .limit(1);
+
+    if (existingTarget) {
+      await assertCloudSaveQuota(tx, {
+        userId: user.id,
+        projectId: targetProject.id,
+        slotKey: finalTargetSlotKey,
+        newSizeBytes: sizeBytes,
+        isNewSlot: false,
+      });
+
+      const [updated] = await tx
+        .update(cloudSaves)
+        .set({
+          revision: existingTarget.revision + 1,
+          schemaVersion: transformed.schemaVersion,
+          lineageRootProjectId,
+          migratedFromProjectId: sourceProject.id,
+          migratedFromSaveId: sourceSave.id,
+          stateJson: transformed.state,
+          stateSha256: sha256,
+          sizeBytes,
+          playtimeSeconds: Math.max(existingTarget.playtimeSeconds, sourceSave.playtimeSeconds),
+          updatedAt: now,
+        })
+        .where(eq(cloudSaves.id, existingTarget.id))
+        .returning();
+
+      return {
+        save: formatCloudSaveRecord(updated!, targetProject.slug, sourceProject.slug),
+        appliedMigration: Boolean(migrationConfig),
+      };
+    }
+
+    await assertCloudSaveQuota(tx, {
       userId: user.id,
       projectId: targetProject.id,
       slotKey: finalTargetSlotKey,
       newSizeBytes: sizeBytes,
-      isNewSlot: false,
+      isNewSlot: true,
     });
 
-    const [updated] = await db
-      .update(cloudSaves)
-      .set({
-        revision: existingTarget.revision + 1,
+    const [inserted] = await tx
+      .insert(cloudSaves)
+      .values({
+        userId: user.id,
+        projectId: targetProject.id,
+        slotKey: finalTargetSlotKey,
+        revision: 1,
         schemaVersion: transformed.schemaVersion,
         lineageRootProjectId,
         migratedFromProjectId: sourceProject.id,
@@ -737,50 +779,17 @@ export async function migrateCloudSaveFromAncestor(params: {
         stateJson: transformed.state,
         stateSha256: sha256,
         sizeBytes,
-        playtimeSeconds: Math.max(existingTarget.playtimeSeconds, sourceSave.playtimeSeconds),
+        playtimeSeconds: sourceSave.playtimeSeconds,
+        createdAt: now,
         updatedAt: now,
       })
-      .where(eq(cloudSaves.id, existingTarget.id))
       .returning();
 
     return {
-      save: formatCloudSaveRecord(updated!, targetProject.slug, sourceProject.slug),
+      save: formatCloudSaveRecord(inserted!, targetProject.slug, sourceProject.slug),
       appliedMigration: Boolean(migrationConfig),
     };
-  }
-
-  await assertCloudSaveQuota(db, {
-    userId: user.id,
-    projectId: targetProject.id,
-    slotKey: finalTargetSlotKey,
-    newSizeBytes: sizeBytes,
-    isNewSlot: true,
   });
-
-  const [inserted] = await db
-    .insert(cloudSaves)
-    .values({
-      userId: user.id,
-      projectId: targetProject.id,
-      slotKey: finalTargetSlotKey,
-      revision: 1,
-      schemaVersion: transformed.schemaVersion,
-      lineageRootProjectId,
-      migratedFromProjectId: sourceProject.id,
-      migratedFromSaveId: sourceSave.id,
-      stateJson: transformed.state,
-      stateSha256: sha256,
-      sizeBytes,
-      playtimeSeconds: sourceSave.playtimeSeconds,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .returning();
-
-  return {
-    save: formatCloudSaveRecord(inserted!, targetProject.slug, sourceProject.slug),
-    appliedMigration: Boolean(migrationConfig),
-  };
 }
 
 export async function createGhostReplayForProject(params: {

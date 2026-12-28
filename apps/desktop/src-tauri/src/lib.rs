@@ -12,8 +12,8 @@ use url::Url;
 
 use crate::error::DesktopError;
 use crate::installer::{
-    install_native_game as run_install, list_installed_games as scan_installed_games,
-    validate_cli_args, validate_entrypoint_for_runtime, validate_mandatory_asset_id,
+    fetch_and_verify_release_manifest, install_verified_native_game,
+    list_installed_games as scan_installed_games, validate_mandatory_asset_id,
     validate_resolved_url, validate_slug, verify_installed_game_integrity, InstallGameRequest,
     SsrfSafeDnsResolver,
 };
@@ -38,44 +38,55 @@ impl ConfirmPrompt for OsConfirmPrompt {
     fn confirm(&self, title: &str, message: &str) -> Result<bool, DesktopError> {
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let script = "Add-Type -AssemblyName System.Windows.Forms; \
-                $r = [System.Windows.Forms.MessageBox]::Show(\
-                    $env:FORKPLAY_CONFIRM_MESSAGE, \
-                    $env:FORKPLAY_CONFIRM_TITLE, \
-                    [System.Windows.Forms.MessageBoxButtons]::YesNo, \
-                    [System.Windows.Forms.MessageBoxIcon]::Warning\
-                ); \
-                if ($r -eq [System.Windows.Forms.DialogResult]::Yes) { exit 0 } else { exit 1 }";
-            let status = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    script,
-                ])
-                .env("FORKPLAY_CONFIRM_TITLE", title)
-                .env("FORKPLAY_CONFIRM_MESSAGE", message)
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|e| {
-                    DesktopError::ProcessError(format!(
-                        "Failed to show Windows confirmation prompt: {e}"
-                    ))
-                })?;
-            Ok(status.success())
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                MessageBoxW, IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+            };
+
+            let clean_title = title.replace('\0', " ");
+            let clean_msg = message.replace('\0', " ");
+            let title_w: Vec<u16> = OsStr::new(&clean_title)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let msg_w: Vec<u16> = OsStr::new(&clean_msg)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            // SAFETY: Both pointers reference valid null-terminated UTF-16 buffers for the duration of MessageBoxW.
+            let res = unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    msg_w.as_ptr(),
+                    title_w.as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+                )
+            };
+            if res == 0 {
+                return Err(DesktopError::ProcessError(format!(
+                    "Failed to show Windows confirmation prompt: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(res == IDYES)
         }
         #[cfg(target_os = "macos")]
         {
+            let osascript = std::path::Path::new("/usr/bin/osascript");
+            if !osascript.is_file() {
+                return Err(DesktopError::ProcessError(
+                    "macOS confirmation utility /usr/bin/osascript is missing".to_string(),
+                ));
+            }
             let script = "on run argv\n\
                 set msg to item 1 of argv\n\
                 set ttl to item 2 of argv\n\
                 display dialog msg with title ttl buttons {\"Cancel\", \"Allow\"} default button \"Cancel\" with icon caution\n\
                 end run";
-            let status = std::process::Command::new("osascript")
+            let status = std::process::Command::new(osascript)
+                .env_clear()
                 .args(["-e", script, message, title])
                 .status()
                 .map_err(|e| {
@@ -87,30 +98,123 @@ impl ConfirmPrompt for OsConfirmPrompt {
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            if let Ok(status) = std::process::Command::new("zenity")
-                .args([
-                    "--question",
-                    "--no-markup",
-                    "--title",
-                    title,
-                    "--text",
-                    message,
-                ])
-                .status()
-            {
-                return Ok(status.success());
+            const GUI_ENV_ALLOWLIST: &[&str] = &[
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "XAUTHORITY",
+            ];
+            let zenity = std::path::Path::new("/usr/bin/zenity");
+            if zenity.is_file() {
+                let mut cmd = std::process::Command::new(zenity);
+                cmd.env_clear();
+                for key in GUI_ENV_ALLOWLIST {
+                    if let Ok(val) = std::env::var(key) {
+                        cmd.env(key, val);
+                    }
+                }
+                if let Ok(status) = cmd
+                    .args([
+                        "--question",
+                        "--no-markup",
+                        "--title",
+                        title,
+                        "--text",
+                        message,
+                    ])
+                    .status()
+                {
+                    return Ok(status.success());
+                }
             }
-            if let Ok(status) = std::process::Command::new("kdialog")
-                .args(["--title", title, "--yesno", message])
-                .status()
-            {
-                return Ok(status.success());
+            let kdialog = std::path::Path::new("/usr/bin/kdialog");
+            if kdialog.is_file() {
+                let mut cmd = std::process::Command::new(kdialog);
+                cmd.env_clear();
+                for key in GUI_ENV_ALLOWLIST {
+                    if let Ok(val) = std::env::var(key) {
+                        cmd.env(key, val);
+                    }
+                }
+                if let Ok(status) = cmd.args(["--title", title, "--yesno", message]).status() {
+                    return Ok(status.success());
+                }
             }
             Err(DesktopError::ProcessError(
-                "No OS confirmation dialog utility (zenity/kdialog) available".to_string(),
+                "No OS confirmation dialog utility (/usr/bin/zenity or /usr/bin/kdialog) available"
+                    .to_string(),
             ))
         }
     }
+}
+
+fn percent_decode_once(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let val = ((hi << 4) | lo) as u8;
+            if val == 0 {
+                return None;
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_safe_normalized_webview_path(raw_path: &str) -> bool {
+    let mut current = raw_path.to_string();
+    for _ in 0..3 {
+        let Some(decoded) = percent_decode_once(&current) else {
+            return false;
+        };
+        if decoded.contains('\0') || decoded.contains('\\') {
+            return false;
+        }
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+
+    let mut collapsed = String::with_capacity(current.len());
+    let mut prev_slash = false;
+    for ch in current.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+
+    if collapsed.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
+
+    let lower_path = collapsed.to_ascii_lowercase();
+    if lower_path == "/api" || lower_path.starts_with("/api/") {
+        return false;
+    }
+    true
 }
 
 pub fn is_allowed_webview_navigation(url: &Url, web_base_url: &str) -> bool {
@@ -118,8 +222,12 @@ pub fn is_allowed_webview_navigation(url: &Url, web_base_url: &str) -> bool {
         return false;
     }
 
+    if !is_safe_normalized_webview_path(url.path()) {
+        return false;
+    }
+
     if url.scheme() == "tauri" && url.host_str() == Some("localhost") {
-        return true;
+        return url.port().is_none();
     }
 
     if matches!(url.scheme(), "http" | "https")
@@ -127,7 +235,7 @@ pub fn is_allowed_webview_navigation(url: &Url, web_base_url: &str) -> bool {
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case("tauri.localhost"))
     {
-        return true;
+        return url.port().is_none();
     }
 
     let Ok(base) = Url::parse(web_base_url.trim()) else {
@@ -143,20 +251,7 @@ pub fn is_allowed_webview_navigation(url: &Url, web_base_url: &str) -> bool {
         .zip(base.host_str())
         .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
     let same_port = url.port_or_known_default() == base.port_or_known_default();
-    if !(same_scheme && same_host && same_port) {
-        return false;
-    }
-
-    let lower_path = url.path().to_ascii_lowercase();
-    if lower_path == "/api/sandbox"
-        || lower_path.starts_with("/api/sandbox/")
-        || lower_path == "/api/uploads"
-        || lower_path.starts_with("/api/uploads/")
-    {
-        return false;
-    }
-
-    true
+    same_scheme && same_host && same_port
 }
 
 pub fn verify_caller_window_origin(
@@ -193,45 +288,79 @@ pub async fn install_native_game_with_guard(
     confirm_prompt: Arc<dyn ConfirmPrompt>,
     request: InstallGameRequest,
 ) -> Result<InstallReceipt, DesktopError> {
-    let (web_base_url, api_base_url, install_root, auth_token) = {
+    let (web_base_url, api_base_url, install_root) = {
         let cfg = state.config.read().await;
         (
             cfg.web_base_url.clone(),
             cfg.api_base_url.clone(),
             cfg.install_root.clone(),
-            cfg.auth_token.clone(),
         )
     };
 
     verify_caller_window_origin(caller_url, &web_base_url)?;
     validate_slug(&request.slug)?;
     let parsed_asset_id = validate_mandatory_asset_id(request.asset_id.as_deref())?;
-    let _ = validate_entrypoint_for_runtime(&request.entrypoint, request.runtime)?;
-    let _ = validate_cli_args(&request.args)?;
+    let canonical_asset_id = parsed_asset_id.hyphenated().to_string();
+
+    let access_auth_token = {
+        let cfg = state.config.read().await;
+        cfg.auth_token.clone()
+    };
+    let verified = fetch_and_verify_release_manifest(
+        &request.slug,
+        Some(&canonical_asset_id),
+        &api_base_url,
+        access_auth_token.as_deref(),
+    )
+    .await?;
+    drop(access_auth_token);
+
+    let args_display = if verified.args.is_empty() {
+        "(none)".to_string()
+    } else {
+        verified.args.join(" ")
+    };
+    let download_host = verified.download_url.host_str().unwrap_or("unknown");
 
     require_user_confirmation(
         confirm_prompt,
         "ForkPlay Desktop — Install Native Game".to_string(),
         format!(
-            "Install native cartridge '{}'?\n\nAsset: {}\nRuntime: {}\nEntrypoint: {}\n\nOnly install native builds from creators you trust.",
-            request.slug,
-            parsed_asset_id.hyphenated(),
-            request.runtime.as_str(),
-            request.entrypoint.trim()
+            "Install verified native cartridge '{}'?\n\nAsset: {}\nTrust Tier: {}\nRuntime: {}\nEntrypoint: {}\nArgs: {}\nSHA-256: {}\nDownload Host: {}\n\nOnly install native builds from creators you trust.",
+            verified.slug,
+            verified.asset_id,
+            verified.trust_tier,
+            verified.runtime.as_str(),
+            verified.entrypoint,
+            args_display,
+            verified.expected_sha256,
+            download_host,
         ),
     )
     .await?;
 
-    let slug_lock = state.slug_lock(&request.slug).await;
+    let slug_lock = state.slug_lock(&verified.slug).await;
     let _slug_guard = slug_lock.lock().await;
     {
         let running = state.running_games.lock().await;
-        if running.contains_key(&request.slug) {
-            return Err(DesktopError::AlreadyRunning(request.slug.clone()));
+        if running.contains_key(&verified.slug) {
+            return Err(DesktopError::AlreadyRunning(verified.slug.clone()));
         }
     }
 
-    run_install(request, &api_base_url, &install_root, auth_token.as_deref()).await
+    // Read auth_token fresh AFTER confirmation dialog rather than caching before it
+    let fresh_auth_token = {
+        let cfg = state.config.read().await;
+        cfg.auth_token.clone()
+    };
+
+    install_verified_native_game(
+        verified,
+        &api_base_url,
+        &install_root,
+        fresh_auth_token.as_deref(),
+    )
+    .await
 }
 
 pub async fn launch_native_game_with_guard(
@@ -358,7 +487,12 @@ async fn get_desktop_status(
         let running = state.running_games.lock().await;
         (running.len(), running.keys().cloned().collect())
     };
-    let installed_count = scan_installed_games(&install_root, &running_slugs)?.len();
+    let scan_root = install_root.clone();
+    let installed_count = tokio::task::spawn_blocking(move || {
+        scan_installed_games(&scan_root, &running_slugs).map(|items| items.len())
+    })
+    .await
+    .map_err(|e| DesktopError::ProcessError(format!("Installed games scan task failed: {e}")))??;
     let platform_online = probe_configured_web_online(&web_base_url, &web_base_url).await;
 
     Ok(DesktopStatus {
@@ -386,12 +520,29 @@ pub async fn update_desktop_auth_token(state: &DesktopState, token: Option<Strin
     cfg.auth_token.is_some()
 }
 
+pub async fn set_desktop_auth_with_guard(
+    state: &DesktopState,
+    caller_url: &Url,
+    token: Option<String>,
+) -> Result<bool, DesktopError> {
+    let web_base_url = {
+        let cfg = state.config.read().await;
+        cfg.web_base_url.clone()
+    };
+    verify_caller_window_origin(caller_url, &web_base_url)?;
+    Ok(update_desktop_auth_token(state, token).await)
+}
+
 #[tauri::command]
 async fn set_desktop_auth(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<DesktopState>>,
     token: Option<String>,
 ) -> Result<bool, DesktopError> {
-    Ok(update_desktop_auth_token(state.inner(), token).await)
+    let caller_url = window.url().map_err(|e| {
+        DesktopError::UnsafeUrl(format!("Failed to inspect caller WebView URL: {e}"))
+    })?;
+    set_desktop_auth_with_guard(state.inner(), &caller_url, token).await
 }
 
 #[tauri::command]
@@ -406,7 +557,9 @@ async fn list_installed_games(
         let running = state.running_games.lock().await;
         running.keys().cloned().collect()
     };
-    scan_installed_games(&install_root, &running_slugs)
+    tokio::task::spawn_blocking(move || scan_installed_games(&install_root, &running_slugs))
+        .await
+        .map_err(|e| DesktopError::ProcessError(format!("Installed games scan task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -428,17 +581,40 @@ async fn install_native_game(
     .await
 }
 
+pub async fn verify_installed_game_with_guard(
+    state: &DesktopState,
+    caller_url: &Url,
+    slug: &str,
+) -> Result<InstallReceipt, DesktopError> {
+    let (web_base_url, install_root) = {
+        let cfg = state.config.read().await;
+        (cfg.web_base_url.clone(), cfg.install_root.clone())
+    };
+    verify_caller_window_origin(caller_url, &web_base_url)?;
+    let clean_slug = slug.trim().to_string();
+    validate_slug(&clean_slug)?;
+
+    let slug_lock = state.slug_lock(&clean_slug).await;
+    let _slug_guard = slug_lock.lock().await;
+
+    let (receipt, _, _) = tokio::task::spawn_blocking(move || {
+        verify_installed_game_integrity(&install_root, &clean_slug)
+    })
+    .await
+    .map_err(|e| DesktopError::ProcessError(format!("Integrity check task failed: {e}")))??;
+    Ok(receipt)
+}
+
 #[tauri::command]
 async fn verify_installed_game(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<DesktopState>>,
     slug: String,
 ) -> Result<InstallReceipt, DesktopError> {
-    let install_root = {
-        let cfg = state.config.read().await;
-        cfg.install_root.clone()
-    };
-    let (receipt, _, _) = verify_installed_game_integrity(&install_root, slug.trim())?;
-    Ok(receipt)
+    let caller_url = window.url().map_err(|e| {
+        DesktopError::UnsafeUrl(format!("Failed to inspect caller WebView URL: {e}"))
+    })?;
+    verify_installed_game_with_guard(state.inner(), &caller_url, &slug).await
 }
 
 #[tauri::command]
@@ -465,12 +641,31 @@ async fn launch_native_game(
     .await
 }
 
+pub async fn stop_native_game_with_guard(
+    state: &DesktopState,
+    caller_url: &Url,
+    slug: &str,
+) -> Result<bool, DesktopError> {
+    let web_base_url = {
+        let cfg = state.config.read().await;
+        cfg.web_base_url.clone()
+    };
+    verify_caller_window_origin(caller_url, &web_base_url)?;
+    let clean_slug = slug.trim();
+    validate_slug(clean_slug)?;
+    run_stop(state, clean_slug).await
+}
+
 #[tauri::command]
 async fn stop_native_game(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<DesktopState>>,
     slug: String,
 ) -> Result<bool, DesktopError> {
-    run_stop(state.inner(), slug.trim()).await
+    let caller_url = window.url().map_err(|e| {
+        DesktopError::UnsafeUrl(format!("Failed to inspect caller WebView URL: {e}"))
+    })?;
+    stop_native_game_with_guard(state.inner(), &caller_url, &slug).await
 }
 
 #[tauri::command]
@@ -600,14 +795,17 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::installer::{dev_manifest_signing_key, ForkPlayNativeManifestV1};
     use crate::state::{ArchiveType, NativeRuntime};
     use crate::telemetry::NoopTelemetrySink;
+    use ed25519_dalek::Signer;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
     struct MockConfirmPrompt {
         allow: bool,
         calls: AtomicUsize,
+        last_message: std::sync::Mutex<Option<String>>,
     }
 
     impl MockConfirmPrompt {
@@ -615,13 +813,15 @@ mod tests {
             Self {
                 allow,
                 calls: AtomicUsize::new(0),
+                last_message: std::sync::Mutex::new(None),
             }
         }
     }
 
     impl ConfirmPrompt for MockConfirmPrompt {
-        fn confirm(&self, _title: &str, _message: &str) -> Result<bool, DesktopError> {
+        fn confirm(&self, _title: &str, message: &str) -> Result<bool, DesktopError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_message.lock().expect("lock") = Some(message.to_string());
             Ok(self.allow)
         }
     }
@@ -648,13 +848,23 @@ mod tests {
             web_base
         ));
 
-        // Blocked paths & foreign origins
+        // Blocked paths (including percent-encoded, double-slash, null/malformed, port-suffixed tauri.localhost) & foreign origins
         for blocked in [
             "http://localhost:3000/api/sandbox/coral-drift/index.html",
             "http://localhost:3000/api/sandbox",
             "http://localhost:3000/API/SANDBOX/evil/index.html",
             "http://localhost:3000/api/uploads/files/evil.html",
             "http://localhost:3000/api/uploads",
+            "http://localhost:3000/api",
+            "http://localhost:3000/%61pi/%73andbox",
+            "http://localhost:3000/%61pi/%73andbox/coral-drift/index.html",
+            "http://localhost:3000/%2561pi/uploads",
+            "http://localhost:3000//api//uploads",
+            "http://localhost:3000//api//uploads/files/evil.html",
+            "http://localhost:3000/api%00/sandbox",
+            "http://localhost:3000/api/%ZZ",
+            "http://tauri.localhost:9999/index.html",
+            "https://tauri.localhost:3000/index.html",
             "http://127.0.0.1:3001/api/sandbox/coral-drift/index.html",
             "https://evil.example/install",
             "http://user:pass@localhost:3000/",
@@ -677,10 +887,66 @@ mod tests {
 
     #[tokio::test]
     async fn install_and_launch_abort_when_confirmation_denied_or_caller_untrusted() {
+        use axum::{routing::get, Json, Router};
+
+        const ASSET_ID: &str = "11111111-1111-4111-8111-111111111111";
+        let sha = "a".repeat(64);
+        let manifest = ForkPlayNativeManifestV1 {
+            v: 1,
+            project_slug: "eyes-of-a-squirrel".to_string(),
+            asset_id: ASSET_ID.to_string(),
+            version_tag: "v0.9.0".to_string(),
+            kind: "BUILD_BINARY".to_string(),
+            runtime: NativeRuntime::Python,
+            archive_type: ArchiveType::Zip,
+            entrypoint: "squirrel_world/main.py".to_string(),
+            args: vec!["--headless-check".to_string()],
+            sha256: sha.clone(),
+            download_url: "https://cdn.forkplay.example/squirrel.zip".to_string(),
+            trust_tier: "TRUSTED_OFFICIAL".to_string(),
+        };
+        let manifest_payload = serde_json::to_string(&manifest).expect("canonical manifest");
+        let manifest_sig = hex::encode(
+            dev_manifest_signing_key()
+                .sign(manifest_payload.as_bytes())
+                .to_bytes(),
+        );
+
+        let app = Router::new().route(
+            "/api/releases/11111111-1111-4111-8111-111111111111/access",
+            get(move || {
+                let sha = sha.clone();
+                let payload = manifest_payload.clone();
+                let sig = manifest_sig.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "assetId": ASSET_ID,
+                        "projectSlug": "eyes-of-a-squirrel",
+                        "versionTag": "v0.9.0",
+                        "title": "Native",
+                        "kind": "BUILD_BINARY",
+                        "url": "https://cdn.forkplay.example/squirrel.zip",
+                        "sha256": sha,
+                        "trustTier": "TRUSTED_OFFICIAL",
+                        "unlockStatus": "PUBLIC_FORKABLE",
+                        "manifestPayload": payload,
+                        "manifestSignature": sig,
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
         let tmp = tempdir().expect("tempdir");
         let state = Arc::new(DesktopState::new(DesktopConfig {
             web_base_url: "http://localhost:3000".to_string(),
-            api_base_url: "http://127.0.0.1:1".to_string(),
+            api_base_url: format!("http://{addr}"),
             install_root: tmp.path().join("games"),
             auth_token: None,
         }));
@@ -688,18 +954,18 @@ mod tests {
         let trusted_caller =
             Url::parse("http://localhost:3000/projects/eyes-of-a-squirrel").expect("url");
         let sandbox_caller =
-            Url::parse("http://localhost:3000/api/sandbox/evil/index.html").expect("url");
+            Url::parse("http://localhost:3000/%61pi/%73andbox/evil/index.html").expect("url");
 
-        // 1. Untrusted caller rejected BEFORE confirmation prompt is ever shown
+        // 1. Untrusted caller rejected BEFORE confirmation prompt or network is ever touched
         let allow_prompt = Arc::new(MockConfirmPrompt::new(true));
         let req = InstallGameRequest {
             slug: "eyes-of-a-squirrel".to_string(),
-            asset_id: Some("11111111-1111-4111-8111-111111111111".to_string()),
+            asset_id: Some(ASSET_ID.to_string()),
             version: None,
-            runtime: NativeRuntime::Python,
-            archive_type: ArchiveType::Zip,
-            entrypoint: "squirrel_world/main.py".to_string(),
-            args: vec![],
+            runtime: Some(NativeRuntime::Python),
+            archive_type: Some(ArchiveType::Zip),
+            entrypoint: Some("squirrel_world/main.py".to_string()),
+            args: Some(vec![]),
         };
         let err = install_native_game_with_guard(
             &state,
@@ -725,7 +991,30 @@ mod tests {
         assert_eq!(launch_untrusted.code(), "UNSAFE_URL");
         assert_eq!(allow_prompt.calls.load(Ordering::SeqCst), 0);
 
-        // 2. Denied user confirmation aborts both install and launch
+        // Other privileged commands also reject untrusted callers
+        assert_eq!(
+            set_desktop_auth_with_guard(&state, &sandbox_caller, Some("tok".to_string()))
+                .await
+                .expect_err("set_desktop_auth must reject untrusted caller")
+                .code(),
+            "UNSAFE_URL"
+        );
+        assert_eq!(
+            verify_installed_game_with_guard(&state, &sandbox_caller, "eyes-of-a-squirrel")
+                .await
+                .expect_err("verify_installed_game must reject untrusted caller")
+                .code(),
+            "UNSAFE_URL"
+        );
+        assert_eq!(
+            stop_native_game_with_guard(&state, &sandbox_caller, "eyes-of-a-squirrel")
+                .await
+                .expect_err("stop_native_game must reject untrusted caller")
+                .code(),
+            "UNSAFE_URL"
+        );
+
+        // 2. Denied user confirmation runs AFTER verifying manifest, displays full verified params, and aborts
         let deny_prompt = Arc::new(MockConfirmPrompt::new(false));
         let install_denied =
             install_native_game_with_guard(&state, &trusted_caller, deny_prompt.clone(), req)
@@ -733,6 +1022,27 @@ mod tests {
                 .expect_err("denied confirmation must abort install");
         assert_eq!(install_denied.code(), "PROJECT_BLOCKED");
         assert_eq!(deny_prompt.calls.load(Ordering::SeqCst), 1);
+        let msg = deny_prompt
+            .last_message
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("prompt message recorded");
+        for expected_part in [
+            "eyes-of-a-squirrel",
+            ASSET_ID,
+            "TRUSTED_OFFICIAL",
+            "PYTHON",
+            "squirrel_world/main.py",
+            "--headless-check",
+            &"a".repeat(64),
+            "cdn.forkplay.example",
+        ] {
+            assert!(
+                msg.contains(expected_part),
+                "Confirmation prompt missing '{expected_part}': {msg}"
+            );
+        }
 
         let launch_denied = launch_native_game_with_guard(
             state,
@@ -746,6 +1056,8 @@ mod tests {
         .expect_err("denied confirmation must abort launch");
         assert_eq!(launch_denied.code(), "PROJECT_BLOCKED");
         assert_eq!(deny_prompt.calls.load(Ordering::SeqCst), 2);
+
+        server_task.abort();
     }
 
     #[tokio::test]

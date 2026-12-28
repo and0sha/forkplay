@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -46,6 +46,7 @@ export const STARTUP_TIMEOUT_MS = 150_000;
 export const REQUEST_TIMEOUT_MS = 45_000;
 export const MAX_QUEUE_DEPTH = 16;
 const MAX_RESTARTS = 3;
+const RESTART_RESET_UPTIME_MS = 60_000;
 const MAX_SVG_BYTES = 6 * 1024 * 1024;
 const MAX_SVG_ELEMENTS = 2_000;
 const MAX_SVG_DEPTH = 32;
@@ -747,6 +748,30 @@ export interface NeuralWorkerClientOptions {
   maxRestarts?: number;
 }
 
+const isolatedPythonSupportCache = new Map<string, boolean>();
+
+function resolvePythonSpawnArgs(pythonBin: string, scriptPath: string): string[] {
+  const binName = path.basename(pythonBin).toLowerCase();
+  if (!binName.includes("python")) {
+    return [scriptPath];
+  }
+  let supportsIsolated = isolatedPythonSupportCache.get(pythonBin);
+  if (supportsIsolated === undefined) {
+    try {
+      const probe = spawnSync(pythonBin, ["-I", "-c", "import numpy"], {
+        stdio: "ignore",
+        timeout: 10_000,
+        env: buildNeuralWorkerEnv(process.env),
+      });
+      supportsIsolated = probe.status === 0;
+    } catch {
+      supportsIsolated = false;
+    }
+    isolatedPythonSupportCache.set(pythonBin, supportsIsolated);
+  }
+  return supportsIsolated ? ["-I", scriptPath] : ["-P", "-E", scriptPath];
+}
+
 export class NeuralWorkerClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private startPromise: Promise<NeuralWorkerHealthInfo> | null = null;
@@ -760,6 +785,8 @@ export class NeuralWorkerClient {
   private lastReadyAt = 0;
   private stderrTail: string[] = [];
   private activeRl: ReturnType<typeof createInterface> | null = null;
+  private countedProcesses = new WeakSet<ChildProcessWithoutNullStreams>();
+  private stableResetTimer: NodeJS.Timeout | null = null;
 
   private readonly customScriptPath?: string;
   private readonly customPythonBin?: string;
@@ -804,164 +831,206 @@ export class NeuralWorkerClient {
     this.shuttingDown = false;
     const scriptPath = this.customScriptPath ?? resolveWorkerScriptPath();
     const pythonBin = this.customPythonBin ?? (env.NEURAL_PYTHON_BIN.trim() || "python");
+    const spawnArgs = resolvePythonSpawnArgs(pythonBin, scriptPath);
 
-    this.startPromise = new Promise<NeuralWorkerHealthInfo>((resolve, reject) => {
-      const child = spawn(pythonBin, [scriptPath], {
-        stdio: ["pipe", "pipe", "pipe"],
-        env: buildNeuralWorkerEnv(process.env),
-      });
+    this.startPromise = (async () => {
+      if (this.restartCount > 0) {
+        const backoffMs = Math.min(5_000, 25 * 2 ** (this.restartCount - 1));
+        await new Promise((r) => setTimeout(r, backoffMs));
+      }
+      if (this.shuttingDown) {
+        throw new AppError(503, ApiErrorCode.INTERNAL_ERROR, "Neural worker shutting down");
+      }
 
-      this.proc = child;
-      this.stderrTail = [];
+      return new Promise<NeuralWorkerHealthInfo>((resolve, reject) => {
+        const child = spawn(pythonBin, spawnArgs, {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: buildNeuralWorkerEnv(process.env),
+        });
 
-      let settledReady = false;
-      let countedExit = false;
-      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-      this.activeRl = rl;
+        this.proc = child;
+        this.stderrTail = [];
 
-      const startupTimer = setTimeout(() => {
-        if (!settledReady) {
-          settledReady = true;
+        child.stdin.on("error", (err) => {
+          if (this.proc === child) {
+            this.cleanupProcess();
+          }
+          for (const [id, item] of this.pending.entries()) {
+            if (item.proc !== child) continue;
+            clearTimeout(item.timer);
+            item.reject(
+              new AppError(
+                503,
+                ApiErrorCode.INTERNAL_ERROR,
+                `Neural worker stdin error: ${err.message}`,
+              ),
+            );
+            this.pending.delete(id);
+          }
+        });
+
+        let settledReady = false;
+        const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+        this.activeRl = rl;
+
+        const startupTimer = setTimeout(() => {
+          if (!settledReady) {
+            settledReady = true;
+            try {
+              rl.close();
+            } catch {
+              // ignore
+            }
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            if (this.proc === child) {
+              this.cleanupProcess();
+            }
+            reject(
+              new AppError(
+                503,
+                ApiErrorCode.INTERNAL_ERROR,
+                `Neural worker startup timed out after ${this.startupTimeoutMs}ms`,
+              ),
+            );
+          }
+        }, this.startupTimeoutMs);
+
+        child.stderr.on("data", (chunk: Buffer) => {
+          const lines = chunk.toString("utf8").split(/\r?\n/).filter(Boolean);
+          for (const line of lines) {
+            this.stderrTail.push(line);
+            if (this.stderrTail.length > 20) this.stderrTail.shift();
+          }
+        });
+
+        rl.on("line", (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          let msg: {
+            id?: string;
+            ok?: boolean;
+            result?: unknown;
+            error?: { code?: string; message?: string };
+          };
+          try {
+            msg = JSON.parse(trimmed) as typeof msg;
+          } catch {
+            return;
+          }
+
+          if (msg.id === "__ready__") {
+            clearTimeout(startupTimer);
+            if (!settledReady) {
+              settledReady = true;
+              if (msg.ok && msg.result) {
+                this.cachedHealth = msg.result as NeuralWorkerHealthInfo;
+                this.lastReadyAt = Date.now();
+                if (this.stableResetTimer) {
+                  clearTimeout(this.stableResetTimer);
+                }
+                this.stableResetTimer = setTimeout(() => {
+                  if (this.proc === child && !child.killed && !this.shuttingDown) {
+                    this.restartCount = 0;
+                  }
+                }, RESTART_RESET_UPTIME_MS);
+                if (typeof this.stableResetTimer.unref === "function") {
+                  this.stableResetTimer.unref();
+                }
+                resolve(this.cachedHealth);
+              } else {
+                if (this.proc === child) {
+                  this.cleanupProcess();
+                }
+                reject(
+                  new AppError(
+                    503,
+                    ApiErrorCode.INTERNAL_ERROR,
+                    msg.error?.message || "Neural worker failed to initialize",
+                  ),
+                );
+              }
+            }
+            return;
+          }
+
+          const reqId = msg.id ? String(msg.id) : "";
+          const pendingReq = this.pending.get(reqId);
+          if (!pendingReq || pendingReq.proc !== child) return;
+          this.pending.delete(reqId);
+          clearTimeout(pendingReq.timer);
+
+          if (msg.ok) {
+            pendingReq.resolve(msg.result);
+          } else {
+            const code =
+              msg.error?.code === "VALIDATION_ERROR"
+                ? ApiErrorCode.VALIDATION_ERROR
+                : ApiErrorCode.INTERNAL_ERROR;
+            const status = code === ApiErrorCode.VALIDATION_ERROR ? 400 : 500;
+            pendingReq.reject(
+              new AppError(status, code, msg.error?.message || "Neural worker inference error"),
+            );
+          }
+        });
+
+        child.on("error", (err) => {
+          clearTimeout(startupTimer);
+          if (!settledReady) {
+            settledReady = true;
+            if (this.proc === child) {
+              this.cleanupProcess();
+            }
+            reject(
+              new AppError(
+                503,
+                ApiErrorCode.INTERNAL_ERROR,
+                `Failed to spawn neural worker (${pythonBin}): ${err.message}`,
+              ),
+            );
+          }
+        });
+
+        child.on("exit", (code, signal) => {
+          clearTimeout(startupTimer);
+          if (this.stableResetTimer) {
+            clearTimeout(this.stableResetTimer);
+            this.stableResetTimer = null;
+          }
           try {
             rl.close();
           } catch {
             // ignore
           }
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
+          const tail = this.stderrTail.slice(-20).join(" | ");
+          const exitMsg = `Neural worker exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`;
+          if (!this.shuttingDown && !this.countedProcesses.has(child)) {
+            this.countedProcesses.add(child);
+            this.restartCount += 1;
           }
-          if (this.proc === child) {
-            this.cleanupProcess();
-          }
-          reject(
-            new AppError(
-              503,
-              ApiErrorCode.INTERNAL_ERROR,
-              `Neural worker startup timed out after ${this.startupTimeoutMs}ms`,
-            ),
-          );
-        }
-      }, this.startupTimeoutMs);
-
-      child.stderr.on("data", (chunk: Buffer) => {
-        const lines = chunk.toString("utf8").split(/\r?\n/).filter(Boolean);
-        for (const line of lines) {
-          this.stderrTail.push(line);
-          if (this.stderrTail.length > 20) this.stderrTail.shift();
-        }
-      });
-
-      rl.on("line", (line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        let msg: {
-          id?: string;
-          ok?: boolean;
-          result?: unknown;
-          error?: { code?: string; message?: string };
-        };
-        try {
-          msg = JSON.parse(trimmed) as typeof msg;
-        } catch {
-          return;
-        }
-
-        if (msg.id === "__ready__") {
-          clearTimeout(startupTimer);
           if (!settledReady) {
             settledReady = true;
-            if (msg.ok && msg.result) {
-              this.cachedHealth = msg.result as NeuralWorkerHealthInfo;
-              this.lastReadyAt = Date.now();
-              this.restartCount = 0;
-              resolve(this.cachedHealth);
-            } else {
-              if (this.proc === child) {
-                this.cleanupProcess();
-              }
-              reject(
-                new AppError(
-                  503,
-                  ApiErrorCode.INTERNAL_ERROR,
-                  msg.error?.message || "Neural worker failed to initialize",
-                ),
-              );
+            if (this.proc === child) {
+              this.cleanupProcess();
             }
+            reject(new AppError(503, ApiErrorCode.INTERNAL_ERROR, exitMsg));
+            return;
           }
-          return;
-        }
-
-        const reqId = msg.id ? String(msg.id) : "";
-        const pendingReq = this.pending.get(reqId);
-        if (!pendingReq || pendingReq.proc !== child) return;
-        this.pending.delete(reqId);
-        clearTimeout(pendingReq.timer);
-
-        if (msg.ok) {
-          pendingReq.resolve(msg.result);
-        } else {
-          const code =
-            msg.error?.code === "VALIDATION_ERROR"
-              ? ApiErrorCode.VALIDATION_ERROR
-              : ApiErrorCode.INTERNAL_ERROR;
-          const status = code === ApiErrorCode.VALIDATION_ERROR ? 400 : 500;
-          pendingReq.reject(
-            new AppError(status, code, msg.error?.message || "Neural worker inference error"),
-          );
-        }
-      });
-
-      child.on("error", (err) => {
-        clearTimeout(startupTimer);
-        if (!settledReady) {
-          settledReady = true;
+          for (const [id, item] of this.pending.entries()) {
+            if (item.proc !== child) continue;
+            clearTimeout(item.timer);
+            item.reject(new AppError(503, ApiErrorCode.INTERNAL_ERROR, exitMsg));
+            this.pending.delete(id);
+          }
           if (this.proc === child) {
             this.cleanupProcess();
           }
-          reject(
-            new AppError(
-              503,
-              ApiErrorCode.INTERNAL_ERROR,
-              `Failed to spawn neural worker (${pythonBin}): ${err.message}`,
-            ),
-          );
-        }
+        });
       });
-
-      child.on("exit", (code, signal) => {
-        clearTimeout(startupTimer);
-        try {
-          rl.close();
-        } catch {
-          // ignore
-        }
-        const tail = this.stderrTail.slice(-20).join(" | ");
-        const exitMsg = `Neural worker exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`;
-        if (!this.shuttingDown && !countedExit) {
-          countedExit = true;
-          this.restartCount += 1;
-        }
-        if (!settledReady) {
-          settledReady = true;
-          if (this.proc === child) {
-            this.cleanupProcess();
-          }
-          reject(new AppError(503, ApiErrorCode.INTERNAL_ERROR, exitMsg));
-          return;
-        }
-        for (const [id, item] of this.pending.entries()) {
-          if (item.proc !== child) continue;
-          clearTimeout(item.timer);
-          item.reject(new AppError(503, ApiErrorCode.INTERNAL_ERROR, exitMsg));
-          this.pending.delete(id);
-        }
-        if (this.proc === child) {
-          this.cleanupProcess();
-        }
-      });
-    });
+    })();
 
     try {
       return await this.startPromise;
@@ -971,6 +1040,10 @@ export class NeuralWorkerClient {
   }
 
   private cleanupProcess(): void {
+    if (this.stableResetTimer) {
+      clearTimeout(this.stableResetTimer);
+      this.stableResetTimer = null;
+    }
     if (this.activeRl) {
       try {
         this.activeRl.close();
@@ -995,13 +1068,18 @@ export class NeuralWorkerClient {
       this.cleanupProcess();
     }
 
+    if (!this.shuttingDown && !this.countedProcesses.has(targetProc)) {
+      this.countedProcesses.add(targetProc);
+      this.restartCount += 1;
+    }
+
     try {
       targetProc.kill("SIGKILL");
     } catch {
       // ignore
     }
 
-    if (!this.shuttingDown && this.restartCount < this.maxRestarts) {
+    if (!this.shuttingDown && this.restartCount <= this.maxRestarts) {
       void this.ensureStarted().catch(() => undefined);
     }
   }

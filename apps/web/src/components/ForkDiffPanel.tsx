@@ -9,7 +9,7 @@ import {
 } from "lucide-react";
 import type { ForkDiffResponse } from "@forkplay/shared";
 import { getDictionary, type Locale } from "@forkplay/shared/i18n";
-import { cn } from "@/lib/utils";
+import { cn, resolveIntlLocale } from "@/lib/utils";
 import { HardwarePanel } from "./HardwarePrimitives";
 
 export interface ForkDiffPanelProps {
@@ -118,7 +118,7 @@ export function ForkDiffPanel({
               <GitCompareArrows className="h-3.5 w-3.5" aria-hidden="true" />
               {diff.parentSlug} → {diff.childSlug}
             </span>
-            <span>{new Date(diff.computedAt).toLocaleDateString()}</span>
+            <span>{new Date(diff.computedAt).toLocaleDateString(resolveIntlLocale(locale))}</span>
           </div>
           <p className="mt-2 font-mono text-xs leading-relaxed text-[#112418]">
             {diff.summaryText}

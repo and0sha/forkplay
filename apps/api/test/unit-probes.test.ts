@@ -79,6 +79,12 @@ describe("Gate 2 Challenger: Isolated Env & SIWE Session Unit Probes", () => {
       LISTING_AND_CURATION_STAKE_ADDRESS: "0x4000000000000000000000000000000000000004",
       DEPLOYER_PRIVATE_KEY: `0x${"1".repeat(64)}`,
       ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`,
+      REGISTRAR_PRIVATE_KEY: `0x${"3".repeat(64)}`,
+      LOCKER_PRIVATE_KEY: `0x${"4".repeat(64)}`,
+      ARBITRATOR_PRIVATE_KEY: `0x${"5".repeat(64)}`,
+      SLASHER_PRIVATE_KEY: `0x${"6".repeat(64)}`,
+      RESOLVER_PRIVATE_KEY: `0x${"7".repeat(64)}`,
+      MANIFEST_SIGNING_PRIVATE_KEY: "test-prod-ed25519-manifest-key",
       SESSION_SECRET: "a-very-strong-random-production-session-secret-64chars",
       GITHUB_WEBHOOK_SECRET: "prod-github-webhook-secret",
       GITHUB_TOKEN: "ghp_prod_token_1234567890",
@@ -103,6 +109,20 @@ describe("Gate 2 Challenger: Isolated Env & SIWE Session Unit Probes", () => {
 
     expect(() => loadEnv({ ...baseProd, ORACLE_PRIVATE_KEY: ANVIL_DEFAULT_KEY_0 })).toThrow(
       /ORACLE_PRIVATE_KEY/,
+    );
+
+    expect(() => loadEnv({ ...baseProd, ARBITRATOR_PRIVATE_KEY: ANVIL_DEFAULT_KEY_0 })).toThrow(
+      /ARBITRATOR_PRIVATE_KEY/,
+    );
+
+    expect(() => loadEnv({ ...baseProd, SLASHER_PRIVATE_KEY: "" })).toThrow(/SLASHER_PRIVATE_KEY/);
+
+    expect(() => loadEnv({ ...baseProd, RESOLVER_PRIVATE_KEY: "" })).toThrow(
+      /RESOLVER_PRIVATE_KEY/,
+    );
+
+    expect(() => loadEnv({ ...baseProd, MANIFEST_SIGNING_PRIVATE_KEY: "" })).toThrow(
+      /MANIFEST_SIGNING_PRIVATE_KEY/,
     );
 
     expect(() => loadEnv({ ...baseProd, SESSION_SECRET: "weak-16-chars-!!" })).toThrow(

@@ -591,7 +591,12 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
         {
           eventId: `evt_${randomUUID()}`,
           type: "ORDER_PAID",
-          payload: { id: orderId, status: "PAID" },
+          payload: {
+            id: orderId,
+            externalId: insertedTransfer!.id,
+            status: "PAID",
+            amount: { currencyCode: "TON", amount: "4.00" },
+          },
         },
       ];
       const rawBodyStr = JSON.stringify(eventPayload);
@@ -661,7 +666,12 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
         {
           eventId: `evt_${randomUUID()}`,
           type: "ORDER_PAID",
-          payload: { id: orderId2, status: "PAID" },
+          payload: {
+            id: orderId2,
+            externalId: insertedTransfer2!.id,
+            status: "PAID",
+            amount: { currencyCode: "TON", amount: "2.00" },
+          },
         },
       ];
       const batchRaw = JSON.stringify(batchPayload);
@@ -751,6 +761,7 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
           res.end(
             JSON.stringify({
               in_progress: false,
+              timestamp: Math.floor(Date.now() / 1000),
               actions: [
                 {
                   type: "JettonTransfer",
@@ -771,6 +782,7 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
           res.end(
             JSON.stringify({
               in_progress: false,
+              timestamp: Math.floor(Date.now() / 1000),
               actions: [
                 {
                   type: "JettonTransfer",

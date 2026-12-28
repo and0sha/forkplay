@@ -26,6 +26,8 @@ export default function NotificationsPage() {
   const [secret, setSecret] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [verifyTokens, setVerifyTokens] = useState<Record<string, string>>({});
+  const [verifyingChannel, setVerifyingChannel] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -66,13 +68,20 @@ export default function NotificationsPage() {
     setError(null);
     setFeedback(null);
     try {
-      await api.updateNotificationChannel({
+      const res = await api.updateNotificationChannel({
         channel,
         endpointOrTarget: target.trim(),
         ...(secret.trim() ? { secretOrToken: secret.trim() } : {}),
         enabled,
       });
-      setFeedback(`Saved ${channel} notification channel.`);
+      if (res.verificationTokenPreview) {
+        setVerifyTokens((prev) => ({ ...prev, [channel]: res.verificationTokenPreview! }));
+      }
+      setFeedback(
+        res.verificationRequired && res.verificationInstructions
+          ? res.verificationInstructions
+          : `Saved ${channel} notification channel.`,
+      );
       setTarget("");
       setSecret("");
       await loadAll();
@@ -80,6 +89,28 @@ export default function NotificationsPage() {
       setError(err instanceof Error ? err.message : "Failed to save channel config");
     } finally {
       setSavingConfig(false);
+    }
+  }
+
+  async function handleVerifyChannel(ch: NotificationChannel) {
+    const token = (verifyTokens[ch] ?? "").trim();
+    if (!token) return;
+    setVerifyingChannel(ch);
+    setError(null);
+    setFeedback(null);
+    try {
+      await api.verifyNotificationChannel(ch, token);
+      setVerifyTokens((prev) => {
+        const next = { ...prev };
+        delete next[ch];
+        return next;
+      });
+      setFeedback(`${ch}: ${dict.notifications.verified}`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Verification failed");
+    } finally {
+      setVerifyingChannel(null);
     }
   }
 
@@ -267,32 +298,74 @@ export default function NotificationsPage() {
 
                 {configs.length > 0 ? (
                   <ul className="mt-4 space-y-2 border-t border-[#c4c4bb] pt-3 text-xs">
-                    {configs.map((c) => (
-                      <li
-                        key={c.id}
-                        className="flex items-center justify-between rounded-lg border border-[#bdbdb4] bg-[#f7f7f4] px-3 py-2"
-                      >
-                        <span className="flex items-center gap-1.5 font-mono font-bold text-[#181a1d]">
-                          {c.channel === "WEBHOOK" ? (
-                            <Webhook className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
-                          ) : c.channel === "TELEGRAM" ? (
-                            <Send className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
-                          ) : (
-                            <Mail className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
-                          )}
-                          {c.channel}
-                        </span>
-                        <span
-                          className={
-                            c.enabled
-                              ? "font-mono font-bold text-[#0b6b49]"
-                              : "font-mono text-[#4e5258]"
-                          }
+                    {configs.map((c) => {
+                      const requiresVerify =
+                        (c.channel === "EMAIL" || c.channel === "TELEGRAM") && !c.verifiedAt;
+                      const statusLabel = !c.enabled
+                        ? dict.notifications.paused
+                        : requiresVerify
+                          ? dict.notifications.pending
+                          : dict.notifications.active;
+                      const statusClass = !c.enabled
+                        ? "font-mono text-[#4e5258]"
+                        : requiresVerify
+                          ? "font-mono font-bold text-[#9e7b00]"
+                          : "font-mono font-bold text-[#0b6b49]";
+
+                      return (
+                        <li
+                          key={c.id}
+                          className="space-y-2 rounded-lg border border-[#bdbdb4] bg-[#f7f7f4] px-3 py-2"
                         >
-                          {c.enabled ? dict.notifications.active : dict.notifications.paused}
-                        </span>
-                      </li>
-                    ))}
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 font-mono font-bold text-[#181a1d]">
+                              {c.channel === "WEBHOOK" ? (
+                                <Webhook
+                                  className="h-3.5 w-3.5 text-[#b83600]"
+                                  aria-hidden="true"
+                                />
+                              ) : c.channel === "TELEGRAM" ? (
+                                <Send className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                              ) : (
+                                <Mail className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                              )}
+                              {c.channel}
+                            </span>
+                            <span className={statusClass}>{statusLabel}</span>
+                          </div>
+                          {requiresVerify ? (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                aria-label={`${c.channel} ${dict.notifications.tokenPlaceholder}`}
+                                value={verifyTokens[c.channel] ?? ""}
+                                onChange={(e) =>
+                                  setVerifyTokens((prev) => ({
+                                    ...prev,
+                                    [c.channel]: e.target.value,
+                                  }))
+                                }
+                                placeholder={dict.notifications.tokenPlaceholder}
+                                className="hw-input min-h-8 min-w-0 flex-1 px-2.5 font-mono text-[11px]"
+                              />
+                              <button
+                                type="button"
+                                disabled={
+                                  verifyingChannel === c.channel ||
+                                  !(verifyTokens[c.channel] ?? "").trim()
+                                }
+                                onClick={() => void handleVerifyChannel(c.channel)}
+                                className="hw-btn-orange min-h-8 shrink-0 rounded-lg px-2.5 font-mono text-[11px] font-bold uppercase"
+                              >
+                                {verifyingChannel === c.channel
+                                  ? dict.notifications.verifying
+                                  : dict.notifications.verify}
+                              </button>
+                            </div>
+                          ) : null}
+                        </li>
+                      );
+                    })}
                   </ul>
                 ) : null}
               </section>

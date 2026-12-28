@@ -45,7 +45,7 @@ export async function embeddingsRoutes(app: FastifyInstance): Promise<void> {
     const visualRow = await upsertProjectVisualEmbedding(
       db,
       project.id,
-      body.imageUrl ? { imageUrl: body.imageUrl } : undefined,
+      body.imageUrl ? { imageUrl: body.imageUrl, caller: user } : { caller: user },
     );
 
     const response: MultimodalReindexResponse = {

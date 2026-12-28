@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex, RwLock};
 
@@ -307,16 +307,33 @@ impl Drop for WinJobObject {
 }
 
 #[cfg(windows)]
-pub struct OwnedWinProcess {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    pid: u32,
-    kill_on_drop: bool,
+struct OwnedWinHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for OwnedWinHandle {}
+#[cfg(windows)]
+unsafe impl Sync for OwnedWinHandle {}
+
+#[cfg(windows)]
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.0.is_null() {
+            // SAFETY: OwnedWinHandle exclusively owns this Windows HANDLE and closes it once when the final Arc drops.
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
 }
 
 #[cfg(windows)]
-unsafe impl Send for OwnedWinProcess {}
-#[cfg(windows)]
-unsafe impl Sync for OwnedWinProcess {}
+pub struct OwnedWinProcess {
+    handle: Option<Arc<OwnedWinHandle>>,
+    pid: u32,
+    kill_on_drop: Arc<AtomicBool>,
+}
 
 #[cfg(windows)]
 impl OwnedWinProcess {
@@ -327,9 +344,13 @@ impl OwnedWinProcess {
         pid: u32,
     ) -> Self {
         Self {
-            handle,
+            handle: if handle.is_null() {
+                None
+            } else {
+                Some(Arc::new(OwnedWinHandle(handle)))
+            },
             pid,
-            kill_on_drop: true,
+            kill_on_drop: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -341,19 +362,19 @@ impl OwnedWinProcess {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
-        if self.handle.is_null() {
+        let Some(handle) = self.handle.as_ref() else {
             return Ok(Some(None));
-        }
-        // SAFETY: self.handle is a valid Windows process handle.
-        let wait = unsafe { WaitForSingleObject(self.handle, 0) };
+        };
+        // SAFETY: handle.0 is a valid Windows process handle; timeout=0 is non-blocking.
+        let wait = unsafe { WaitForSingleObject(handle.0, 0) };
         if wait == WAIT_OBJECT_0 {
             let mut exit_code: u32 = 0;
-            // SAFETY: self.handle is valid and exit_code points to a u32.
-            let ok = unsafe { GetExitCodeProcess(self.handle, &mut exit_code) };
+            // SAFETY: handle.0 is valid and exit_code points to a u32.
+            let ok = unsafe { GetExitCodeProcess(handle.0, &mut exit_code) };
             if ok == 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            self.kill_on_drop = false;
+            self.kill_on_drop.store(false, Ordering::SeqCst);
             return Ok(Some(Some(exit_code as i32)));
         }
         if wait == WAIT_TIMEOUT {
@@ -362,51 +383,53 @@ impl OwnedWinProcess {
         Err(std::io::Error::last_os_error())
     }
 
-    pub fn kill_and_wait(&mut self) -> Result<Option<i32>, std::io::Error> {
+    pub async fn kill_and_wait(&mut self) -> Result<Option<i32>, std::io::Error> {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::{
             GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
         };
 
-        if self.handle.is_null() {
+        let Some(handle) = self.handle.clone() else {
             return Ok(None);
-        }
-        // SAFETY: self.handle is a valid process handle owned by self.
-        unsafe {
-            TerminateProcess(self.handle, 1);
-        }
-        let wait = unsafe { WaitForSingleObject(self.handle, 5_000) };
-        if wait == WAIT_OBJECT_0 {
-            let mut exit_code: u32 = 0;
-            if unsafe { GetExitCodeProcess(self.handle, &mut exit_code) } != 0 {
-                self.kill_on_drop = false;
-                return Ok(Some(exit_code as i32));
+        };
+        let kill_flag = self.kill_on_drop.clone();
+
+        tokio::task::spawn_blocking(move || {
+            // SAFETY: handle.0 is a valid process handle kept alive by Arc<OwnedWinHandle>.
+            unsafe {
+                TerminateProcess(handle.0, 1);
             }
-        }
-        Ok(None)
+            let wait = unsafe { WaitForSingleObject(handle.0, 5_000) };
+            if wait == WAIT_OBJECT_0 {
+                let mut exit_code: u32 = 0;
+                if unsafe { GetExitCodeProcess(handle.0, &mut exit_code) } != 0 {
+                    kill_flag.store(false, Ordering::SeqCst);
+                    return Ok(Some(exit_code as i32));
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 }
 
 #[cfg(windows)]
 impl Drop for OwnedWinProcess {
     fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
         use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
 
-        if !self.handle.is_null() {
-            if self.kill_on_drop {
-                // SAFETY: self.handle is valid and exclusively owned by self.
+        if let Some(handle) = self.handle.take() {
+            if self.kill_on_drop.load(Ordering::SeqCst) {
+                // SAFETY: handle.0 is valid and exclusively owned by Arc<OwnedWinHandle>.
                 unsafe {
-                    if WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT {
-                        TerminateProcess(self.handle, 1);
+                    if WaitForSingleObject(handle.0, 0) == WAIT_TIMEOUT {
+                        TerminateProcess(handle.0, 1);
                     }
                 }
             }
-            // SAFETY: self.handle is closed once on drop.
-            unsafe {
-                CloseHandle(self.handle);
-            }
-            self.handle = std::ptr::null_mut();
+            drop(handle);
         }
     }
 }
@@ -447,7 +470,7 @@ impl ManagedChild {
                 Ok(child.wait().await?.code())
             }
             #[cfg(windows)]
-            Self::Win(proc) => proc.kill_and_wait(),
+            Self::Win(proc) => proc.kill_and_wait().await,
         }
     }
 }

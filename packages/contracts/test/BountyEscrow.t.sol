@@ -2,8 +2,24 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {MockUSDC} from "../src/MockUSDC.sol";
 import {BountyEscrow} from "../src/BountyEscrow.sol";
+
+contract BlacklistableBountyUSDC is MockUSDC {
+    mapping(address => bool) public blacklisted;
+
+    function setBlacklisted(address account, bool blocked) external {
+        blacklisted[account] = blocked;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (blacklisted[to] || blacklisted[from]) {
+            revert("USDC: blacklisted");
+        }
+        super._update(from, to, value);
+    }
+}
 
 contract BountyEscrowTest is Test {
     MockUSDC internal usdc;
@@ -300,9 +316,14 @@ contract BountyEscrowTest is Test {
         vm.expectRevert(BountyEscrow.ClaimIsChallenged.selector);
         escrow.finalizeBountyClaim(BOUNTY_ID);
 
+        uint256 expectedBond = escrow.challengeBondUsdc();
         escrow.resolveChallenge(BOUNTY_ID, true);
         (, , , status, , ) = escrow.bounties(BOUNTY_ID);
         assertEq(uint8(status), uint8(BountyEscrow.BountyStatus.Open));
+        assertEq(escrow.claimable(funder1), expectedBond);
+        assertEq(usdc.balanceOf(funder1), balBeforeChallenge - expectedBond);
+        vm.prank(funder1);
+        escrow.withdraw();
         assertEq(usdc.balanceOf(funder1), balBeforeChallenge);
         assertEq(escrow.claimChallenger(BOUNTY_ID), address(0));
         assertEq(escrow.claimChallengeBond(BOUNTY_ID), 0);
@@ -472,17 +493,21 @@ contract BountyEscrowTest is Test {
         escrow.challengeBountyClaim(BOUNTY_ID);
         vm.stopPrank();
 
-        // Even after challenge window expires while paused, owner can cancel pending claim & refund bond
+        // Even after challenge window expires while paused, owner can cancel pending claim & credit bond
+        uint256 bondAmt = escrow.challengeBondUsdc();
         vm.warp(block.timestamp + escrow.challengeWindowSeconds() + 1);
         escrow.ownerCancelPendingClaim(BOUNTY_ID);
 
         (, , , BountyEscrow.BountyStatus status, , ) = escrow.bounties(BOUNTY_ID);
         assertEq(uint8(status), uint8(BountyEscrow.BountyStatus.Cancelled));
         assertEq(escrow.claimChallengeBond(BOUNTY_ID), 0);
-        assertEq(usdc.balanceOf(funder1), 10_000e6 - 200e6);
+        assertEq(escrow.claimable(funder1), bondAmt);
+        assertEq(usdc.balanceOf(funder1), 10_000e6 - 200e6 - bondAmt);
 
         vm.prank(funder1);
         escrow.refund(BOUNTY_ID);
+        vm.prank(funder1);
+        escrow.withdraw();
         assertEq(usdc.balanceOf(funder1), 10_000e6);
 
         // Also test cancelling an unchallenged pending claim while paused after window expiry
@@ -566,6 +591,210 @@ contract BountyEscrowTest is Test {
         vm.prank(winner);
         escrow.withdraw();
         assertEq(usdc.balanceOf(winner), 115e6);
+        assertEq(usdc.balanceOf(address(escrow)), 0);
+    }
+
+    function test_R2Med09_ChallengeRequiresAtLeastOnePercentOfTotalEscrowed() public {
+        uint64 deadline = uint64(block.timestamp + 7 days);
+        _createBounty(BOUNTY_ID, funder1, deadline, 499e6);
+
+        // funder2 contributes 1 USDC (total = 500 USDC -> 1% = 5 USDC)
+        vm.startPrank(funder2);
+        usdc.approve(address(escrow), 20e6);
+        escrow.fundBounty(BOUNTY_ID, 1e6);
+        vm.stopPrank();
+
+        // funder3 contributes 5 USDC (total = 505 USDC -> 1% ceil = 5.05e6; wait: let's fund 494 + 1 + 5 = 500)
+        bytes32 bigBounty = keccak256("big-bounty-500");
+        _createBounty(bigBounty, funder1, deadline, 494e6);
+        vm.startPrank(funder2);
+        usdc.approve(address(escrow), 20e6);
+        escrow.fundBounty(bigBounty, 1e6);
+        vm.stopPrank();
+        vm.startPrank(funder3);
+        usdc.approve(address(escrow), 20e6);
+        escrow.fundBounty(bigBounty, 5e6);
+        vm.stopPrank();
+
+        address[] memory recipients = new address[](1);
+        recipients[0] = winner;
+        uint16[] memory bps = new uint16[](1);
+        bps[0] = 10_000;
+        uint256 sigExpiry = block.timestamp + 1 hours;
+        bytes memory sig = _signClaim(oraclePk, bigBounty, recipients, bps, 12, 701, sigExpiry);
+        escrow.submitBountyClaimWithSig(bigBounty, recipients, bps, 12, 701, sigExpiry, sig);
+
+        // $1 contributor on $500 bounty (< 1% = $5) must revert InsufficientChallengeStake
+        vm.startPrank(funder2);
+        usdc.approve(address(escrow), escrow.challengeBondUsdc());
+        vm.expectRevert(
+            abi.encodeWithSelector(BountyEscrow.InsufficientChallengeStake.selector, 1e6, 5e6)
+        );
+        escrow.challengeBountyClaim(bigBounty);
+        vm.stopPrank();
+
+        // $5 contributor on $500 bounty (>= 1%) succeeds
+        vm.startPrank(funder3);
+        usdc.approve(address(escrow), escrow.challengeBondUsdc());
+        escrow.challengeBountyClaim(bigBounty);
+        vm.stopPrank();
+        assertEq(escrow.claimChallenger(bigBounty), funder3);
+    }
+
+    function test_R2High10_BlacklistedChallengerDoesNotBrickResolveOrOwnerCancel() public {
+        BlacklistableBountyUSDC blUsdc = new BlacklistableBountyUSDC();
+        BountyEscrow blEscrow = new BountyEscrow(address(blUsdc), oracleSigner);
+
+        blUsdc.mint(funder1, 500e6);
+        bytes32 b1 = keccak256("bl-resolve");
+        bytes32 b2 = keccak256("bl-cancel");
+        uint64 deadline = uint64(block.timestamp + 7 days);
+
+        bytes memory createSig1 = _signCreateFor(blEscrow, oraclePk, b1, funder1, deadline, 1, block.timestamp + 1 hours);
+        bytes memory createSig2 = _signCreateFor(blEscrow, oraclePk, b2, funder1, deadline, 2, block.timestamp + 1 hours);
+
+        vm.startPrank(funder1);
+        blUsdc.approve(address(blEscrow), 500e6);
+        blEscrow.createBountyWithSig(b1, funder1, deadline, 100e6, 1, block.timestamp + 1 hours, createSig1);
+        blEscrow.createBountyWithSig(b2, funder1, deadline, 100e6, 2, block.timestamp + 1 hours, createSig2);
+        vm.stopPrank();
+
+        address[] memory recipients = new address[](1);
+        recipients[0] = winner;
+        uint16[] memory bps = new uint16[](1);
+        bps[0] = 10_000;
+
+        bytes memory cSig1 = _signClaimFor(blEscrow, oraclePk, b1, recipients, bps, 1, 10, block.timestamp + 1 hours);
+        bytes memory cSig2 = _signClaimFor(blEscrow, oraclePk, b2, recipients, bps, 2, 11, block.timestamp + 1 hours);
+        blEscrow.submitBountyClaimWithSig(b1, recipients, bps, 1, 10, block.timestamp + 1 hours, cSig1);
+        blEscrow.submitBountyClaimWithSig(b2, recipients, bps, 2, 11, block.timestamp + 1 hours, cSig2);
+
+        vm.startPrank(funder1);
+        blEscrow.challengeBountyClaim(b1);
+        blEscrow.challengeBountyClaim(b2);
+        vm.stopPrank();
+
+        // Blacklist challenger on USDC before resolveChallenge(true) and ownerCancelPendingClaim
+        blUsdc.setBlacklisted(funder1, true);
+
+        blEscrow.resolveChallenge(b1, true);
+        blEscrow.ownerCancelPendingClaim(b2);
+
+        assertEq(blEscrow.claimable(funder1), 2 * blEscrow.challengeBondUsdc());
+
+        blUsdc.setBlacklisted(funder1, false);
+        vm.prank(funder1);
+        blEscrow.withdraw();
+        assertEq(blEscrow.claimable(funder1), 0);
+    }
+
+    function _signCreateFor(
+        BountyEscrow target,
+        uint256 signerPk,
+        bytes32 bountyId,
+        address creator,
+        uint64 deadline,
+        uint256 nonce,
+        uint256 sigExpiry
+    ) internal view returns (bytes memory) {
+        bytes32 structHash = keccak256(
+            abi.encode(target.CREATE_TYPEHASH(), bountyId, creator, deadline, nonce, sigExpiry)
+        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", target.domainSeparator(), structHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerPk, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _signClaimFor(
+        BountyEscrow target,
+        uint256 signerPk,
+        bytes32 bountyId,
+        address[] memory recipients,
+        uint16[] memory bps,
+        uint256 prNumber,
+        uint256 nonce,
+        uint256 sigExpiry
+    ) internal view returns (bytes memory) {
+        bytes32 recipientsHash = keccak256(abi.encode(recipients, bps));
+        bytes32 structHash = keccak256(
+            abi.encode(target.CLAIM_TYPEHASH(), bountyId, recipientsHash, prNumber, nonce, sigExpiry)
+        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", target.domainSeparator(), structHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerPk, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function test_R2High09AndLow03_AuthorizedResolverAndSweepExcess() public {
+        address resolver = makeAddr("resolver");
+        address recovery = makeAddr("recovery");
+        escrow.setAuthorizedResolver(resolver, true);
+
+        // Resolver cannot call onlyOwner admin functions
+        vm.startPrank(resolver);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, resolver));
+        escrow.setOracleSigner(stranger);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, resolver));
+        escrow.setChallengeWindow(0);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, resolver));
+        escrow.setChallengeBondUsdc(1e6);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, resolver));
+        escrow.pause();
+        vm.stopPrank();
+
+        // Create bounty (100e6 accounted) + accidental 7e6 USDC transfer + stray ERC20
+        uint64 deadline = uint64(block.timestamp + 7 days);
+        _createBounty(BOUNTY_ID, funder1, deadline, 100e6);
+        vm.prank(funder2);
+        usdc.transfer(address(escrow), 7e6);
+
+        MockUSDC stray = new MockUSDC();
+        stray.mint(address(escrow), 15e6);
+
+        // Stranger cannot sweep
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
+        escrow.sweepExcess(address(usdc), stranger);
+
+        // Owner sweeps only the 7e6 excess USDC and 15e6 stray token
+        escrow.sweepExcess(address(usdc), recovery);
+        escrow.sweepExcess(address(stray), recovery);
+        assertEq(usdc.balanceOf(recovery), 7e6);
+        assertEq(stray.balanceOf(recovery), 15e6);
+        assertEq(usdc.balanceOf(address(escrow)), 100e6);
+        assertEq(escrow.totalAccountedUsdc(), 100e6);
+
+        vm.expectRevert(BountyEscrow.InsufficientExcess.selector);
+        escrow.sweepExcess(address(usdc), recovery);
+
+        // Submit claim, challenge, and have resolver (not owner) resolveChallenge
+        address[] memory recipients = new address[](1);
+        recipients[0] = winner;
+        uint16[] memory bps = new uint16[](1);
+        bps[0] = 10_000;
+        uint256 sigExpiry = block.timestamp + 1 hours;
+        bytes memory sig = _signClaim(oraclePk, BOUNTY_ID, recipients, bps, 42, 801, sigExpiry);
+        escrow.submitBountyClaimWithSig(BOUNTY_ID, recipients, bps, 42, 801, sigExpiry, sig);
+
+        vm.startPrank(funder1);
+        usdc.approve(address(escrow), escrow.challengeBondUsdc());
+        escrow.challengeBountyClaim(BOUNTY_ID);
+        vm.stopPrank();
+
+        vm.prank(resolver);
+        escrow.resolveChallenge(BOUNTY_ID, true);
+
+        // Re-submit & test resolver calling ownerCancelPendingClaim
+        bytes memory sig2 = _signClaim(oraclePk, BOUNTY_ID, recipients, bps, 43, 802, sigExpiry);
+        escrow.submitBountyClaimWithSig(BOUNTY_ID, recipients, bps, 43, 802, sigExpiry, sig2);
+
+        vm.prank(resolver);
+        escrow.ownerCancelPendingClaim(BOUNTY_ID);
+
+        vm.prank(funder1);
+        escrow.refund(BOUNTY_ID);
+        vm.prank(funder1);
+        escrow.withdraw();
+        assertEq(escrow.totalAccountedUsdc(), 0);
         assertEq(usdc.balanceOf(address(escrow)), 0);
     }
 }
@@ -725,12 +954,14 @@ contract BountyEscrowHandler is Test {
         (, , , uint64 executableAt, bool challenged) = escrow.getPendingClaim(bountyId);
         if (challenged) {
             uint256 activeBond = escrow.claimChallengeBond(bountyId);
+            address challenger = escrow.claimChallenger(bountyId);
             bool rejectClaim = modeSeed % 2 == 0;
             vm.prank(owner);
             escrow.resolveChallenge(bountyId, rejectClaim);
             totalActiveChallengeBonds -= activeBond;
-            if (!rejectClaim) {
-                totalDeposited += activeBond;
+            totalDeposited += activeBond;
+            if (rejectClaim) {
+                _trackRecipient(challenger);
             }
             return;
         }

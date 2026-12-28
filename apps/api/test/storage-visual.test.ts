@@ -633,4 +633,46 @@ describe("Object Storage, AV Scanner & Dual-Mode Visual Search", () => {
     });
     expect(ssrfVisualRes.statusCode).toBe(400);
   });
+
+  it("R2-LOW-01: accepts >2 MiB (2.5 MiB) JSON imageDataUrl on /api/search/visual and /visual-index", async () => {
+    const alice = await devLogin("nora-reef");
+
+    // Build a valid ~1.9 MB SVG -> ~2.53 MB base64 data URL (exceeds global 2 MiB Fastify bodyLimit)
+    const commentPad = "A".repeat(1_900_000);
+    const largeCleanSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><!-- ${commentPad} --><rect width="100" height="100" fill="#18a088"/></svg>`;
+    const dataUrl = `data:image/svg+xml;base64,${Buffer.from(largeCleanSvg, "utf8").toString("base64")}`;
+    expect(Buffer.byteLength(JSON.stringify({ imageDataUrl: dataUrl }))).toBeGreaterThan(
+      2 * 1024 * 1024,
+    );
+
+    const searchRes = await app.inject({
+      method: "POST",
+      url: "/api/search/visual",
+      payload: {
+        imageDataUrl: dataUrl,
+        limit: 3,
+      },
+    });
+    expect(searchRes.statusCode).toBe(200);
+    expect(searchRes.json().results.length).toBeGreaterThanOrEqual(1);
+
+    const indexRes = await app.inject({
+      method: "POST",
+      url: "/api/projects/coral-drift/visual-index",
+      headers: { authorization: `Bearer ${alice.token}` },
+      payload: {
+        imageDataUrl: dataUrl,
+      },
+    });
+    expect(indexRes.statusCode).toBe(200);
+    expect(indexRes.json().visualEmbedding.projectId).toBeTruthy();
+
+    // Restore coral-drift cover visual embedding for isolation
+    await app.inject({
+      method: "POST",
+      url: "/api/projects/coral-drift/visual-index",
+      headers: { authorization: `Bearer ${alice.token}` },
+      payload: { imageUrl: "/covers/coral-drift.jpg" },
+    });
+  });
 });

@@ -26,6 +26,7 @@ import { dispatchNotification } from "../services/notifications/dispatcher.js";
 import { normalizeStorageKey } from "../services/storage/adapter.js";
 import { AppError } from "../utils/errors.js";
 import { getProjectBySlugOrThrow } from "./helpers.js";
+import { trySignNativeReleaseManifest } from "./native-releases.js";
 
 const AUTO_FREEZE_UNIQUE_REPORTERS_THRESHOLD = 3;
 
@@ -129,7 +130,7 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
-      resolvedUrl = assetRow.publicUrl;
+      resolvedUrl = `/api/uploads/files/${assetRow.storageKey}`;
       resolvedSha256 = assetRow.sha256;
       resolvedSizeBytes = assetRow.sizeBytes;
       safety = {
@@ -150,6 +151,9 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
         url: body.url,
         kind: body.kind,
         sha256: body.sha256 ?? null,
+        verifiedRepo: project.githubRepoVerified
+          ? { owner: project.githubOwner, repo: project.githubRepo }
+          : null,
       });
 
       if (!safety.safe || !safety.normalizedUrl) {
@@ -233,7 +237,7 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
-    if (project.discoveryStatus === "DRAFT") {
+    if (project.discoveryStatus === "DRAFT" || project.discoveryStatus === "PENDING_BOND") {
       const isCreatorOrMod = Boolean(
         caller && (caller.id === project.creatorId || caller.isModerator),
       );
@@ -298,6 +302,20 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
       }
     }
 
+    const signedManifest =
+      asset.kind === "BUILD_BINARY"
+        ? trySignNativeReleaseManifest({
+            projectSlug: project.slug,
+            assetId: asset.id,
+            versionTag: asset.versionTag,
+            kind: asset.kind,
+            sha256: asset.sha256,
+            downloadUrl: asset.url,
+            trustTier: asset.trustTier,
+            nativeLaunch: project.forkplayJson?.nativeLaunch ?? null,
+          })
+        : { manifestPayload: null, manifestSignature: null };
+
     return {
       assetId: asset.id,
       projectSlug: project.slug,
@@ -309,6 +327,8 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
       trustTier: asset.trustTier,
       unlockStatus: asset.unlockStatus,
       accessToken: buildReleaseAccessToken(asset.id, caller?.id ?? null),
+      manifestPayload: signedManifest.manifestPayload,
+      manifestSignature: signedManifest.manifestSignature,
     };
   });
 

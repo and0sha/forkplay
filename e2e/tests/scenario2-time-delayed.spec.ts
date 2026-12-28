@@ -174,7 +174,9 @@ test.describe("Scenario 2: Time-Delayed Open Source & Gated Access", () => {
     const subTxHash = await subscribeOnChain({
       subscriberPrivateKey: patronWallet.privateKey,
       projectSlug: slug,
+      tierId,
       amountUsdc: "15.000000",
+      apiClient: patron,
     });
 
     const subRes = await patron.request<{ subscription: { id: string; status: string } }>(

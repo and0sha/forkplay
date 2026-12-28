@@ -140,6 +140,47 @@ export const DesktopStatusSchema = z.object({
 });
 export type DesktopStatus = z.infer<typeof DesktopStatusSchema>;
 
+export const NativeManifestTrustTierSchema = z.enum([
+  "TRUSTED_OFFICIAL",
+  "COMMUNITY_VERIFIED",
+  "UNVERIFIED_WARNING",
+]);
+export type NativeManifestTrustTier = z.infer<typeof NativeManifestTrustTierSchema>;
+
+export const ForkPlayNativeManifestV1Schema = z.object({
+  v: z.literal(1),
+  projectSlug: NATIVE_SLUG_SCHEMA,
+  assetId: z.string().uuid(),
+  versionTag: z.string().trim().min(1).max(64),
+  kind: z.literal("BUILD_BINARY"),
+  runtime: NativeRuntimeSchema,
+  archiveType: NativeArchiveTypeSchema,
+  entrypoint: SafeNativeEntrypointSchema,
+  args: z.array(SafeNativeArgSchema).max(16),
+  sha256: NATIVE_SHA256_SCHEMA,
+  downloadUrl: SafeNativeDownloadUrlSchema,
+  trustTier: NativeManifestTrustTierSchema,
+});
+export type ForkPlayNativeManifestV1 = z.infer<typeof ForkPlayNativeManifestV1Schema>;
+
+export function serializeCanonicalNativeManifestV1(manifest: ForkPlayNativeManifestV1): string {
+  const parsed = ForkPlayNativeManifestV1Schema.parse(manifest);
+  return JSON.stringify({
+    v: parsed.v,
+    projectSlug: parsed.projectSlug,
+    assetId: parsed.assetId,
+    versionTag: parsed.versionTag,
+    kind: parsed.kind,
+    runtime: parsed.runtime,
+    archiveType: parsed.archiveType,
+    entrypoint: parsed.entrypoint,
+    args: parsed.args,
+    sha256: parsed.sha256.toLowerCase(),
+    downloadUrl: parsed.downloadUrl,
+    trustTier: parsed.trustTier,
+  });
+}
+
 export const DesktopActiveSessionSchema = z.object({
   slug: NATIVE_SLUG_SCHEMA,
   runtime: NativeRuntimeSchema,

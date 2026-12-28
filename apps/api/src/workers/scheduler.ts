@@ -1,14 +1,16 @@
 import { Queue, Worker } from "bullmq";
 import { Redis } from "ioredis";
-import { and, eq, isNotNull, lte } from "drizzle-orm";
-import type { Hex } from "viem";
+import { and, asc, eq, inArray, isNotNull, lte } from "drizzle-orm";
+import type { Address, Hex } from "viem";
 import { OctokitClient } from "@forkplay/provenance";
+import { revenueSplitDagAbi } from "@forkplay/shared";
 import { env } from "../config/env.js";
 import {
   bounties,
   bountySubmissions,
   curationEntries,
   db,
+  disputes,
   pendingSplitAttachments,
   projects,
 } from "../db/index.js";
@@ -22,6 +24,7 @@ import {
   executeSubmitBountyClaimWithSig,
   isRpcAvailable,
   pollChainEvents,
+  publicClient,
   recordIndexedEventTx,
   type BountyClaimSignaturePayload,
 } from "../services/blockchain/client.js";
@@ -115,6 +118,8 @@ export async function runIndexerPollJob(): Promise<void> {
   }
 }
 
+const MAX_SPLIT_ATTACHMENT_ATTEMPTS = 10;
+
 export async function runScheduledSplitAttachmentsJob(): Promise<number> {
   const now = new Date();
   const dueRows = await db
@@ -126,17 +131,137 @@ export async function runScheduledSplitAttachmentsJob(): Promise<number> {
         lte(pendingSplitAttachments.executeAfter, now),
       ),
     )
+    .orderBy(asc(pendingSplitAttachments.updatedAt), asc(pendingSplitAttachments.createdAt))
     .limit(50);
 
   if (dueRows.length === 0) return 0;
 
-  const rpc = await isRpcAvailable();
-  if (!rpc.ok) return 0;
-
   let executedCount = 0;
 
   for (const row of dueRows) {
+    if (row.attempts > 0) {
+      const backoffMs = Math.min(3_600_000, 30_000 * 2 ** (row.attempts - 1));
+      if (now.getTime() - row.updatedAt.getTime() < backoffMs) {
+        continue;
+      }
+    }
+
     try {
+      let pendingAtt: readonly [Hex, number, bigint, boolean] | null = null;
+      let childNode: readonly [Address, Hex, Hex, number, number, number, boolean] | null = null;
+      try {
+        [pendingAtt, childNode] = await Promise.all([
+          publicClient.readContract({
+            address: contractAddresses.revenueSplitDag,
+            abi: revenueSplitDagAbi,
+            functionName: "pendingAttachments",
+            args: [row.onChainChildId as Hex],
+          }) as Promise<readonly [Hex, number, bigint, boolean]>,
+          publicClient.readContract({
+            address: contractAddresses.revenueSplitDag,
+            abi: revenueSplitDagAbi,
+            functionName: "nodes",
+            args: [row.onChainChildId as Hex],
+          }) as Promise<readonly [Address, Hex, Hex, number, number, number, boolean]>,
+        ]);
+      } catch {
+        // RPC may be offline in unit tests with mocked executePendingUpstreamSplitOnChain
+        pendingAtt = null;
+        childNode = null;
+      }
+
+      if (pendingAtt && !pendingAtt[3]) {
+        if (
+          childNode &&
+          childNode[6] &&
+          childNode[1].toLowerCase() === row.onChainParentId.toLowerCase()
+        ) {
+          await db.transaction(async (tx) => {
+            const [childProj] = await tx
+              .select()
+              .from(projects)
+              .where(eq(projects.id, row.childProjectId))
+              .limit(1);
+            const [parentProj] = await tx
+              .select()
+              .from(projects)
+              .where(eq(projects.id, row.parentProjectId))
+              .limit(1);
+            if (childProj && parentProj) {
+              await applyUpstreamSplitAttachedTx(tx, {
+                childProj,
+                parentProj,
+                upstreamBps: Number(childNode[3] ?? row.upstreamBps),
+                txHash: row.scheduleTxHash ?? `reconciled_${row.id}`,
+              });
+            } else {
+              await tx
+                .update(pendingSplitAttachments)
+                .set({
+                  status: "EXECUTED",
+                  executedAt: new Date(),
+                  lastError: null,
+                  updatedAt: new Date(),
+                })
+                .where(eq(pendingSplitAttachments.id, row.id));
+            }
+          });
+          executedCount += 1;
+        } else {
+          await db
+            .update(pendingSplitAttachments)
+            .set({
+              status: "CANCELLED",
+              lastError: "On-chain pending attachment is no longer pending",
+              updatedAt: new Date(),
+            })
+            .where(eq(pendingSplitAttachments.id, row.id));
+
+          const [remainingDispute] = await db
+            .select({ id: disputes.id })
+            .from(disputes)
+            .where(
+              and(
+                eq(disputes.projectId, row.childProjectId),
+                inArray(disputes.status, ["OPEN", "UNDER_REVIEW"]),
+              ),
+            )
+            .limit(1);
+          if (!remainingDispute) {
+            const [childProjAfter] = await db
+              .select({
+                onChainProjectId: projects.onChainProjectId,
+                listingBondStatus: projects.listingBondStatus,
+              })
+              .from(projects)
+              .where(eq(projects.id, row.childProjectId))
+              .limit(1);
+            if (childProjAfter?.onChainProjectId && childProjAfter.listingBondStatus === "BONDED") {
+              await executeSetListingBondLock(childProjAfter.onChainProjectId as Hex, false).catch(
+                () => undefined,
+              );
+            }
+            const lockableStakes = await db
+              .select({ onChainStakeId: curationEntries.onChainStakeId })
+              .from(curationEntries)
+              .where(
+                and(
+                  eq(curationEntries.projectId, row.childProjectId),
+                  inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+                ),
+              );
+            for (const stake of lockableStakes) {
+              if (stake.onChainStakeId) {
+                await executeSetCurationLock(stake.onChainStakeId as Hex, false).catch(
+                  () => undefined,
+                );
+              }
+            }
+          }
+        }
+        continue;
+      }
+
       const execRes = await executePendingUpstreamSplitOnChain(row.onChainChildId as Hex);
 
       await db.transaction(async (tx) => {
@@ -207,7 +332,7 @@ export async function runScheduledSplitAttachmentsJob(): Promise<number> {
         .where(
           and(
             eq(curationEntries.projectId, row.childProjectId),
-            eq(curationEntries.status, "ACTIVE"),
+            inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
           ),
         );
       for (const stake of activeStakes) {
@@ -219,9 +344,12 @@ export async function runScheduledSplitAttachmentsJob(): Promise<number> {
       executedCount += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const nextAttempts = row.attempts + 1;
       await db
         .update(pendingSplitAttachments)
         .set({
+          attempts: nextAttempts,
+          status: nextAttempts >= MAX_SPLIT_ATTACHMENT_ATTEMPTS ? "FAILED" : "SCHEDULED",
           lastError: msg.slice(0, 1000),
           updatedAt: new Date(),
         })

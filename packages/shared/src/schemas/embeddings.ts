@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { SlugSchema } from "./api.js";
+import { SafeHttpOrLocalUploadUrlSchema, SlugSchema } from "./api.js";
 
 // ==============================================================================
 // Multimodal Neural Embeddings (CLIP / SigLIP + BGE-M3 / Gemini) Schemas
@@ -57,7 +57,7 @@ export type MultimodalModelsInfo = z.infer<typeof MultimodalModelsInfoSchema>;
 
 export const MultimodalReindexRequestSchema = z.object({
   force: z.boolean().default(true),
-  imageUrl: z.string().trim().max(2048).optional(),
+  imageUrl: SafeHttpOrLocalUploadUrlSchema.optional(),
 });
 export type MultimodalReindexRequest = z.infer<typeof MultimodalReindexRequestSchema>;
 

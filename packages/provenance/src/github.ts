@@ -193,6 +193,7 @@ export class OctokitClient {
     repo: string,
     userOauthToken: string,
     octokitOverride?: Octokit,
+    expectedGithubId?: string | null,
   ): Promise<boolean> {
     const trimmedToken = userOauthToken.trim();
     if (!trimmedToken && !octokitOverride) {
@@ -201,10 +202,22 @@ export class OctokitClient {
 
     const userClient = octokitOverride ?? new Octokit({ auth: trimmedToken });
     try {
+      if (expectedGithubId) {
+        const usersApi = userClient.rest?.users as
+          { getAuthenticated?: () => Promise<{ data?: { id?: number | string } }> } | undefined;
+        if (typeof usersApi?.getAuthenticated === "function") {
+          const authUser = await usersApi.getAuthenticated();
+          const authedId = authUser?.data?.id;
+          if (authedId === undefined || String(authedId) !== String(expectedGithubId)) {
+            return false;
+          }
+        }
+      }
+
       const { data } = await userClient.rest.repos.get({ owner, repo });
       const perms = data?.permissions as
         { admin?: boolean; maintain?: boolean; push?: boolean; pull?: boolean } | undefined;
-      return Boolean(perms?.admin === true || perms?.maintain === true);
+      return perms?.admin === true;
     } catch {
       return false;
     }

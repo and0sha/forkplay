@@ -203,7 +203,9 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
     expect(healthRes.ok()).toBe(true);
     const health = (await healthRes.json()) as {
       ok: boolean;
+      sandboxPublicUrl?: string | null;
       features: {
+        sandboxPublicUrl?: string | null;
         neuralEmbeddings?: {
           provider: string;
           visualProvider: string;
@@ -216,6 +218,7 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
       };
     };
     expect(health.ok).toBe(true);
+    expect("sandboxPublicUrl" in health.features).toBe(true);
     expect(health.features.neuralEmbeddings).toBeDefined();
     expect(typeof health.features.neuralEmbeddings?.provider).toBe("string");
     expect(typeof health.features.neuralEmbeddings?.textModel).toBe("string");
@@ -376,9 +379,15 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
     await expect(savesPanel).toBeVisible();
     await expect(savesPanel).toContainText(/Cloud Saves/i);
     await expect(savesPanel).toContainText(testSlotKey);
-    await savesPanel.getByRole("tab", { name: /^Ghosts$/i }).click();
+    const savesTab = savesPanel.getByRole("tab", { name: /^Cloud Saves$/i });
+    const ghostsTab = savesPanel.getByRole("tab", { name: /^Ghosts$/i });
+    await expect(savesTab).toHaveAttribute("aria-controls", "cloud-saves-panel-saves");
+    await expect(savesPanel.locator('#cloud-saves-panel-saves[role="tabpanel"]')).toBeVisible();
+    await ghostsTab.click();
+    await expect(ghostsTab).toHaveAttribute("aria-controls", "cloud-saves-panel-ghosts");
+    await expect(savesPanel.locator('#cloud-saves-panel-ghosts[role="tabpanel"]')).toBeVisible();
     await expect(savesPanel).toContainText(/Ghosts/i);
-    await savesPanel.getByRole("tab", { name: /^Cloud Saves$/i }).click();
+    await savesTab.click();
 
     const lobbyPanel = page.locator('section[aria-labelledby="multiplayer-lobby-heading"]');
     await expect(lobbyPanel).toBeVisible();
@@ -525,6 +534,65 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
       });
     }
 
+    // C. Private room join enforces expectedProjectSlug lineage without listing private rooms (R2-MED-22)
+    const privateRoomRes = await noraClient.request<{
+      room: { roomCode: string; isPublic: boolean };
+      joinToken: string;
+    }>("/api/projects/coral-drift/rooms", {
+      method: "POST",
+      body: JSON.stringify({
+        name: uniqueSuffix("PrivateCoop"),
+        mode: "WS_RELAY",
+        maxPlayers: 4,
+        isPublic: false,
+        allowForks: true,
+      }),
+    });
+    expect(privateRoomRes.status).toBe(201);
+    expect(privateRoomRes.data.room.isPublic).toBe(false);
+    const privateCode = privateRoomRes.data.room.roomCode;
+
+    try {
+      const publicListRes = await kevinClient.request<{
+        rooms?: Array<{ roomCode: string }>;
+      }>("/api/projects/coral-drift/rooms");
+      expect(publicListRes.ok).toBe(true);
+      const listedCodes = (publicListRes.data.rooms ?? []).map((r) => r.roomCode);
+      expect(listedCodes).not.toContain(privateCode);
+
+      const wrongSlugJoin = await kevinClient.request(`/api/rooms/${privateCode}/join`, {
+        method: "POST",
+        body: JSON.stringify({
+          peerDisplayName: "KevinPeer",
+          expectedProjectSlug: "eyes-of-a-squirrel",
+        }),
+      });
+      expect(wrongSlugJoin.status).toBe(403);
+
+      const matchingSlugJoin = await kevinClient.request<{
+        room: { roomCode: string };
+        joinToken: string;
+      }>(`/api/rooms/${privateCode}/join`, {
+        method: "POST",
+        body: JSON.stringify({
+          peerDisplayName: "KevinPeer",
+          expectedProjectSlug: "coral-drift",
+        }),
+      });
+      expect(matchingSlugJoin.ok).toBe(true);
+      expect(matchingSlugJoin.data.room.roomCode).toBe(privateCode);
+
+      await kevinClient.request(`/api/rooms/${privateCode}/leave`, {
+        method: "POST",
+        body: JSON.stringify({ joinToken: matchingSlugJoin.data.joinToken }),
+      });
+    } finally {
+      await noraClient.request(`/api/rooms/${privateCode}/leave`, {
+        method: "POST",
+        body: JSON.stringify({ joinToken: privateRoomRes.data.joinToken }),
+      });
+    }
+
     assertCleanTracker(tracker, "sdk-v2-saves-and-multiplayer");
   });
 
@@ -646,7 +714,7 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
     await expect(nativeDeck).toBeVisible();
     await expect(nativeDeck).toContainText("PYTHON");
     await expect(nativeDeck).toContainText("squirrel_world/main.py");
-    await expect(nativeDeck).toContainText(EXPECTED_SQUIRREL_SHA256.slice(0, 16));
+    await expect(nativeDeck).toContainText(EXPECTED_SQUIRREL_SHA256.slice(0, 12));
 
     // 2. GET /api/projects/eyes-of-a-squirrel/native-manifest
     const manifestRes = await page.request.get(

@@ -32,7 +32,11 @@ import {
 } from "../db/index.js";
 import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import { AppError } from "../utils/errors.js";
-import { assertProjectVisibleToCaller, getProjectBySlugOrThrow } from "./helpers.js";
+import {
+  assertProjectVisibleToCaller,
+  getProjectBySlugOrThrow,
+  isProjectVisibleToCaller,
+} from "./helpers.js";
 
 const MAX_INHERITANCE_DEPTH = 8;
 
@@ -108,6 +112,7 @@ async function hasActivePatronSubscription(projectId: string, userId: string): P
 async function walkProjectAncestors(
   projectId: string,
   maxDepth = MAX_INHERITANCE_DEPTH,
+  caller: UserRow | null = null,
 ): Promise<AncestorProjectNode[]> {
   const ancestors: AncestorProjectNode[] = [];
   const visited = new Set<string>([projectId]);
@@ -131,7 +136,7 @@ async function walkProjectAncestors(
       .where(eq(projects.id, edge.parentProjectId))
       .limit(1);
 
-    if (!parent) {
+    if (!parent || !isProjectVisibleToCaller(parent, caller)) {
       break;
     }
 
@@ -204,8 +209,11 @@ function formatReviewItem(
   };
 }
 
-async function resolveBoardsForProject(project: ProjectRow): Promise<ResolvedBoard[]> {
-  const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH);
+async function resolveBoardsForProject(
+  project: ProjectRow,
+  caller: UserRow | null = null,
+): Promise<ResolvedBoard[]> {
+  const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH, caller);
   const allProjectIds = [project.id, ...ancestors.map((a) => a.project.id)];
   const projectMap = new Map<string, ProjectRow>([
     [project.id, project],
@@ -251,6 +259,7 @@ async function resolveBoardsForProject(project: ProjectRow): Promise<ResolvedBoa
 async function resolveSingleBoardForProject(
   project: ProjectRow,
   boardKey: string,
+  caller: UserRow | null = null,
 ): Promise<ResolvedBoard | null> {
   const [local] = await db
     .select()
@@ -272,7 +281,7 @@ async function resolveSingleBoardForProject(
     };
   }
 
-  const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH);
+  const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH, caller);
   for (const anc of ancestors) {
     const [ancBoard] = await db
       .select()
@@ -401,8 +410,11 @@ async function queryBoardScores(params: {
   };
 }
 
-async function resolveAchievementsForProject(project: ProjectRow): Promise<ResolvedAchievement[]> {
-  const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH);
+async function resolveAchievementsForProject(
+  project: ProjectRow,
+  caller: UserRow | null = null,
+): Promise<ResolvedAchievement[]> {
+  const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH, caller);
   const allProjectIds = [project.id, ...ancestors.map((a) => a.project.id)];
   const projectMap = new Map<string, ProjectRow>([
     [project.id, project],
@@ -446,6 +458,7 @@ async function resolveAchievementsForProject(project: ProjectRow): Promise<Resol
 async function resolveSingleAchievementForProject(
   project: ProjectRow,
   code: string,
+  caller: UserRow | null = null,
 ): Promise<ResolvedAchievement | null> {
   const [local] = await db
     .select()
@@ -461,7 +474,7 @@ async function resolveSingleAchievementForProject(
     };
   }
 
-  const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH);
+  const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH, caller);
   for (const anc of ancestors) {
     const [ancAch] = await db
       .select()
@@ -759,7 +772,7 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
     const project = await getProjectBySlugOrThrow(slug);
     ensureReadableProject(project, caller);
 
-    const resolvedBoards = await resolveBoardsForProject(project);
+    const resolvedBoards = await resolveBoardsForProject(project, caller);
     const leaderboards: LeaderboardWithEntries[] = await Promise.all(
       resolvedBoards.map(async (b) => {
         const { entries } = await queryBoardScores({
@@ -819,7 +832,7 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
-    const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH);
+    const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH, user);
     let inheritedFromBoardId: string | null = null;
     for (const anc of ancestors) {
       const [ancBoard] = await db
@@ -868,7 +881,7 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
     const project = await getProjectBySlugOrThrow(slug);
     ensureReadableProject(project, caller);
 
-    const resolved = await resolveSingleBoardForProject(project, boardKey);
+    const resolved = await resolveSingleBoardForProject(project, boardKey, caller);
     if (!resolved) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, `Leaderboard "${boardKey}" not found`);
     }
@@ -907,7 +920,7 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
     ensureMutablePlayerTarget(project);
 
     const body = SubmitLeaderboardScoreRequestSchema.parse(request.body);
-    const resolved = await resolveSingleBoardForProject(project, boardKey);
+    const resolved = await resolveSingleBoardForProject(project, boardKey, user);
     if (!resolved) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, `Leaderboard "${boardKey}" not found`);
     }
@@ -1004,7 +1017,7 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
     const project = await getProjectBySlugOrThrow(slug);
     ensureReadableProject(project, caller);
 
-    const resolved = await resolveAchievementsForProject(project);
+    const resolved = await resolveAchievementsForProject(project, caller);
     const achievementIds = resolved.map((a) => a.row.id);
 
     const unlockedMap = new Map<string, Date>();
@@ -1073,7 +1086,7 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
-    const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH);
+    const ancestors = await walkProjectAncestors(project.id, MAX_INHERITANCE_DEPTH, user);
     let inheritedFromAchievementId: string | null = null;
     for (const anc of ancestors) {
       const [ancAch] = await db
@@ -1129,7 +1142,7 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
     ensureReadableProject(project, user);
     ensureMutablePlayerTarget(project);
 
-    const resolved = await resolveSingleAchievementForProject(project, code);
+    const resolved = await resolveSingleAchievementForProject(project, code, user);
     if (!resolved) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, `Achievement "${code}" not found`);
     }

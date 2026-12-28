@@ -1,5 +1,7 @@
 import type { NextConfig } from "next";
 
+const isDev = process.env.NODE_ENV !== "production";
+
 const apiInternalUrl = (process.env.API_INTERNAL_URL?.trim() || "http://127.0.0.1:3001").replace(
   /\/+$/,
   "",
@@ -9,7 +11,7 @@ const sandboxPublicUrl = (
   process.env.NEXT_PUBLIC_SANDBOX_URL?.trim() ||
   process.env.API_PUBLIC_URL?.trim() ||
   process.env.NEXT_PUBLIC_API_URL?.trim() ||
-  "http://127.0.0.1:3001"
+  (isDev ? "http://127.0.0.1:3001" : "")
 ).replace(/\/+$/, "");
 
 function toOrigin(raw: string | undefined): string | null {
@@ -34,34 +36,35 @@ function uniqueTokens(tokens: Array<string | null | undefined>): string {
   return out.join(" ");
 }
 
-const sandboxOrigin = toOrigin(sandboxPublicUrl) ?? "http://127.0.0.1:3001";
+const sandboxOrigin =
+  toOrigin(process.env.SANDBOX_PUBLIC_URL || process.env.NEXT_PUBLIC_SANDBOX_URL) ??
+  toOrigin(sandboxPublicUrl) ??
+  (isDev ? "http://127.0.0.1:3001" : null);
 const apiPublicOrigin = toOrigin(process.env.API_PUBLIC_URL || process.env.NEXT_PUBLIC_API_URL);
 const rpcOrigins = uniqueTokens([
   toOrigin(process.env.NEXT_PUBLIC_RPC_URL),
   toOrigin(process.env.RPC_URL),
-  ...(process.env.NODE_ENV !== "production" ||
-  process.env.CHAIN_ID === "31337" ||
-  !process.env.NEXT_PUBLIC_RPC_URL
-    ? ["http://127.0.0.1:8545", "http://localhost:8545"]
-    : []),
+  ...(isDev ? ["http://127.0.0.1:8545", "http://localhost:8545"] : []),
 ]);
 
 const cspHeader = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline'",
+  isDev ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'" : "script-src 'self' 'unsafe-inline'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
   "media-src 'self' data: blob: https:",
-  `frame-src ${uniqueTokens(["'self'", sandboxOrigin, "http://127.0.0.1:3001", "http://localhost:3001"])}`,
+  `frame-src ${uniqueTokens([
+    "'self'",
+    sandboxOrigin,
+    ...(isDev ? ["http://127.0.0.1:3001", "http://localhost:3001"] : []),
+  ])}`,
   `connect-src ${uniqueTokens([
     "'self'",
     apiPublicOrigin,
     sandboxOrigin,
-    "http://127.0.0.1:3001",
-    "http://localhost:3001",
+    ...(isDev ? ["http://127.0.0.1:3001", "http://localhost:3001", "ws:"] : []),
     rpcOrigins,
-    "ws:",
     "wss:",
     "https:",
   ])}`,
@@ -110,6 +113,9 @@ const nextConfig: NextConfig = {
     ];
   },
   async redirects() {
+    if (!sandboxPublicUrl) {
+      return [];
+    }
     return [
       {
         source: "/api/sandbox/:path*",

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { eq, inArray, like } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -173,14 +173,36 @@ describe("Milestone 4b — Native Desktop Auth, Bundle Streaming & Telemetry", (
     expect(manifest.nativeLaunch.sha256).toBe(EXPECTED_SQUIRREL_ZIP_SHA256);
     expect(manifest.releaseAsset.sha256).toBe(EXPECTED_SQUIRREL_ZIP_SHA256);
 
-    // Release access returns relative bundle URL and authoritative SHA-256
+    // Release access returns relative bundle URL, authoritative SHA-256, and Ed25519 signed manifest
     const accessRes = await app.inject({
       method: "GET",
       url: `/api/releases/${manifest.releaseAsset.id}/access`,
     });
     expect(accessRes.statusCode).toBe(200);
-    expect(accessRes.json().url).toBe("/api/projects/eyes-of-a-squirrel/native-bundle");
-    expect(accessRes.json().sha256).toBe(EXPECTED_SQUIRREL_ZIP_SHA256);
+    const accessJson = accessRes.json() as {
+      url: string;
+      sha256: string;
+      manifestPayload: string | null;
+      manifestSignature: string | null;
+    };
+    expect(accessJson.url).toBe("/api/projects/eyes-of-a-squirrel/native-bundle");
+    expect(accessJson.sha256).toBe(EXPECTED_SQUIRREL_ZIP_SHA256);
+    expect(accessJson.manifestPayload).toBeTruthy();
+    expect(accessJson.manifestSignature).toBeTruthy();
+
+    const devPubKey = createPublicKey({
+      key: Buffer.from("MCowBQYDK2VwAyEA9Ibyj00rDaxXK7PTlyenntsU2Ynd8OknhzJWGhi/03Y=", "base64"),
+      format: "der",
+      type: "spki",
+    });
+    expect(
+      verify(
+        null,
+        Buffer.from(accessJson.manifestPayload!, "utf8"),
+        devPubKey,
+        Buffer.from(accessJson.manifestSignature!, "base64"),
+      ),
+    ).toBe(true);
 
     // Bundle download streams zip matching exact SHA-256
     const bundleRes = await app.inject({

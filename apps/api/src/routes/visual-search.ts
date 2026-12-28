@@ -8,7 +8,7 @@ import {
   VisualSearchRequestSchema,
 } from "@forkplay/shared";
 import { db, projectMedia } from "../db/index.js";
-import { requireAuth } from "../services/auth/session.js";
+import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import {
   MAX_VISUAL_IMAGE_BYTES,
   upsertProjectVisualEmbedding,
@@ -59,7 +59,8 @@ async function readMultipartPartBounded(
 }
 
 export async function visualSearchRoutes(app: FastifyInstance): Promise<void> {
-  app.post("/api/search/visual", async (request) => {
+  app.post("/api/search/visual", { bodyLimit: 6_500_000 }, async (request) => {
+    const caller = await optionalAuth(request);
     if (request.isMultipart()) {
       let imageBytes: Buffer | undefined;
       let imageMimeType = "image/png";
@@ -125,6 +126,7 @@ export async function visualSearchRoutes(app: FastifyInstance): Promise<void> {
         imageUrl: parsedFields.imageUrl,
         query: parsedFields.query || undefined,
         limit: parsedFields.limit,
+        caller,
       });
     }
 
@@ -134,10 +136,11 @@ export async function visualSearchRoutes(app: FastifyInstance): Promise<void> {
       imageUrl: body.imageUrl,
       query: body.query,
       limit: body.limit,
+      caller,
     });
   });
 
-  app.post("/api/projects/:slug/visual-index", async (request) => {
+  app.post("/api/projects/:slug/visual-index", { bodyLimit: 6_500_000 }, async (request) => {
     const user = await requireAuth(request);
     const { slug } = SlugParamSchema.parse(request.params);
     const project = await getProjectBySlugOrThrow(slug);
@@ -153,7 +156,7 @@ export async function visualSearchRoutes(app: FastifyInstance): Promise<void> {
     const body = VisualIndexRequestSchema.parse(request.body ?? {});
     let imageUrl = body.imageUrl;
 
-    if (body.mediaId && !imageUrl && !body.imageDataUrl) {
+    if (body.mediaId) {
       const [media] = await db
         .select()
         .from(projectMedia)
@@ -162,13 +165,16 @@ export async function visualSearchRoutes(app: FastifyInstance): Promise<void> {
       if (!media) {
         throw new AppError(404, ApiErrorCode.NOT_FOUND, "Project media item not found");
       }
-      imageUrl = media.url;
+      if (!imageUrl && !body.imageDataUrl) {
+        imageUrl = media.url;
+      }
     }
 
     const updated = await upsertProjectVisualEmbedding(db, project.id, {
       mediaId: body.mediaId ?? null,
       imageUrl,
       imageDataUrl: body.imageDataUrl,
+      caller: user,
     });
 
     if (!updated) {

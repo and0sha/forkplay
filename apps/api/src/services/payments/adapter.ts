@@ -285,7 +285,15 @@ export class StripePaymentAdapter implements PaymentProviderAdapter {
       );
     }
     const secretKey = this.requireSecretKey();
-    const amountMinor = Math.round(Number(input.amountUsdc) * 100);
+    const numericAmount = Number(input.amountUsdc);
+    const amountMinor = Math.round(numericAmount * 100);
+    if (!Number.isFinite(numericAmount) || numericAmount < 0.5 || amountMinor < 50) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Minimum fiat checkout amount is 0.50 USDC",
+      );
+    }
 
     const form = new URLSearchParams();
     form.set("mode", "payment");
@@ -563,7 +571,18 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
       );
     }
 
-    const amountMinor = Math.round(Number(input.amountUsdc) * 100);
+    const numericAmount = Number(input.amountUsdc);
+    const amountMinor = Math.round(numericAmount * 100);
+    if (
+      provider === "FIAT_ADAPTER" &&
+      (!Number.isFinite(numericAmount) || numericAmount < 0.5 || amountMinor < 50)
+    ) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Minimum fiat checkout amount is 0.50 USDC",
+      );
+    }
     const idPrefix = provider === "TELEGRAM_TRIBUTE" ? "tribute" : "mock_stripe";
     const externalPaymentId = `${idPrefix}_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
@@ -778,7 +797,7 @@ export const defaultPaymentAdapter: PaymentProviderAdapter = new RoutingPaymentA
 export async function recordSplitLedgerEntries(
   executor: DbExecutor,
   params: {
-    paymentType: "SUBSCRIPTION" | "DONATION";
+    paymentType: "SUBSCRIPTION" | "DONATION" | "CUSTODIAL_TRANSFER";
     paymentId: string;
     projectId: string;
     splitConfigId: string | null;

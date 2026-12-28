@@ -15,16 +15,18 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import type { ForkGraphResponse, ForkGraphNode } from "@/lib/api";
+import { useT } from "@/components/I18nProvider";
 import { cn, formatBps, formatPlaytime, getForkTypeLabel, getLineageBadgeMeta } from "@/lib/utils";
 
 type CustomNodeData = {
   node: ForkGraphNode;
   titleById: Record<string, string>;
   isHorizontal: boolean;
+  locale: string;
 };
 
 function ProjectDagNode({ data }: NodeProps<Node<CustomNodeData>>) {
-  const { node, titleById, isHorizontal } = data;
+  const { node, titleById, isHorizontal, locale } = data;
   return (
     <div
       className={cn(
@@ -45,7 +47,7 @@ function ProjectDagNode({ data }: NodeProps<Node<CustomNodeData>>) {
           {node.depth === 0 ? "ORIGINAL" : `FORK DEPTH ${node.depth}`}
         </span>
         <span className="hw-lcd px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#112418]">
-          {formatPlaytime(node.verifiedPlaytimeSeconds)}
+          {formatPlaytime(node.verifiedPlaytimeSeconds, locale)}
         </span>
       </div>
       <div className="mt-1.5 text-sm font-bold text-[#181a1d]">{node.title}</div>
@@ -94,6 +96,7 @@ const nodeTypes = {
 };
 
 export function ForkDagGraph({ graph }: { graph: ForkGraphResponse }) {
+  const { locale } = useT();
   const [isDesktop, setIsDesktop] = useState(true);
 
   useEffect(() => {
@@ -133,7 +136,7 @@ export function ForkDagGraph({ graph }: { graph: ForkGraphResponse }) {
               x: depth * 350,
               y: index * 240 - colHeight / 2 + 120,
             },
-            data: { node: n, titleById, isHorizontal: true },
+            data: { node: n, titleById, isHorizontal: true, locale },
           });
         } else {
           const rowWidth = row.length * 290;
@@ -144,7 +147,7 @@ export function ForkDagGraph({ graph }: { graph: ForkGraphResponse }) {
               x: index * 290 - rowWidth / 2 + 145,
               y: depth * 250,
             },
-            data: { node: n, titleById, isHorizontal: false },
+            data: { node: n, titleById, isHorizontal: false, locale },
           });
         }
       });
@@ -181,7 +184,7 @@ export function ForkDagGraph({ graph }: { graph: ForkGraphResponse }) {
     });
 
     return { nodes: rfNodes, edges: rfEdges };
-  }, [graph, isDesktop]);
+  }, [graph, isDesktop, locale]);
 
   return (
     <div className="hw-well h-[24rem] w-full overflow-hidden md:h-[26rem]">

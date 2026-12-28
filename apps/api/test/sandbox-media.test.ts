@@ -20,10 +20,12 @@ import {
 } from "../src/db/index.js";
 import { runSeed } from "../src/db/seed.js";
 import { authRoutes } from "../src/routes/auth.js";
+import { healthRoutes } from "../src/routes/health.js";
 import { mediaRoutes } from "../src/routes/media.js";
 import { projectRoutes } from "../src/routes/projects.js";
 import { sandboxRoutes } from "../src/routes/sandbox.js";
 import {
+  buildSandboxCspHeader,
   extractZipEntriesSafe,
   injectForkPlayBridge,
   normalizeSandboxAssetPath,
@@ -101,6 +103,7 @@ async function buildTestServer(): Promise<FastifyInstance> {
   app.setErrorHandler((err, request, reply) => sendError(reply, err, request));
 
   await app.register(authRoutes);
+  await app.register(healthRoutes);
   await app.register(projectRoutes);
   await app.register(sandboxRoutes);
   await app.register(mediaRoutes);
@@ -689,5 +692,38 @@ describe("Milestone 2 — Browser Sandbox, 4 Playable Builds & Multimedia Galler
       headers: { authorization: `Bearer ${previewToken}` },
     });
     expect(apiDesktopTokenWithPreview.statusCode).toBe(401);
+  });
+
+  it("R2-HIGH-17: includes SANDBOX_PUBLIC_URL in production buildSandboxCspHeader and exposes it in /api/health", async () => {
+    const prevNodeEnv = env.NODE_ENV;
+    const prevSandboxUrl = env.SANDBOX_PUBLIC_URL;
+    try {
+      env.NODE_ENV = "production";
+      env.SANDBOX_PUBLIC_URL = "https://sandbox.forkplay.example/play";
+
+      const prodCsp = buildSandboxCspHeader({
+        slug: "coral-drift",
+        runtimeType: "HTML5",
+      });
+      expect(prodCsp).toContain("https://sandbox.forkplay.example/api/sandbox/coral-drift/");
+      expect(prodCsp).toContain("default-src ");
+      expect(prodCsp).toContain("script-src ");
+      expect(prodCsp).toContain("style-src ");
+      expect(prodCsp).toContain("img-src ");
+      expect(prodCsp).toContain("media-src ");
+
+      const healthRes = await app.inject({
+        method: "GET",
+        url: "/api/health",
+      });
+      expect(healthRes.statusCode).toBe(200);
+      expect(healthRes.json().features.sandboxPublicUrl).toBe(
+        "https://sandbox.forkplay.example/play",
+      );
+      expect(healthRes.json().sandboxPublicUrl).toBe("https://sandbox.forkplay.example/play");
+    } finally {
+      env.NODE_ENV = prevNodeEnv;
+      env.SANDBOX_PUBLIC_URL = prevSandboxUrl;
+    }
   });
 });

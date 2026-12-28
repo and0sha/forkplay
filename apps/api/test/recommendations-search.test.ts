@@ -277,5 +277,12 @@ describe("SOTA Recommendations & Bilingual Abstract Similarity Search API", () =
     });
     expect(noraRecs.statusCode).toBe(200);
     expect(noraRecs.json().profileSummary.mode).toBe("personalized");
+
+    // R2-MED-17: /api/projects/:slug/similar hides non-PUBLIC (FROZEN/PENDING_BOND) anchors from anonymous callers
+    const parasiteSimilar = await app.inject({
+      method: "GET",
+      url: "/api/projects/coral-reef-rip/similar?limit=4",
+    });
+    expect(parasiteSimilar.statusCode).toBe(404);
   });
 });

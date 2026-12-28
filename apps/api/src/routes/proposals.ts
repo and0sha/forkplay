@@ -9,13 +9,14 @@ import { db, featureProposals, featureVotes, projectTiers, subscriptions } from 
 import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import { evaluateProjectUnlocks } from "../services/unlocks.js";
 import { AppError } from "../utils/errors.js";
-import { getProjectBySlugOrThrow } from "./helpers.js";
+import { assertProjectVisibleToCaller, getProjectBySlugOrThrow } from "./helpers.js";
 
 export async function proposalRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/projects/:slug/proposals", async (request) => {
     const { slug } = request.params as { slug: string };
     const caller = await optionalAuth(request);
     const project = await getProjectBySlugOrThrow(slug);
+    assertProjectVisibleToCaller(project, caller);
 
     const proposals = await db
       .select()
@@ -170,8 +171,10 @@ export async function proposalRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post("/api/projects/:slug/unlock-check", async (request) => {
+    const caller = await optionalAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
+    assertProjectVisibleToCaller(project, caller);
 
     const unlocked = await evaluateProjectUnlocks(project.id);
     return {

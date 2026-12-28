@@ -297,6 +297,9 @@ export function isDesktopTokenAllowedPath(method: string, rawUrl: string): boole
   if (upperMethod === "GET" && /^\/api\/projects\/[^/]+\/native-[^/]+$/.test(pathOnly)) {
     return true;
   }
+  if (upperMethod === "GET" && /^\/api\/uploads\/files\/.+$/.test(pathOnly)) {
+    return true;
+  }
   return false;
 }
 

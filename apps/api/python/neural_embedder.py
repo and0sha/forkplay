@@ -68,6 +68,7 @@ MAX_SVG_VERTICES = 20_000
 MAX_SVG_STROKE_WIDTH = 64.0
 MIN_SVG_SCALE = 0.01
 MAX_SVG_SCALE = 100.0
+MAX_SVG_TRANSLATE = 100_000.0
 
 MAX_RPC_LINE_BYTES = 16 * 1024 * 1024
 MAX_RPC_BATCH_SIZE = 32
@@ -194,26 +195,35 @@ def _clamp_scale_component(val: float) -> float:
     return sign * mag
 
 
+def _clamp_translate_component(val: float) -> float:
+    if math.isnan(val):
+        return 0.0
+    if math.isinf(val):
+        return MAX_SVG_TRANSLATE if val > 0 else -MAX_SVG_TRANSLATE
+    return max(-MAX_SVG_TRANSLATE, min(MAX_SVG_TRANSLATE, val))
+
+
 def _parse_transform(transform_str: str | None) -> tuple[float, float, float, float]:
     tx, ty, sx, sy = 0.0, 0.0, 1.0, 1.0
     if not transform_str:
         return tx, ty, sx, sy
     for m in re.finditer(r"translate\(\s*([^)]+)\)", transform_str):
         nums: list[float] = []
-        for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", m.group(1)):
+        for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", m.group(1)):
             try:
                 v = float(x)
-                if math.isfinite(v):
-                    nums.append(v)
+                if math.isnan(v):
+                    continue
+                nums.append(_clamp_translate_component(v))
             except ValueError:
                 continue
         if len(nums) >= 1:
-            tx += nums[0]
+            tx = _clamp_translate_component(tx + nums[0])
         if len(nums) >= 2:
-            ty += nums[1]
+            ty = _clamp_translate_component(ty + nums[1])
     for m in re.finditer(r"scale\(\s*([^)]+)\)", transform_str):
         nums = []
-        for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", m.group(1)):
+        for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", m.group(1)):
             try:
                 v = float(x)
                 if math.isfinite(v):
@@ -745,10 +755,32 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
         if total_vertices > MAX_SVG_VERTICES:
             raise ValueError(f"SVG vertex count exceeds limit ({MAX_SVG_VERTICES})")
 
-    def to_px(x: float, y: float, tx: float, ty: float, sx: float, sy: float) -> tuple[float, float]:
+    min_px = -2.0 * float(canvas_size)
+    max_px = 3.0 * float(canvas_size)
+    max_corner_radius = float(canvas_size) * 0.5
+
+    def clamp_px(val: float) -> float:
+        if math.isnan(val):
+            return 0.0
+        if math.isinf(val):
+            return max_px if val > 0 else min_px
+        return max(min_px, min(max_px, val))
+
+    def to_px_raw(x: float, y: float, tx: float, ty: float, sx: float, sy: float) -> tuple[float, float]:
         gx = x * sx + tx
         gy = y * sy + ty
         return ((gx - vb_x) * scale + pad_x, (gy - vb_y) * scale + pad_y)
+
+    def to_px(x: float, y: float, tx: float, ty: float, sx: float, sy: float) -> tuple[float, float]:
+        px, py = to_px_raw(x, y, tx, ty, sx, sy)
+        return (clamp_px(px), clamp_px(py))
+
+    def is_box_visible(x0: float, y0: float, x1: float, y1: float) -> bool:
+        if math.isnan(x0) or math.isnan(y0) or math.isnan(x1) or math.isnan(y1):
+            return False
+        bx0, bx1 = (x0, x1) if x0 <= x1 else (x1, x0)
+        by0, by1 = (y0, y1) if y0 <= y1 else (y1, y0)
+        return bx1 >= 0.0 and bx0 <= float(canvas_size) and by1 >= 0.0 and by0 <= float(canvas_size)
 
     def render_elem(
         elem: ET.Element,
@@ -770,8 +802,8 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
 
         style = _parse_style(elem.attrib.get("style"))
         local_tx, local_ty, local_sx, local_sy = _parse_transform(elem.attrib.get("transform"))
-        ntx = tx + local_tx * sx
-        nty = ty + local_ty * sy
+        ntx = _clamp_translate_component(tx + local_tx * sx)
+        nty = _clamp_translate_component(ty + local_ty * sy)
         nsx = _clamp_scale_component(sx * local_sx)
         nsy = _clamp_scale_component(sy * local_sy)
 
@@ -802,24 +834,31 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
             h = _parse_float(elem.attrib.get("height"), 0.0)
             if w > 0 and h > 0:
                 consume_vertices(4)
-                p0 = to_px(x, y, ntx, nty, nsx, nsy)
-                p1 = to_px(x + w, y + h, ntx, nty, nsx, nsy)
-                rx = max(0.0, _parse_float(elem.attrib.get("rx") or elem.attrib.get("ry"), 0.0) * scale)
-                box = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
-                if rx > 0.5:
-                    draw.rounded_rectangle(box, radius=rx, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
-                else:
-                    draw.rectangle(box, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
+                raw0 = to_px_raw(x, y, ntx, nty, nsx, nsy)
+                raw1 = to_px_raw(x + w, y + h, ntx, nty, nsx, nsy)
+                if is_box_visible(raw0[0], raw0[1], raw1[0], raw1[1]):
+                    p0 = (clamp_px(raw0[0]), clamp_px(raw0[1]))
+                    p1 = (clamp_px(raw1[0]), clamp_px(raw1[1]))
+                    rx_raw = _parse_float(elem.attrib.get("rx") or elem.attrib.get("ry"), 0.0) * scale
+                    rx = 0.0 if (math.isnan(rx_raw) or rx_raw <= 0.0) else min(max_corner_radius, rx_raw)
+                    box = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
+                    if rx > 0.5:
+                        draw.rounded_rectangle(box, radius=rx, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
+                    else:
+                        draw.rectangle(box, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
         elif tag == "circle":
             cx = _parse_float(elem.attrib.get("cx"), 0.0)
             cy = _parse_float(elem.attrib.get("cy"), 0.0)
             r = _parse_float(elem.attrib.get("r"), 0.0)
             if r > 0:
                 consume_vertices(4)
-                p0 = to_px(cx - r, cy - r, ntx, nty, nsx, nsy)
-                p1 = to_px(cx + r, cy + r, ntx, nty, nsx, nsy)
-                box = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
-                draw.ellipse(box, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
+                raw0 = to_px_raw(cx - r, cy - r, ntx, nty, nsx, nsy)
+                raw1 = to_px_raw(cx + r, cy + r, ntx, nty, nsx, nsy)
+                if is_box_visible(raw0[0], raw0[1], raw1[0], raw1[1]):
+                    p0 = (clamp_px(raw0[0]), clamp_px(raw0[1]))
+                    p1 = (clamp_px(raw1[0]), clamp_px(raw1[1]))
+                    box = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
+                    draw.ellipse(box, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
         elif tag == "ellipse":
             cx = _parse_float(elem.attrib.get("cx"), 0.0)
             cy = _parse_float(elem.attrib.get("cy"), 0.0)
@@ -827,10 +866,13 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
             ry = _parse_float(elem.attrib.get("ry"), 0.0)
             if rx > 0 and ry > 0:
                 consume_vertices(4)
-                p0 = to_px(cx - rx, cy - ry, ntx, nty, nsx, nsy)
-                p1 = to_px(cx + rx, cy + ry, ntx, nty, nsx, nsy)
-                box = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
-                draw.ellipse(box, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
+                raw0 = to_px_raw(cx - rx, cy - ry, ntx, nty, nsx, nsy)
+                raw1 = to_px_raw(cx + rx, cy + ry, ntx, nty, nsx, nsy)
+                if is_box_visible(raw0[0], raw0[1], raw1[0], raw1[1]):
+                    p0 = (clamp_px(raw0[0]), clamp_px(raw0[1]))
+                    p1 = (clamp_px(raw1[0]), clamp_px(raw1[1]))
+                    box = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
+                    draw.ellipse(box, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
         elif tag == "line":
             x1 = _parse_float(elem.attrib.get("x1"), 0.0)
             y1 = _parse_float(elem.attrib.get("y1"), 0.0)
@@ -838,27 +880,45 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
             y2 = _parse_float(elem.attrib.get("y2"), 0.0)
             if stroke_col:
                 consume_vertices(2)
-                p0 = to_px(x1, y1, ntx, nty, nsx, nsy)
-                p1 = to_px(x2, y2, ntx, nty, nsx, nsy)
-                draw.line([p0, p1], fill=stroke_col, width=sw)
+                raw0 = to_px_raw(x1, y1, ntx, nty, nsx, nsy)
+                raw1 = to_px_raw(x2, y2, ntx, nty, nsx, nsy)
+                if is_box_visible(raw0[0], raw0[1], raw1[0], raw1[1]):
+                    p0 = (clamp_px(raw0[0]), clamp_px(raw0[1]))
+                    p1 = (clamp_px(raw1[0]), clamp_px(raw1[1]))
+                    draw.line([p0, p1], fill=stroke_col, width=sw)
         elif tag == "polygon":
             remaining = MAX_SVG_VERTICES - total_vertices
-            pts = [to_px(px, py, ntx, nty, nsx, nsy) for px, py in _parse_points(elem.attrib.get("points"), max_vertices=remaining)]
-            consume_vertices(len(pts))
-            if len(pts) >= 3:
-                draw.polygon(pts, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
+            raw_pts = [to_px_raw(px, py, ntx, nty, nsx, nsy) for px, py in _parse_points(elem.attrib.get("points"), max_vertices=remaining)]
+            consume_vertices(len(raw_pts))
+            if len(raw_pts) >= 3:
+                xs = [p[0] for p in raw_pts]
+                ys = [p[1] for p in raw_pts]
+                if is_box_visible(min(xs), min(ys), max(xs), max(ys)):
+                    pts = [(clamp_px(p[0]), clamp_px(p[1])) for p in raw_pts]
+                    draw.polygon(pts, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
         elif tag == "polyline":
             remaining = MAX_SVG_VERTICES - total_vertices
-            pts = [to_px(px, py, ntx, nty, nsx, nsy) for px, py in _parse_points(elem.attrib.get("points"), max_vertices=remaining)]
-            consume_vertices(len(pts))
-            if len(pts) >= 2 and stroke_col:
-                draw.line(pts, fill=stroke_col, width=sw)
+            raw_pts = [to_px_raw(px, py, ntx, nty, nsx, nsy) for px, py in _parse_points(elem.attrib.get("points"), max_vertices=remaining)]
+            consume_vertices(len(raw_pts))
+            if len(raw_pts) >= 2 and stroke_col:
+                xs = [p[0] for p in raw_pts]
+                ys = [p[1] for p in raw_pts]
+                if is_box_visible(min(xs), min(ys), max(xs), max(ys)):
+                    pts = [(clamp_px(p[0]), clamp_px(p[1])) for p in raw_pts]
+                    draw.line(pts, fill=stroke_col, width=sw)
         elif tag == "path":
             d = elem.attrib.get("d", "")
             remaining = MAX_SVG_VERTICES - total_vertices
             for sub in _parse_svg_path(d, max_vertices=remaining):
                 consume_vertices(len(sub))
-                pts = [to_px(px, py, ntx, nty, nsx, nsy) for px, py in sub]
+                raw_pts = [to_px_raw(px, py, ntx, nty, nsx, nsy) for px, py in sub]
+                if not raw_pts:
+                    continue
+                xs = [p[0] for p in raw_pts]
+                ys = [p[1] for p in raw_pts]
+                if not is_box_visible(min(xs), min(ys), max(xs), max(ys)):
+                    continue
+                pts = [(clamp_px(p[0]), clamp_px(p[1])) for p in raw_pts]
                 if len(pts) >= 3 and fill_col:
                     draw.polygon(pts, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
                 elif len(pts) >= 2 and stroke_col:
@@ -1216,6 +1276,27 @@ def run_self_test() -> int:
     line2, too_big2 = read_bounded_rpc_line(oversized_stream, max_bytes=256)
     if too_big2 or not line2 or json.loads(line2).get("id") != "ok":
         raise AssertionError("Expected subsequent valid RPC line to parse cleanly after draining oversized line")
+
+    # 5e. Extreme SVG coordinates (1e308), huge rx/ry, and huge translate() must clamp cleanly without OverflowError (R2-MED-15)
+    t_extreme_start = time.perf_counter()
+    extreme_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<rect x="-1e308" y="-1e308" width="2e308" height="2e308" rx="1e308" ry="1e308" fill="#224466"/>'
+        '<g transform="translate(1e308, -1e308)">'
+        '<rect x="0" y="0" width="50" height="50" fill="#ff0000"/>'
+        '<circle cx="1e308" cy="1e308" r="1e307" fill="#00ff00"/>'
+        '</g>'
+        '<ellipse cx="50" cy="50" rx="1e308" ry="1e308" fill="#336699" stroke="#ffffff" stroke-width="2"/>'
+        '<path d="M -1e308 -1e308 L 1e308 1e308 L 50 50 Z" fill="#ffaa00"/>'
+        '<circle cx="9999999" cy="9999999" r="20" fill="#ff00ff"/>'
+        "</svg>"
+    ).encode("utf-8")
+    extreme_img = rasterize_svg_bytes(extreme_svg)
+    extreme_elapsed = time.perf_counter() - t_extreme_start
+    if extreme_img.size != (384, 384):
+        raise AssertionError(f"Unexpected rasterized size for extreme coordinate SVG: {extreme_img.size}")
+    if extreme_elapsed > 5.0:
+        raise AssertionError(f"Extreme coordinate SVG took too long: {extreme_elapsed:.2f}s")
 
     # 6. MED-06 SVG comment-padding (>512 bytes), DOCTYPE/ENTITY, defusedxml + fallback, and allowlist probes
     padded_evil_svg = (

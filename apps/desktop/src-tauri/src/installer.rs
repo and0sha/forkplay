@@ -1,10 +1,13 @@
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -50,6 +53,12 @@ const FORBIDDEN_RUNTIME_LONG_FLAGS: &[&str] = &[
     "--check-hash-based-pycs",
     "--preload",
     "--print",
+    // Godot 4 dangerous flags
+    "--log-file",
+    "--user-data-dir",
+    "--write-movie",
+    "--scene",
+    "--doctool",
 ];
 
 const FORBIDDEN_RUNTIME_SHORT_PREFIXES: &[&str] =
@@ -61,13 +70,50 @@ pub struct InstallGameRequest {
     pub slug: String,
     #[serde(default)]
     pub asset_id: Option<String>,
+    #[serde(default)]
     pub version: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<NativeRuntime>,
+    #[serde(default)]
+    pub archive_type: Option<ArchiveType>,
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkPlayNativeManifestV1 {
+    pub v: u32,
+    pub project_slug: String,
+    pub asset_id: String,
+    pub version_tag: String,
+    pub kind: String,
     pub runtime: NativeRuntime,
-    #[serde(default = "default_archive_type")]
     pub archive_type: ArchiveType,
     pub entrypoint: String,
-    #[serde(default)]
     pub args: Vec<String>,
+    pub sha256: String,
+    pub download_url: String,
+    pub trust_tier: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedNativeRelease {
+    pub slug: String,
+    pub asset_id: String,
+    pub version_tag: String,
+    pub runtime: NativeRuntime,
+    pub archive_type: ArchiveType,
+    pub entrypoint: String,
+    pub entrypoint_rel: PathBuf,
+    pub args: Vec<String>,
+    pub expected_sha256: String,
+    pub expected_digest: [u8; 32],
+    pub download_url: Url,
+    pub trust_tier: String,
+    pub access_token: Option<String>,
 }
 
 pub fn validate_mandatory_asset_id(asset_id: Option<&str>) -> Result<Uuid, DesktopError> {
@@ -83,18 +129,154 @@ pub fn validate_mandatory_asset_id(asset_id: Option<&str>) -> Result<Uuid, Deskt
         .map_err(|_| DesktopError::InvalidArgument(format!("assetId '{raw}' must be a valid UUID")))
 }
 
-fn default_archive_type() -> ArchiveType {
-    ArchiveType::Zip
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReleaseAccessResponse {
+    #[serde(default)]
+    asset_id: Option<String>,
     project_slug: String,
     version_tag: String,
+    #[serde(default)]
+    kind: Option<String>,
     url: String,
     sha256: Option<String>,
     trust_tier: String,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    manifest_payload: Option<String>,
+    #[serde(default)]
+    manifest_signature: Option<String>,
+}
+
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn dev_manifest_signing_key() -> ed25519_dalek::SigningKey {
+    let seed: [u8; 32] = Sha256::digest(b"forkplay-dev-manifest-signing-v1").into();
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
+pub fn parse_ed25519_public_key(raw: &str) -> Result<VerifyingKey, DesktopError> {
+    const ED25519_SPKI_PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DesktopError::ProjectBlocked(
+            "Empty Ed25519 manifest verifying key".to_string(),
+        ));
+    }
+
+    let decoded: Vec<u8> = if trimmed.contains("-----BEGIN PUBLIC KEY-----") {
+        let body: String = trimmed
+            .lines()
+            .filter(|l| !l.trim().starts_with("-----"))
+            .collect::<Vec<_>>()
+            .join("");
+        BASE64_STANDARD.decode(body.trim()).map_err(|e| {
+            DesktopError::ProjectBlocked(format!("Invalid PEM Ed25519 public key: {e}"))
+        })?
+    } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex::decode(trimmed).map_err(|e| {
+            DesktopError::ProjectBlocked(format!("Invalid hex Ed25519 public key: {e}"))
+        })?
+    } else {
+        BASE64_STANDARD.decode(trimmed).map_err(|e| {
+            DesktopError::ProjectBlocked(format!("Invalid base64 Ed25519 public key: {e}"))
+        })?
+    };
+
+    let key_bytes: [u8; 32] = if decoded.len() == 32 {
+        decoded
+            .try_into()
+            .map_err(|_| DesktopError::ProjectBlocked("Invalid 32-byte key".to_string()))?
+    } else if decoded.len() == 44 && decoded.starts_with(&ED25519_SPKI_PREFIX) {
+        decoded[12..44]
+            .try_into()
+            .map_err(|_| DesktopError::ProjectBlocked("Invalid SPKI Ed25519 key".to_string()))?
+    } else {
+        return Err(DesktopError::ProjectBlocked(format!(
+            "Unsupported Ed25519 public key length ({} bytes)",
+            decoded.len()
+        )));
+    };
+
+    VerifyingKey::from_bytes(&key_bytes)
+        .map_err(|e| DesktopError::ProjectBlocked(format!("Invalid Ed25519 public key: {e}")))
+}
+
+fn parse_ed25519_signature(raw: &str) -> Result<Signature, DesktopError> {
+    let trimmed = raw.trim();
+    let decoded = if trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex::decode(trimmed).map_err(|e| {
+            DesktopError::ProjectBlocked(format!("Invalid hex manifest signature: {e}"))
+        })?
+    } else {
+        BASE64_STANDARD.decode(trimmed).map_err(|e| {
+            DesktopError::ProjectBlocked(format!("Invalid base64 manifest signature: {e}"))
+        })?
+    };
+    let sig_bytes: [u8; 64] = decoded.try_into().map_err(|_| {
+        DesktopError::ProjectBlocked("Manifest signature must be 64 bytes".to_string())
+    })?;
+    Ok(Signature::from_bytes(&sig_bytes))
+}
+
+pub fn trusted_manifest_verifying_key() -> Result<VerifyingKey, DesktopError> {
+    if let Some(raw) = option_env!("FORKPLAY_MANIFEST_PUBLIC_KEY") {
+        if !raw.trim().is_empty() {
+            return parse_ed25519_public_key(raw);
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        Ok(dev_manifest_signing_key().verifying_key())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        Err(DesktopError::ProjectBlocked(
+            "FORKPLAY_MANIFEST_PUBLIC_KEY is not configured for release build".to_string(),
+        ))
+    }
+}
+
+pub fn verify_signed_manifest(
+    manifest_payload: &str,
+    manifest_signature: &str,
+    verifying_key: &VerifyingKey,
+) -> Result<ForkPlayNativeManifestV1, DesktopError> {
+    let signature = parse_ed25519_signature(manifest_signature)?;
+    verifying_key
+        .verify_strict(manifest_payload.as_bytes(), &signature)
+        .map_err(|e| {
+            DesktopError::ProjectBlocked(format!(
+                "Native release manifest Ed25519 signature verification failed: {e}"
+            ))
+        })?;
+
+    let manifest: ForkPlayNativeManifestV1 =
+        serde_json::from_str(manifest_payload).map_err(|e| {
+            DesktopError::ProjectBlocked(format!("Invalid signed native manifest JSON: {e}"))
+        })?;
+    let canonical = serde_json::to_string(&manifest)?;
+    if canonical != manifest_payload {
+        return Err(DesktopError::ProjectBlocked(
+            "Signed manifest payload is not in canonical ForkPlayNativeManifestV1 JSON form"
+                .to_string(),
+        ));
+    }
+    if manifest.v != 1 {
+        return Err(DesktopError::ProjectBlocked(format!(
+            "Unsupported native manifest version v={}",
+            manifest.v
+        )));
+    }
+    if manifest.kind != "BUILD_BINARY" {
+        return Err(DesktopError::ProjectBlocked(format!(
+            "Unsupported native manifest kind '{}'",
+            manifest.kind
+        )));
+    }
+    Ok(manifest)
 }
 
 pub fn validate_slug(slug: &str) -> Result<(), DesktopError> {
@@ -417,6 +599,10 @@ fn is_forbidden_ipv6(ip: std::net::Ipv6Addr) -> bool {
     let is_site_local_deprecated = (segs[0] & 0xffc0) == 0xfec0;
     let is_v4_compat_prefix = segs[0..6] == [0, 0, 0, 0, 0, 0];
     let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    let is_discard_only = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
     let is_6to4 = segs[0] == 0x2002;
     let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
     ip.is_loopback()
@@ -427,6 +613,10 @@ fn is_forbidden_ipv6(ip: std::net::Ipv6Addr) -> bool {
         || is_site_local_deprecated
         || is_v4_compat_prefix
         || is_nat64
+        || is_nat64_local
+        || is_discard_only
+        || is_documentation
+        || is_benchmarking
         || is_6to4
         || is_teredo
 }
@@ -690,6 +880,143 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
+#[cfg(windows)]
+const DPAPI_KEY_PREFIX: &str = "dpapi:v1:";
+
+#[cfg(windows)]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, DesktopError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    const ENTROPY: &[u8] = b"forkplay-desktop-receipt-hmac-v1";
+    let data_in = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_ptr().cast_mut(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: ENTROPY.len() as u32,
+        pbData: ENTROPY.as_ptr().cast_mut(),
+    };
+    let mut data_out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    // SAFETY: Input blobs point to valid slices for the duration of CryptProtectData; output is freed below via LocalFree.
+    let ok = unsafe {
+        CryptProtectData(
+            &data_in,
+            std::ptr::null(),
+            &entropy_blob,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut data_out,
+        )
+    };
+    if ok == 0 {
+        return Err(DesktopError::IoError(format!(
+            "DPAPI CryptProtectData failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: CryptProtectData succeeded, so pbData points to cbData valid bytes allocated by LocalAlloc.
+    let encrypted =
+        unsafe { std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec() };
+    // SAFETY: CryptProtectData allocates data_out.pbData using LocalAlloc.
+    unsafe {
+        LocalFree(data_out.pbData.cast());
+    }
+    Ok(encrypted)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, DesktopError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    const ENTROPY: &[u8] = b"forkplay-desktop-receipt-hmac-v1";
+    let data_in = CRYPT_INTEGER_BLOB {
+        cbData: cipher.len() as u32,
+        pbData: cipher.as_ptr().cast_mut(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: ENTROPY.len() as u32,
+        pbData: ENTROPY.as_ptr().cast_mut(),
+    };
+    let mut data_out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    // SAFETY: Input blobs point to valid slices for the duration of CryptUnprotectData; output is freed below via LocalFree.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &data_in,
+            std::ptr::null_mut(),
+            &entropy_blob,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut data_out,
+        )
+    };
+    if ok == 0 {
+        return Err(DesktopError::ProjectBlocked(format!(
+            "DPAPI CryptUnprotectData failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: CryptUnprotectData succeeded, so pbData points to cbData valid bytes.
+    let plain =
+        unsafe { std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec() };
+    // SAFETY: CryptUnprotectData allocates data_out.pbData using LocalAlloc.
+    unsafe {
+        LocalFree(data_out.pbData.cast());
+    }
+    Ok(plain)
+}
+
+fn serialize_hmac_key_for_disk(key: &[u8; 32]) -> Result<String, DesktopError> {
+    #[cfg(windows)]
+    {
+        let protected = dpapi_protect(key)?;
+        Ok(format!(
+            "{DPAPI_KEY_PREFIX}{}",
+            BASE64_STANDARD.encode(protected)
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(hex::encode(key))
+    }
+}
+
+fn deserialize_hmac_key_from_disk(raw: &str) -> Result<[u8; 32], DesktopError> {
+    let trimmed = raw.trim();
+    #[cfg(windows)]
+    {
+        let b64 = trimmed.strip_prefix(DPAPI_KEY_PREFIX).ok_or_else(|| {
+            DesktopError::ProjectBlocked(
+                "Receipt HMAC key must be DPAPI-protected on Windows".to_string(),
+            )
+        })?;
+        let cipher = BASE64_STANDARD.decode(b64).map_err(|e| {
+            DesktopError::ProjectBlocked(format!("Corrupt DPAPI receipt HMAC key: {e}"))
+        })?;
+        let plain = dpapi_unprotect(&cipher)?;
+        plain.try_into().map_err(|_| {
+            DesktopError::ProjectBlocked("Invalid decrypted receipt HMAC key length".to_string())
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        validate_sha256_hex(trimmed)
+    }
+}
+
 fn load_or_create_hmac_key(install_root: &Path) -> Result<[u8; 32], DesktopError> {
     let private_dir = app_private_dir(install_root);
     fs::create_dir_all(&private_dir)?;
@@ -701,8 +1028,7 @@ fn load_or_create_hmac_key(install_root: &Path) -> Result<[u8; 32], DesktopError
 
     let key_path = private_dir.join("hmac.key");
     if key_path.is_file() {
-        let raw = fs::read_to_string(&key_path)?;
-        return validate_sha256_hex(&raw);
+        return load_existing_hmac_key(install_root);
     }
 
     let mut key = [0u8; 32];
@@ -710,32 +1036,41 @@ fn load_or_create_hmac_key(install_root: &Path) -> Result<[u8; 32], DesktopError
     let u2 = Uuid::new_v4();
     key[..16].copy_from_slice(u1.as_bytes());
     key[16..].copy_from_slice(u2.as_bytes());
+    let encoded = serialize_hmac_key_for_disk(&key)?;
 
-    let tmp_path = private_dir.join(format!("hmac.key.{}.tmp", Uuid::new_v4()));
-    fs::write(&tmp_path, hex::encode(key))?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
     }
-    if key_path.is_file() {
-        let _ = fs::remove_file(&tmp_path);
-        let raw = fs::read_to_string(&key_path)?;
-        return validate_sha256_hex(&raw);
+
+    match open_opts.open(&key_path) {
+        Ok(mut file) => {
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()?;
+            Ok(key)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            load_existing_hmac_key(install_root)
+        }
+        Err(err) => Err(DesktopError::from(err)),
     }
-    fs::rename(&tmp_path, &key_path)?;
-    Ok(key)
 }
 
 fn load_existing_hmac_key(install_root: &Path) -> Result<[u8; 32], DesktopError> {
     let key_path = app_private_dir(install_root).join("hmac.key");
-    if !key_path.is_file() {
+    let meta = fs::symlink_metadata(&key_path).map_err(|_| {
+        DesktopError::ProjectBlocked("Missing desktop receipt HMAC key".to_string())
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(DesktopError::ProjectBlocked(
-            "Missing desktop receipt HMAC key".to_string(),
+            "Invalid desktop receipt HMAC key file".to_string(),
         ));
     }
     let raw = fs::read_to_string(&key_path)?;
-    validate_sha256_hex(&raw)
+    deserialize_hmac_key_from_disk(&raw)
 }
 
 fn collect_manifest_recursive(
@@ -940,7 +1275,12 @@ pub fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), Desk
             fs::create_dir_all(parent)?;
         }
 
-        let read_cap = std::cmp::min(MAX_SINGLE_FILE_BYTES, remaining_total).saturating_add(1);
+        let ratio_cap = compressed_size.saturating_mul(MAX_COMPRESSION_RATIO);
+        let read_cap = std::cmp::min(
+            std::cmp::min(MAX_SINGLE_FILE_BYTES, remaining_total),
+            ratio_cap,
+        )
+        .saturating_add(1);
         let mut limited = entry.take(read_cap);
         let mut out_file = File::create(&out_path)?;
         let copied_bytes = std::io::copy(&mut limited, &mut out_file)?;
@@ -980,11 +1320,15 @@ fn build_download_request(
     download_url: &Url,
     api_base: &Url,
     auth_token: Option<&str>,
+    release_access_token: Option<&str>,
 ) -> reqwest::RequestBuilder {
     let mut req = client.get(download_url.clone());
     if is_same_configured_api_origin(download_url, api_base) {
         if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
             req = req.bearer_auth(token.trim());
+        }
+        if let Some(rel_token) = release_access_token.filter(|t| !t.trim().is_empty()) {
+            req = req.header("X-Release-Access-Token", rel_token.trim());
         }
     }
     req
@@ -1046,16 +1390,15 @@ async fn download_and_hash_with_limit(
     Ok(hasher.finalize().into())
 }
 
-pub async fn install_native_game(
-    request: InstallGameRequest,
+pub async fn fetch_and_verify_release_manifest(
+    slug: &str,
+    asset_id: Option<&str>,
     api_base_url: &str,
-    install_root: &Path,
     auth_token: Option<&str>,
-) -> Result<InstallReceipt, DesktopError> {
-    validate_slug(&request.slug)?;
-    let parsed_asset_id = validate_mandatory_asset_id(request.asset_id.as_deref())?;
-    let entrypoint_rel = validate_entrypoint_for_runtime(&request.entrypoint, request.runtime)?;
-    let clean_args = validate_cli_args(&request.args)?;
+) -> Result<VerifiedNativeRelease, DesktopError> {
+    validate_slug(slug)?;
+    let parsed_asset_id = validate_mandatory_asset_id(asset_id)?;
+    let verifying_key = trusted_manifest_verifying_key()?;
 
     let api_base = Url::parse(api_base_url.trim())
         .map_err(|e| DesktopError::UnsafeUrl(format!("Invalid apiBaseUrl: {e}")))?;
@@ -1081,61 +1424,155 @@ pub async fn install_native_game(
         )));
     }
     let access: ReleaseAccessResponse = resp.json().await?;
-    if access.project_slug != request.slug {
+    if access.project_slug != slug {
         return Err(DesktopError::InvalidArgument(format!(
             "Asset belongs to '{}' rather than '{}'",
-            access.project_slug, request.slug
+            access.project_slug, slug
         )));
     }
-
-    let resolved_url_str = access.url;
-    let resolved_sha_opt = access.sha256;
-    let resolved_version = access.version_tag;
-    let resolved_trust = Some(access.trust_tier);
-
-    if matches!(resolved_trust.as_deref(), Some("BLOCKED")) {
+    if let Some(resp_asset_id) = access.asset_id.as_deref() {
+        if !resp_asset_id.eq_ignore_ascii_case(&canonical_asset_id) {
+            return Err(DesktopError::ProjectBlocked(format!(
+                "Release access assetId '{}' does not match requested '{}'",
+                resp_asset_id, canonical_asset_id
+            )));
+        }
+    }
+    if access.kind.as_deref() != Some("BUILD_BINARY") {
+        return Err(DesktopError::ProjectBlocked(format!(
+            "Release asset kind '{}' is not BUILD_BINARY",
+            access.kind.as_deref().unwrap_or("missing")
+        )));
+    }
+    if access.trust_tier == "BLOCKED" {
         return Err(DesktopError::ProjectBlocked(
             "Release trustTier is BLOCKED".to_string(),
         ));
     }
 
-    let expected_sha_str = resolved_sha_opt
+    let manifest_payload = access
+        .manifest_payload
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            DesktopError::InvalidArgument(
-                "Missing mandatory expected_sha256 for native install".to_string(),
+            DesktopError::ProjectBlocked(
+                "Missing signed manifestPayload in release access response".to_string(),
             )
-        })?
-        .to_ascii_lowercase();
-    let expected_digest = validate_sha256_hex(&expected_sha_str)?;
+        })?;
+    let manifest_signature = access
+        .manifest_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DesktopError::ProjectBlocked(
+                "Missing Ed25519 manifestSignature in release access response".to_string(),
+            )
+        })?;
 
-    let download_url = resolve_and_validate_url(&resolved_url_str, api_base_url)?;
+    let manifest = verify_signed_manifest(manifest_payload, manifest_signature, &verifying_key)?;
+    if manifest.project_slug != slug {
+        return Err(DesktopError::ProjectBlocked(format!(
+            "Signed manifest slug '{}' does not match requested '{}'",
+            manifest.project_slug, slug
+        )));
+    }
+    if !manifest.asset_id.eq_ignore_ascii_case(&canonical_asset_id) {
+        return Err(DesktopError::ProjectBlocked(format!(
+            "Signed manifest assetId '{}' does not match requested '{}'",
+            manifest.asset_id, canonical_asset_id
+        )));
+    }
+    if manifest.trust_tier == "BLOCKED" {
+        return Err(DesktopError::ProjectBlocked(
+            "Signed manifest trustTier is BLOCKED".to_string(),
+        ));
+    }
+    if manifest.version_tag != access.version_tag
+        || manifest.download_url != access.url
+        || manifest.trust_tier != access.trust_tier
+    {
+        return Err(DesktopError::ProjectBlocked(
+            "Release access metadata does not match signed manifest".to_string(),
+        ));
+    }
+
+    let expected_sha_str = manifest.sha256.trim().to_ascii_lowercase();
+    let expected_digest = validate_sha256_hex(&expected_sha_str)?;
+    if let Some(access_sha) = access
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !access_sha.eq_ignore_ascii_case(&expected_sha_str) {
+            return Err(DesktopError::ProjectBlocked(
+                "Release access SHA-256 does not match signed manifest".to_string(),
+            ));
+        }
+    }
+
+    let entrypoint_rel = validate_entrypoint_for_runtime(&manifest.entrypoint, manifest.runtime)?;
+    let clean_args = validate_cli_args(&manifest.args)?;
+    let download_url = resolve_and_validate_url(&manifest.download_url, api_base_url)?;
+
+    Ok(VerifiedNativeRelease {
+        slug: manifest.project_slug,
+        asset_id: canonical_asset_id,
+        version_tag: manifest.version_tag,
+        runtime: manifest.runtime,
+        archive_type: manifest.archive_type,
+        entrypoint: manifest.entrypoint.trim().to_string(),
+        entrypoint_rel,
+        args: clean_args,
+        expected_sha256: expected_sha_str,
+        expected_digest,
+        download_url,
+        trust_tier: manifest.trust_tier,
+        access_token: access.access_token.filter(|t| !t.trim().is_empty()),
+    })
+}
+
+pub async fn install_verified_native_game(
+    verified: VerifiedNativeRelease,
+    api_base_url: &str,
+    install_root: &Path,
+    auth_token: Option<&str>,
+) -> Result<InstallReceipt, DesktopError> {
+    let api_base = Url::parse(api_base_url.trim())
+        .map_err(|e| DesktopError::UnsafeUrl(format!("Invalid apiBaseUrl: {e}")))?;
+    let client = build_ssrf_safe_client(&api_base)?;
 
     let tmp_root = install_root.join(".tmp");
     fs::create_dir_all(&tmp_root)?;
     let part_path = tmp_root.join(format!("{}.part", Uuid::new_v4()));
 
-    let dl_resp = build_download_request(&client, &download_url, &api_base, auth_token)
-        .send()
-        .await?;
+    let dl_resp = build_download_request(
+        &client,
+        &verified.download_url,
+        &api_base,
+        auth_token,
+        verified.access_token.as_deref(),
+    )
+    .send()
+    .await?;
     let actual_bytes =
         download_and_hash_with_limit(dl_resp, &part_path, MAX_NATIVE_DOWNLOAD_BYTES).await?;
     let actual_hex = hex::encode(actual_bytes);
-    if !verify_bytes_sha256_constant_time(&actual_bytes, &expected_digest) {
+    if !verify_bytes_sha256_constant_time(&actual_bytes, &verified.expected_digest) {
         let _ = fs::remove_file(&part_path);
         return Err(DesktopError::ChecksumMismatch {
-            expected: expected_sha_str,
+            expected: verified.expected_sha256,
             actual: actual_hex,
         });
     }
 
     let stage_dir = tmp_root.join(format!("extract-{}", Uuid::new_v4()));
-    let extract_res = match request.archive_type {
+    let extract_res = match verified.archive_type {
         ArchiveType::Zip => extract_zip_safe(&part_path, &stage_dir),
         ArchiveType::Raw => {
-            let target = stage_dir.join(&entrypoint_rel);
+            let target = stage_dir.join(&verified.entrypoint_rel);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -1153,22 +1590,22 @@ pub async fn install_native_game(
         return Err(err);
     }
 
-    let staged_entry = stage_dir.join(&entrypoint_rel);
+    let staged_entry = stage_dir.join(&verified.entrypoint_rel);
     if !staged_entry.is_file() {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(DesktopError::InvalidEntrypoint(format!(
             "Entrypoint '{}' not found in extracted archive",
-            request.entrypoint
+            verified.entrypoint
         )));
     }
-    if let Err(err) = validate_entrypoint_magic_bytes(&staged_entry, request.runtime) {
+    if let Err(err) = validate_entrypoint_magic_bytes(&staged_entry, verified.runtime) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(err);
     }
 
     let entrypoint_sha256 = sha256_file_hex(&staged_entry)?;
 
-    let install_dir = install_root.join(&request.slug);
+    let install_dir = install_root.join(&verified.slug);
     if install_dir.exists() {
         fs::remove_dir_all(&install_dir)?;
     }
@@ -1178,21 +1615,37 @@ pub async fn install_native_game(
     fs::rename(&stage_dir, &install_dir)?;
 
     let receipt = InstallReceipt {
-        slug: request.slug.clone(),
-        asset_id: Some(canonical_asset_id),
-        version: resolved_version,
-        runtime: request.runtime,
-        archive_type: request.archive_type,
-        sha256: expected_sha_str,
-        entrypoint: request.entrypoint.trim().to_string(),
+        slug: verified.slug,
+        asset_id: Some(verified.asset_id),
+        version: verified.version_tag,
+        runtime: verified.runtime,
+        archive_type: verified.archive_type,
+        sha256: verified.expected_sha256,
+        entrypoint: verified.entrypoint,
         entrypoint_sha256,
-        args: clean_args,
+        args: verified.args,
         installed_at: now_iso8601(),
     };
 
     write_authenticated_install_receipt(install_root, &receipt, &install_dir)?;
 
     Ok(receipt)
+}
+
+pub async fn install_native_game(
+    request: InstallGameRequest,
+    api_base_url: &str,
+    install_root: &Path,
+    auth_token: Option<&str>,
+) -> Result<InstallReceipt, DesktopError> {
+    let verified = fetch_and_verify_release_manifest(
+        &request.slug,
+        request.asset_id.as_deref(),
+        api_base_url,
+        auth_token,
+    )
+    .await?;
+    install_verified_native_game(verified, api_base_url, install_root, auth_token).await
 }
 
 pub fn read_install_receipt(
@@ -1336,9 +1789,57 @@ mod tests {
         routing::get,
         Json, Router,
     };
+    use ed25519_dalek::Signer;
     use std::io::Cursor;
     use tempfile::tempdir;
     use zip::write::SimpleFileOptions;
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_test_access_json(
+        asset_id: &str,
+        slug: &str,
+        version_tag: &str,
+        kind: &str,
+        runtime: NativeRuntime,
+        archive_type: ArchiveType,
+        entrypoint: &str,
+        args: Vec<String>,
+        sha256: Option<&str>,
+        url: &str,
+        trust_tier: &str,
+        access_token: Option<&str>,
+    ) -> serde_json::Value {
+        let manifest = ForkPlayNativeManifestV1 {
+            v: 1,
+            project_slug: slug.to_string(),
+            asset_id: asset_id.to_string(),
+            version_tag: version_tag.to_string(),
+            kind: "BUILD_BINARY".to_string(),
+            runtime,
+            archive_type,
+            entrypoint: entrypoint.to_string(),
+            args,
+            sha256: sha256.unwrap_or("").to_string(),
+            download_url: url.to_string(),
+            trust_tier: trust_tier.to_string(),
+        };
+        let payload = serde_json::to_string(&manifest).expect("canonical manifest");
+        let sig = dev_manifest_signing_key().sign(payload.as_bytes());
+        serde_json::json!({
+            "assetId": asset_id,
+            "projectSlug": slug,
+            "versionTag": version_tag,
+            "title": "Native",
+            "kind": kind,
+            "url": url,
+            "sha256": sha256,
+            "trustTier": trust_tier,
+            "unlockStatus": "PUBLIC_FORKABLE",
+            "accessToken": access_token,
+            "manifestPayload": payload,
+            "manifestSignature": hex::encode(sig.to_bytes()),
+        })
+    }
 
     fn build_test_zip(entries: &[(&str, &[u8])]) -> (Vec<u8>, String) {
         let mut buf = Cursor::new(Vec::new());
@@ -1381,16 +1882,21 @@ mod tests {
     }
 
     #[test]
-    fn bearer_auth_is_only_attached_for_configured_api_origin() {
+    fn bearer_auth_and_release_access_token_are_only_attached_for_configured_api_origin() {
         let api_base = Url::parse("http://localhost:3001").expect("api base");
         let client = build_ssrf_safe_client(&api_base).expect("client");
 
         let same_origin =
-            Url::parse("http://localhost:3001/api/projects/eyes-of-a-squirrel/native-bundle")
-                .expect("same origin");
-        let same_req = build_download_request(&client, &same_origin, &api_base, Some("tok-123"))
-            .build()
-            .expect("build same req");
+            Url::parse("http://localhost:3001/api/uploads/files/build.zip").expect("same origin");
+        let same_req = build_download_request(
+            &client,
+            &same_origin,
+            &api_base,
+            Some("tok-123"),
+            Some("rel-tok-456"),
+        )
+        .build()
+        .expect("build same req");
         assert_eq!(
             same_req
                 .headers()
@@ -1398,13 +1904,26 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("Bearer tok-123")
         );
+        assert_eq!(
+            same_req
+                .headers()
+                .get("X-Release-Access-Token")
+                .and_then(|v| v.to_str().ok()),
+            Some("rel-tok-456")
+        );
 
         let third_party =
             Url::parse("https://github.com/org/repo/releases/download/v1.0.0/game.zip")
                 .expect("third party");
-        let ext_req = build_download_request(&client, &third_party, &api_base, Some("tok-123"))
-            .build()
-            .expect("build ext req");
+        let ext_req = build_download_request(
+            &client,
+            &third_party,
+            &api_base,
+            Some("tok-123"),
+            Some("rel-tok-456"),
+        )
+        .build()
+        .expect("build ext req");
         assert!(
             ext_req
                 .headers()
@@ -1412,14 +1931,28 @@ mod tests {
                 .is_none(),
             "Third-party artifact host must never receive desktop bearer token"
         );
+        assert!(
+            ext_req.headers().get("X-Release-Access-Token").is_none(),
+            "Third-party artifact host must never receive release access token"
+        );
 
         let diff_port = Url::parse("http://localhost:3999/artifact.zip").expect("diff port");
-        let diff_port_req = build_download_request(&client, &diff_port, &api_base, Some("tok-123"))
-            .build()
-            .expect("build diff port req");
+        let diff_port_req = build_download_request(
+            &client,
+            &diff_port,
+            &api_base,
+            Some("tok-123"),
+            Some("rel-tok-456"),
+        )
+        .build()
+        .expect("build diff port req");
         assert!(diff_port_req
             .headers()
             .get(reqwest::header::AUTHORIZATION)
+            .is_none());
+        assert!(diff_port_req
+            .headers()
+            .get("X-Release-Access-Token")
             .is_none());
     }
 
@@ -1480,114 +2013,180 @@ mod tests {
         const BLOCKED_ASSET_ID: &str = "33333333-3333-4333-8333-333333333333";
         const MISSING_SHA_ASSET_ID: &str = "44444444-4444-4444-8444-444444444444";
         const SSRF_ASSET_ID: &str = "55555555-5555-4555-8555-555555555555";
+        const TAMPERED_SIG_ASSET_ID: &str = "88888888-8888-4888-8888-888888888888";
+        const WRONG_KIND_ASSET_ID: &str = "99999999-9999-4999-8999-999999999999";
 
-        let app =
-            Router::new()
-                .route(
-                    "/api/projects/eyes-of-a-squirrel/native-bundle",
-                    get(move || {
-                        let bytes = zip_bytes_clone.clone();
-                        async move {
-                            ([(header::CONTENT_TYPE, "application/zip")], bytes).into_response()
+        let observed_release_tokens = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let tokens_clone = observed_release_tokens.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/projects/eyes-of-a-squirrel/native-bundle",
+                get(move |headers: axum::http::HeaderMap| {
+                    let bytes = zip_bytes_clone.clone();
+                    let tokens = tokens_clone.clone();
+                    async move {
+                        if let Some(tok) = headers
+                            .get("x-release-access-token")
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            tokens.lock().await.push(tok.to_string());
                         }
-                    }),
-                )
-                .route(
-                    "/api/releases/11111111-1111-4111-8111-111111111111/access",
-                    get(move || {
-                        let sha = zip_sha_clone.clone();
-                        async move {
-                            Json(serde_json::json!({
-                                "assetId": VALID_ASSET_ID,
-                                "projectSlug": "eyes-of-a-squirrel",
-                                "versionTag": "v0.9.0",
-                                "title": "Native",
-                                "kind": "BUILD_BINARY",
-                                "url": "/api/projects/eyes-of-a-squirrel/native-bundle",
-                                "sha256": sha,
-                                "trustTier": "TRUSTED_OFFICIAL",
-                                "unlockStatus": "PUBLIC_FORKABLE"
-                            }))
-                        }
-                    }),
-                )
-                .route(
-                    "/api/releases/22222222-2222-4222-8222-222222222222/access",
-                    get(|| async {
-                        Json(serde_json::json!({
-                            "assetId": BAD_HASH_ASSET_ID,
-                            "projectSlug": "bad-hash-game",
-                            "versionTag": "v1.0.0",
-                            "title": "BadHash",
-                            "kind": "BUILD_BINARY",
-                            "url": "/api/projects/eyes-of-a-squirrel/native-bundle",
-                            "sha256": "f".repeat(64),
-                            "trustTier": "TRUSTED_OFFICIAL",
-                            "unlockStatus": "PUBLIC_FORKABLE"
-                        }))
-                    }),
-                )
-                .route(
-                    "/api/releases/33333333-3333-4333-8333-333333333333/access",
-                    get(|| async {
-                        Json(serde_json::json!({
-                            "assetId": BLOCKED_ASSET_ID,
-                            "projectSlug": "eyes-of-a-squirrel",
-                            "versionTag": "v0.9.0",
-                            "title": "Blocked",
-                            "kind": "BUILD_BINARY",
-                            "url": "/api/projects/eyes-of-a-squirrel/native-bundle",
-                            "sha256": "0".repeat(64),
-                            "trustTier": "BLOCKED",
-                            "unlockStatus": "PUBLIC_FORKABLE"
-                        }))
-                    }),
-                )
-                .route(
-                    "/api/releases/44444444-4444-4444-8444-444444444444/access",
-                    get(|| async {
-                        Json(serde_json::json!({
-                            "assetId": MISSING_SHA_ASSET_ID,
-                            "projectSlug": "no-sha",
-                            "versionTag": "v1.0.0",
-                            "title": "NoSha",
-                            "kind": "BUILD_BINARY",
-                            "url": "/api/missing-sha",
-                            "sha256": null,
-                            "trustTier": "TRUSTED_OFFICIAL",
-                            "unlockStatus": "PUBLIC_FORKABLE"
-                        }))
-                    }),
-                )
-                .route(
-                    "/api/releases/55555555-5555-4555-8555-555555555555/access",
-                    get(move || {
-                        let sha = zip_sha_ssrf.clone();
-                        async move {
-                            Json(serde_json::json!({
-                                "assetId": SSRF_ASSET_ID,
-                                "projectSlug": "ssrf-redirect",
-                                "versionTag": "v1.0.0",
-                                "title": "SsrfRedirect",
-                                "kind": "BUILD_BINARY",
-                                "url": "/api/redirect-ssrf",
-                                "sha256": sha,
-                                "trustTier": "TRUSTED_OFFICIAL",
-                                "unlockStatus": "PUBLIC_FORKABLE"
-                            }))
-                        }
-                    }),
-                )
-                .route(
-                    "/api/redirect-ssrf",
-                    get(|| async {
-                        Redirect::temporary("http://169.254.169.254/latest/meta-data")
-                    }),
-                )
-                .route(
-                    "/api/missing-sha",
-                    get(|| async { (StatusCode::OK, "unused") }),
-                );
+                        ([(header::CONTENT_TYPE, "application/zip")], bytes).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/releases/11111111-1111-4111-8111-111111111111/access",
+                get(move || {
+                    let sha = zip_sha_clone.clone();
+                    async move {
+                        Json(sign_test_access_json(
+                            VALID_ASSET_ID,
+                            "eyes-of-a-squirrel",
+                            "v0.9.0",
+                            "BUILD_BINARY",
+                            NativeRuntime::Python,
+                            ArchiveType::Zip,
+                            "squirrel_world/main.py",
+                            vec!["--headless-check".to_string()],
+                            Some(&sha),
+                            "/api/projects/eyes-of-a-squirrel/native-bundle",
+                            "TRUSTED_OFFICIAL",
+                            Some("rel-token-valid-123"),
+                        ))
+                    }
+                }),
+            )
+            .route(
+                "/api/releases/22222222-2222-4222-8222-222222222222/access",
+                get(|| async {
+                    let bad_sha = "f".repeat(64);
+                    Json(sign_test_access_json(
+                        BAD_HASH_ASSET_ID,
+                        "bad-hash-game",
+                        "v1.0.0",
+                        "BUILD_BINARY",
+                        NativeRuntime::Python,
+                        ArchiveType::Zip,
+                        "squirrel_world/main.py",
+                        vec![],
+                        Some(&bad_sha),
+                        "/api/projects/eyes-of-a-squirrel/native-bundle",
+                        "TRUSTED_OFFICIAL",
+                        None,
+                    ))
+                }),
+            )
+            .route(
+                "/api/releases/33333333-3333-4333-8333-333333333333/access",
+                get(|| async {
+                    let zero_sha = "0".repeat(64);
+                    Json(sign_test_access_json(
+                        BLOCKED_ASSET_ID,
+                        "eyes-of-a-squirrel",
+                        "v0.9.0",
+                        "BUILD_BINARY",
+                        NativeRuntime::Python,
+                        ArchiveType::Zip,
+                        "squirrel_world/main.py",
+                        vec![],
+                        Some(&zero_sha),
+                        "/api/projects/eyes-of-a-squirrel/native-bundle",
+                        "BLOCKED",
+                        None,
+                    ))
+                }),
+            )
+            .route(
+                "/api/releases/44444444-4444-4444-8444-444444444444/access",
+                get(|| async {
+                    Json(sign_test_access_json(
+                        MISSING_SHA_ASSET_ID,
+                        "no-sha",
+                        "v1.0.0",
+                        "BUILD_BINARY",
+                        NativeRuntime::Python,
+                        ArchiveType::Zip,
+                        "squirrel_world/main.py",
+                        vec![],
+                        None,
+                        "/api/missing-sha",
+                        "TRUSTED_OFFICIAL",
+                        None,
+                    ))
+                }),
+            )
+            .route(
+                "/api/releases/55555555-5555-4555-8555-555555555555/access",
+                get(move || {
+                    let sha = zip_sha_ssrf.clone();
+                    async move {
+                        Json(sign_test_access_json(
+                            SSRF_ASSET_ID,
+                            "ssrf-redirect",
+                            "v1.0.0",
+                            "BUILD_BINARY",
+                            NativeRuntime::Python,
+                            ArchiveType::Zip,
+                            "squirrel_world/main.py",
+                            vec![],
+                            Some(&sha),
+                            "/api/redirect-ssrf",
+                            "TRUSTED_OFFICIAL",
+                            None,
+                        ))
+                    }
+                }),
+            )
+            .route(
+                "/api/releases/88888888-8888-4888-8888-888888888888/access",
+                get(move || async move {
+                    let mut val = sign_test_access_json(
+                        TAMPERED_SIG_ASSET_ID,
+                        "eyes-of-a-squirrel",
+                        "v0.9.0",
+                        "BUILD_BINARY",
+                        NativeRuntime::Python,
+                        ArchiveType::Zip,
+                        "squirrel_world/main.py",
+                        vec![],
+                        Some(&"a".repeat(64)),
+                        "/api/projects/eyes-of-a-squirrel/native-bundle",
+                        "TRUSTED_OFFICIAL",
+                        None,
+                    );
+                    val["manifestSignature"] = serde_json::json!("00".repeat(64));
+                    Json(val)
+                }),
+            )
+            .route(
+                "/api/releases/99999999-9999-4999-8999-999999999999/access",
+                get(move || async move {
+                    Json(sign_test_access_json(
+                        WRONG_KIND_ASSET_ID,
+                        "eyes-of-a-squirrel",
+                        "v0.9.0",
+                        "SOURCE_ARCHIVE",
+                        NativeRuntime::Python,
+                        ArchiveType::Zip,
+                        "squirrel_world/main.py",
+                        vec![],
+                        Some(&"a".repeat(64)),
+                        "/api/projects/eyes-of-a-squirrel/native-bundle",
+                        "TRUSTED_OFFICIAL",
+                        None,
+                    ))
+                }),
+            )
+            .route(
+                "/api/redirect-ssrf",
+                get(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data") }),
+            )
+            .route(
+                "/api/missing-sha",
+                get(|| async { (StatusCode::OK, "unused") }),
+            );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1601,25 +2200,33 @@ mod tests {
         let tmp = tempdir().expect("tempdir");
         let install_root = tmp.path().join("games");
 
-        // 1. Valid install via /api/releases/:id/access
+        // 1. Valid install via /api/releases/:id/access (and unverified IPC overrides are ignored in favor of signed manifest)
         let receipt = install_native_game(
             InstallGameRequest {
                 slug: "eyes-of-a-squirrel".to_string(),
                 asset_id: Some(VALID_ASSET_ID.to_string()),
                 version: None,
-                runtime: NativeRuntime::Python,
-                archive_type: ArchiveType::Zip,
-                entrypoint: "squirrel_world/main.py".to_string(),
-                args: vec!["--headless-check".to_string()],
+                runtime: Some(NativeRuntime::Godot),
+                archive_type: Some(ArchiveType::Raw),
+                entrypoint: Some("evil/ignored.exe".to_string()),
+                args: Some(vec!["--evil-ignored".to_string()]),
             },
             &api_base,
             &install_root,
             None,
         )
         .await
-        .expect("valid install succeeds");
+        .expect("valid install succeeds using signed manifest");
         assert_eq!(receipt.sha256, zip_sha);
+        assert_eq!(receipt.runtime, NativeRuntime::Python);
+        assert_eq!(receipt.archive_type, ArchiveType::Zip);
+        assert_eq!(receipt.entrypoint, "squirrel_world/main.py");
+        assert_eq!(receipt.args, vec!["--headless-check".to_string()]);
         assert_eq!(receipt.asset_id.as_deref(), Some(VALID_ASSET_ID));
+        assert_eq!(
+            observed_release_tokens.lock().await.as_slice(),
+            &["rel-token-valid-123".to_string()]
+        );
         assert!(private_receipt_path(&install_root, "eyes-of-a-squirrel").is_file());
         assert!(!install_root
             .join("eyes-of-a-squirrel/install_receipt.json")
@@ -1631,10 +2238,10 @@ mod tests {
                 slug: "bad-hash-game".to_string(),
                 asset_id: Some(BAD_HASH_ASSET_ID.to_string()),
                 version: Some("v1".to_string()),
-                runtime: NativeRuntime::Python,
-                archive_type: ArchiveType::Zip,
-                entrypoint: "squirrel_world/main.py".to_string(),
-                args: vec![],
+                runtime: Some(NativeRuntime::Python),
+                archive_type: Some(ArchiveType::Zip),
+                entrypoint: Some("squirrel_world/main.py".to_string()),
+                args: Some(vec![]),
             },
             &api_base,
             &install_root,
@@ -1659,10 +2266,10 @@ mod tests {
                 slug: "eyes-of-a-squirrel".to_string(),
                 asset_id: Some(BLOCKED_ASSET_ID.to_string()),
                 version: None,
-                runtime: NativeRuntime::Python,
-                archive_type: ArchiveType::Zip,
-                entrypoint: "squirrel_world/main.py".to_string(),
-                args: vec![],
+                runtime: Some(NativeRuntime::Python),
+                archive_type: Some(ArchiveType::Zip),
+                entrypoint: Some("squirrel_world/main.py".to_string()),
+                args: Some(vec![]),
             },
             &api_base,
             &install_root,
@@ -1678,10 +2285,10 @@ mod tests {
                 slug: "no-sha".to_string(),
                 asset_id: Some(MISSING_SHA_ASSET_ID.to_string()),
                 version: Some("v1".to_string()),
-                runtime: NativeRuntime::Python,
-                archive_type: ArchiveType::Zip,
-                entrypoint: "squirrel_world/main.py".to_string(),
-                args: vec![],
+                runtime: Some(NativeRuntime::Python),
+                archive_type: Some(ArchiveType::Zip),
+                entrypoint: Some("squirrel_world/main.py".to_string()),
+                args: Some(vec![]),
             },
             &api_base,
             &install_root,
@@ -1697,10 +2304,10 @@ mod tests {
                 slug: "ssrf-redirect".to_string(),
                 asset_id: Some(SSRF_ASSET_ID.to_string()),
                 version: Some("v1".to_string()),
-                runtime: NativeRuntime::Python,
-                archive_type: ArchiveType::Zip,
-                entrypoint: "squirrel_world/main.py".to_string(),
-                args: vec![],
+                runtime: Some(NativeRuntime::Python),
+                archive_type: Some(ArchiveType::Zip),
+                entrypoint: Some("squirrel_world/main.py".to_string()),
+                args: Some(vec![]),
             },
             &api_base,
             &install_root,
@@ -1709,6 +2316,44 @@ mod tests {
         .await
         .expect_err("redirect to metadata IP must fail");
         assert_eq!(ssrf_err.code(), "NETWORK_ERROR");
+
+        // 6. Tampered Ed25519 signature rejected
+        let sig_err = install_native_game(
+            InstallGameRequest {
+                slug: "eyes-of-a-squirrel".to_string(),
+                asset_id: Some(TAMPERED_SIG_ASSET_ID.to_string()),
+                version: None,
+                runtime: None,
+                archive_type: None,
+                entrypoint: None,
+                args: None,
+            },
+            &api_base,
+            &install_root,
+            None,
+        )
+        .await
+        .expect_err("tampered Ed25519 signature must fail");
+        assert_eq!(sig_err.code(), "PROJECT_BLOCKED");
+
+        // 7. Mismatched kind != BUILD_BINARY rejected
+        let kind_err = install_native_game(
+            InstallGameRequest {
+                slug: "eyes-of-a-squirrel".to_string(),
+                asset_id: Some(WRONG_KIND_ASSET_ID.to_string()),
+                version: None,
+                runtime: None,
+                archive_type: None,
+                entrypoint: None,
+                args: None,
+            },
+            &api_base,
+            &install_root,
+            None,
+        )
+        .await
+        .expect_err("non-BUILD_BINARY kind must fail");
+        assert_eq!(kind_err.code(), "PROJECT_BLOCKED");
 
         server_task.abort();
     }
@@ -1724,10 +2369,10 @@ mod tests {
                 slug: "eyes-of-a-squirrel".to_string(),
                 asset_id: None,
                 version: None,
-                runtime: NativeRuntime::Python,
-                archive_type: ArchiveType::Zip,
-                entrypoint: "squirrel_world/main.py".to_string(),
-                args: vec![],
+                runtime: Some(NativeRuntime::Python),
+                archive_type: Some(ArchiveType::Zip),
+                entrypoint: Some("squirrel_world/main.py".to_string()),
+                args: Some(vec![]),
             },
             "http://127.0.0.1:1",
             &install_root,
@@ -1744,10 +2389,10 @@ mod tests {
                     slug: "eyes-of-a-squirrel".to_string(),
                     asset_id: Some(bad_id.to_string()),
                     version: None,
-                    runtime: NativeRuntime::Python,
-                    archive_type: ArchiveType::Zip,
-                    entrypoint: "squirrel_world/main.py".to_string(),
-                    args: vec![],
+                    runtime: Some(NativeRuntime::Python),
+                    archive_type: Some(ArchiveType::Zip),
+                    entrypoint: Some("squirrel_world/main.py".to_string()),
+                    args: Some(vec![]),
                 },
                 "http://127.0.0.1:1",
                 &install_root,
@@ -1790,6 +2435,10 @@ mod tests {
             "http://198.19.255.254/bundle.zip",
             "http://240.0.0.1/bundle.zip",
             "http://[64:ff9b::1]/bundle.zip",
+            "http://[64:ff9b:1::1]/bundle.zip",
+            "http://[100::1]/bundle.zip",
+            "http://[2001:db8::1]/bundle.zip",
+            "http://[2001:2::1]/bundle.zip",
             "http://[2002:7f00:1::1]/bundle.zip",
             "http://[2001::1]/bundle.zip",
             "http://[fec0::1]/bundle.zip",
@@ -1948,17 +2597,20 @@ mod tests {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     if req.starts_with("GET /api/releases/") {
-                        let body = serde_json::json!({
-                            "assetId": HUGE_ASSET_ID,
-                            "projectSlug": "huge-game",
-                            "versionTag": "v1.0.0",
-                            "title": "Huge",
-                            "kind": "BUILD_BINARY",
-                            "url": "/api/huge-bundle",
-                            "sha256": sha,
-                            "trustTier": "TRUSTED_OFFICIAL",
-                            "unlockStatus": "PUBLIC_FORKABLE"
-                        })
+                        let body = sign_test_access_json(
+                            HUGE_ASSET_ID,
+                            "huge-game",
+                            "v1.0.0",
+                            "BUILD_BINARY",
+                            NativeRuntime::Python,
+                            ArchiveType::Zip,
+                            "squirrel_world/main.py",
+                            vec![],
+                            Some(&sha),
+                            "/api/huge-bundle",
+                            "TRUSTED_OFFICIAL",
+                            None,
+                        )
                         .to_string();
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1991,17 +2643,20 @@ mod tests {
                 get(move || {
                     let sha = zip_sha_clone.clone();
                     async move {
-                        Json(serde_json::json!({
-                            "assetId": OK_ASSET_ID,
-                            "projectSlug": "manifest-game",
-                            "versionTag": "v1.0.0",
-                            "title": "Manifest",
-                            "kind": "BUILD_BINARY",
-                            "url": "/api/ok-bundle",
-                            "sha256": sha,
-                            "trustTier": "TRUSTED_OFFICIAL",
-                            "unlockStatus": "PUBLIC_FORKABLE"
-                        }))
+                        Json(sign_test_access_json(
+                            OK_ASSET_ID,
+                            "manifest-game",
+                            "v1.0.0",
+                            "BUILD_BINARY",
+                            NativeRuntime::Python,
+                            ArchiveType::Zip,
+                            "squirrel_world/main.py",
+                            vec![],
+                            Some(&sha),
+                            "/api/ok-bundle",
+                            "TRUSTED_OFFICIAL",
+                            None,
+                        ))
                     }
                 }),
             )
@@ -2042,10 +2697,10 @@ mod tests {
                 slug: "huge-game".to_string(),
                 asset_id: Some(HUGE_ASSET_ID.to_string()),
                 version: None,
-                runtime: NativeRuntime::Python,
-                archive_type: ArchiveType::Zip,
-                entrypoint: "squirrel_world/main.py".to_string(),
-                args: vec![],
+                runtime: Some(NativeRuntime::Python),
+                archive_type: Some(ArchiveType::Zip),
+                entrypoint: Some("squirrel_world/main.py".to_string()),
+                args: Some(vec![]),
             },
             &raw_api_base,
             &install_root,
@@ -2072,10 +2727,10 @@ mod tests {
                 slug: "manifest-game".to_string(),
                 asset_id: Some(OK_ASSET_ID.to_string()),
                 version: None,
-                runtime: NativeRuntime::Python,
-                archive_type: ArchiveType::Zip,
-                entrypoint: "squirrel_world/main.py".to_string(),
-                args: vec![],
+                runtime: Some(NativeRuntime::Python),
+                archive_type: Some(ArchiveType::Zip),
+                entrypoint: Some("squirrel_world/main.py".to_string()),
+                args: Some(vec![]),
             },
             &api_base,
             &install_root,
@@ -2179,6 +2834,82 @@ mod tests {
                 .expect_err("binary disguised as .py must fail")
                 .code(),
             "INVALID_ENTRYPOINT"
+        );
+    }
+
+    #[test]
+    fn protects_hmac_key_at_rest_and_rejects_tampered_manifest_and_godot_flags() {
+        let tmp = tempdir().expect("tempdir");
+        let install_root = tmp.path().join("games");
+        let key1 = load_or_create_hmac_key(&install_root).expect("create key");
+        let key2 = load_existing_hmac_key(&install_root).expect("reload key");
+        assert_eq!(key1, key2);
+
+        let key_path = app_private_dir(&install_root).join("hmac.key");
+        let disk_raw = fs::read_to_string(&key_path).expect("read key file");
+        #[cfg(windows)]
+        {
+            assert!(
+                disk_raw.starts_with(DPAPI_KEY_PREFIX),
+                "Windows hmac.key must be DPAPI encrypted"
+            );
+            // Plaintext hex downgrade must be rejected on Windows
+            fs::write(&key_path, hex::encode(key1)).expect("write plaintext");
+            assert!(load_existing_hmac_key(&install_root).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Godot 4 dangerous flags rejected by validate_cli_args
+        for bad_flag in [
+            "--log-file",
+            "--user-data-dir",
+            "--write-movie",
+            "--scene",
+            "--doctool",
+        ] {
+            assert_eq!(
+                validate_cli_args(&[bad_flag.to_string()])
+                    .expect_err("dangerous Godot flag must fail")
+                    .code(),
+                "INVALID_ARGUMENT"
+            );
+        }
+
+        // Canonical Ed25519 signature verification rejects tampered payload
+        let manifest = ForkPlayNativeManifestV1 {
+            v: 1,
+            project_slug: "eyes-of-a-squirrel".to_string(),
+            asset_id: "11111111-1111-4111-8111-111111111111".to_string(),
+            version_tag: "v0.9.0".to_string(),
+            kind: "BUILD_BINARY".to_string(),
+            runtime: NativeRuntime::Python,
+            archive_type: ArchiveType::Zip,
+            entrypoint: "squirrel_world/main.py".to_string(),
+            args: vec!["--headless-check".to_string()],
+            sha256: "a".repeat(64),
+            download_url: "/api/projects/eyes-of-a-squirrel/native-bundle".to_string(),
+            trust_tier: "TRUSTED_OFFICIAL".to_string(),
+        };
+        let canonical = serde_json::to_string(&manifest).expect("canonical");
+        let sig_hex = hex::encode(
+            dev_manifest_signing_key()
+                .sign(canonical.as_bytes())
+                .to_bytes(),
+        );
+        let vk = trusted_manifest_verifying_key().expect("vk");
+        assert!(verify_signed_manifest(&canonical, &sig_hex, &vk).is_ok());
+
+        let tampered_payload = canonical.replace("TRUSTED_OFFICIAL", "UNVERIFIED_WARNING");
+        assert_eq!(
+            verify_signed_manifest(&tampered_payload, &sig_hex, &vk)
+                .expect_err("tampered payload must fail")
+                .code(),
+            "PROJECT_BLOCKED"
         );
     }
 }

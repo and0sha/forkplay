@@ -113,6 +113,7 @@ export async function syncDesktopAuth(isAuthenticated: boolean): Promise<boolean
     const res = await api.getDesktopToken();
     return await setDesktopAuth(res.token);
   } catch {
+    await setDesktopAuth(null).catch(() => false);
     return false;
   }
 }

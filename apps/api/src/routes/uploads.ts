@@ -19,24 +19,20 @@ import {
 } from "../db/index.js";
 import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import {
+  ATTACHMENT_PURPOSES,
   buildStorageKey,
   getStorageAdapter,
+  INLINE_SAFE_MEDIA_MIMES,
   normalizeStorageKey,
+  resolveS3ContentDisposition,
+  S3R2StorageAdapter,
   sanitizeUploadFilename,
 } from "../services/storage/adapter.js";
 import { defaultMalwareScanner, isDangerousFilename } from "../services/storage/scanner.js";
 import { AppError } from "../utils/errors.js";
 import { verifyReleaseAccessToken } from "./releases.js";
 
-const INLINE_SAFE_MEDIA_MIMES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/jpg",
-  "image/gif",
-  "image/webp",
-  "video/mp4",
-  "video/webm",
-]);
+const BLOCKED_UPLOAD_MIMES = new Set(["text/html", "application/xhtml+xml"]);
 
 const SafeMimeTypeSchema = z
   .string()
@@ -44,10 +40,15 @@ const SafeMimeTypeSchema = z
   .min(3)
   .max(120)
   .refine(
-    (val) =>
+    (val) => {
       // eslint-disable-next-line no-control-regex
-      !/[\u0000-\u001f\u007f]/.test(val) &&
-      /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+(?:\s*;\s*[^\r\n]*)?$/.test(val),
+      if (/[\u0000-\u001f\u007f]/.test(val)) return false;
+      if (!/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+(?:\s*;\s*[^\r\n]*)?$/.test(val)) {
+        return false;
+      }
+      const base = val.split(";")[0]?.trim().toLowerCase() ?? "";
+      return !BLOCKED_UPLOAD_MIMES.has(base);
+    },
     { message: "Invalid or unsafe MIME type" },
   );
 
@@ -234,12 +235,17 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
+      const canonicalMime = scan.detectedMimeType ?? mimeType;
       const putResult = await storage.putObject({
         key: storageKey,
         body: bytes,
-        contentType: mimeType,
+        contentType: canonicalMime,
         purpose,
       });
+      const finalPublicUrl =
+        storage.backend === "S3_R2" && ATTACHMENT_PURPOSES.has(purpose)
+          ? `/api/uploads/files/${putResult.storageKey}`
+          : putResult.publicUrl;
 
       const [asset] = await db
         .insert(uploadedAssets)
@@ -248,9 +254,9 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
           projectId,
           storageBackend: putResult.storageBackend,
           storageKey: putResult.storageKey,
-          publicUrl: putResult.publicUrl,
+          publicUrl: finalPublicUrl,
           originalFilename: safeFilename,
-          mimeType,
+          mimeType: canonicalMime,
           sizeBytes: scan.sizeBytes,
           sha256: scan.sha256,
           scanStatus: scan.status,
@@ -295,13 +301,26 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
 
     const safeFilename = sanitizeUploadFilename(body.filename);
     const storage = getStorageAdapter();
-    const storageKey = buildStorageKey(body.purpose, safeFilename);
+    const baseStorageKey = buildStorageKey(body.purpose, safeFilename);
+    const isS3 = storage.backend === "S3_R2";
+    const uploadKey = isS3 ? normalizeStorageKey(`quarantine/${baseStorageKey}`) : baseStorageKey;
+    const cleanKey = isS3 ? normalizeStorageKey(`clean/${baseStorageKey}`) : baseStorageKey;
+
     const presigned = await storage.createPresignedUploadUrl({
-      key: storageKey,
+      key: uploadKey,
       contentType: safeMimeType,
       sizeBytes: body.sizeBytes,
       purpose: body.purpose,
     });
+
+    const dbPublicUrl = isS3 ? `quarantined://${uploadKey}` : presigned.publicUrl;
+    const advertisedPublicUrl = isS3
+      ? ATTACHMENT_PURPOSES.has(body.purpose)
+        ? `/api/uploads/files/${cleanKey}`
+        : storage instanceof S3R2StorageAdapter
+          ? storage.buildPublicUrl(cleanKey)
+          : presigned.publicUrl
+      : presigned.publicUrl;
 
     const [pendingAsset] = await db
       .insert(uploadedAssets)
@@ -310,7 +329,7 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
         projectId,
         storageBackend: presigned.storageBackend,
         storageKey: presigned.storageKey,
-        publicUrl: presigned.publicUrl,
+        publicUrl: dbPublicUrl,
         originalFilename: safeFilename,
         mimeType: safeMimeType,
         sizeBytes: body.sizeBytes,
@@ -320,12 +339,14 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
         scanDetailJson: {
           expectedSizeBytes: body.sizeBytes,
           purpose: body.purpose,
+          ...(isS3 ? { targetCleanKey: cleanKey } : {}),
         },
       })
       .returning();
 
     return {
       ...presigned,
+      publicUrl: advertisedPublicUrl,
       assetId: pendingAsset!.id,
     };
   });
@@ -357,6 +378,13 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
     }
     if (asset.scanStatus === "INFECTED") {
       throw new AppError(422, ApiErrorCode.UNSAFE_LINK, "Upload was blocked by malware scanner");
+    }
+    if (asset.scanStatus === "FAILED") {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Failed upload cannot be completed; request a new presigned upload",
+      );
     }
 
     const storage = getStorageAdapter();
@@ -460,9 +488,38 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
+    const canonicalMime = scan.detectedMimeType ?? asset.mimeType;
+    const contentDisposition = resolveS3ContentDisposition(canonicalMime, purpose);
+
+    let nextStorageKey = asset.storageKey;
+    let nextPublicUrl = asset.publicUrl;
+
+    if (
+      storage.backend === "S3_R2" &&
+      asset.storageKey.startsWith("quarantine/") &&
+      typeof storage.copyObject === "function"
+    ) {
+      const cleanKey = normalizeStorageKey(`clean/${asset.storageKey.slice("quarantine/".length)}`);
+      const copied = await storage.copyObject({
+        sourceKey: asset.storageKey,
+        destinationKey: cleanKey,
+        contentType: canonicalMime,
+        contentDisposition,
+        purpose,
+      });
+      await storage.deleteObject(asset.storageKey).catch(() => undefined);
+      nextStorageKey = cleanKey;
+      nextPublicUrl = ATTACHMENT_PURPOSES.has(purpose)
+        ? `/api/uploads/files/${cleanKey}`
+        : copied.publicUrl;
+    }
+
     const [updated] = await db
       .update(uploadedAssets)
       .set({
+        storageKey: nextStorageKey,
+        publicUrl: nextPublicUrl,
+        mimeType: canonicalMime,
         sizeBytes: scan.sizeBytes,
         sha256: scan.sha256,
         scanStatus: "CLEAN",

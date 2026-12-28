@@ -19,6 +19,54 @@ import {
 import { AppError } from "../utils/errors.js";
 
 const VERIFICATION_TTL_MS = 30 * 60 * 1000;
+const VERIFICATION_COOLDOWN_WINDOW_MS = 15 * 60 * 1000;
+const VERIFICATION_COOLDOWN_MAX_SENDS = 3;
+const MAX_COOLDOWN_TRACKED_KEYS = 5_000;
+
+const verificationSendHistory = new Map<string, number[]>();
+
+function enforceAndRecordVerificationCooldown(keys: string[], nowMs: number): void {
+  const cutoff = nowMs - VERIFICATION_COOLDOWN_WINDOW_MS;
+
+  for (const key of keys) {
+    const existing = verificationSendHistory.get(key) ?? [];
+    const recent = existing.filter((ts) => ts > cutoff);
+    if (recent.length === 0) {
+      verificationSendHistory.delete(key);
+    } else {
+      verificationSendHistory.set(key, recent);
+    }
+    if (recent.length >= VERIFICATION_COOLDOWN_MAX_SENDS) {
+      throw new AppError(
+        429,
+        "RATE_LIMITED",
+        "Verification challenge rate limit exceeded (max 3 sends per 15 minutes); please wait before retrying",
+      );
+    }
+  }
+
+  if (verificationSendHistory.size >= MAX_COOLDOWN_TRACKED_KEYS) {
+    for (const [k, list] of verificationSendHistory.entries()) {
+      const kept = list.filter((ts) => ts > cutoff);
+      if (kept.length === 0) {
+        verificationSendHistory.delete(k);
+      } else {
+        verificationSendHistory.set(k, kept);
+      }
+    }
+    while (verificationSendHistory.size >= MAX_COOLDOWN_TRACKED_KEYS) {
+      const oldestKey = verificationSendHistory.keys().next().value;
+      if (oldestKey === undefined) break;
+      verificationSendHistory.delete(oldestKey);
+    }
+  }
+
+  for (const key of keys) {
+    const recent = verificationSendHistory.get(key) ?? [];
+    recent.push(nowMs);
+    verificationSendHistory.set(key, recent);
+  }
+}
 
 function sha256Hex(raw: string): string {
   return createHash("sha256").update(raw, "utf8").digest("hex");
@@ -153,6 +201,10 @@ export async function notificationRoutes(app: FastifyInstance): Promise<void> {
 
     if (requiresVerification) {
       if (!alreadyVerifiedSameTarget) {
+        enforceAndRecordVerificationCooldown(
+          [`user:${user.id}:${body.channel}`, `target:${body.channel}:${endpoint.toLowerCase()}`],
+          now.getTime(),
+        );
         rawVerificationToken = randomBytes(24).toString("hex");
         verificationTokenHash = sha256Hex(rawVerificationToken);
         verificationExpiresAt = new Date(now.getTime() + VERIFICATION_TTL_MS);

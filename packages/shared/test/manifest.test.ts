@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   BountyStatusSchema,
   buildBountyPrSigningMessage,
+  buildCreatorPayoutSigningMessage,
   CheckoutSessionRequestSchema,
   createApiError,
   CreateProjectRequestSchema,
@@ -10,13 +11,17 @@ import {
   DEFAULT_APP_NAME,
   DEFAULT_CHAIN_ID,
   ForkPlayManifestSchema,
+  ForkPlayNativeManifestV1Schema,
   getBrandingConfig,
   getChainConfig,
   GitHubIdentifierSchema,
+  JoinRoomRequestSchema,
+  MultimodalReindexRequestSchema,
   parseForkPlayManifest,
   ProjectRegistrationSigRequestSchema,
   resolveBountyPayoutSplits,
   SafeHttpUrlSchema,
+  serializeCanonicalNativeManifestV1,
   SubmitBountyPrRequestSchema,
   SUPPORTED_CHAINS,
   UnfreezeProjectRequestSchema,
@@ -291,5 +296,90 @@ describe("CoAuthor splits and API schemas", () => {
 
     expect(BountyStatusSchema.parse("PENDING_SETTLEMENT")).toBe("PENDING_SETTLEMENT");
     expect(CurationStatusSchema.parse("UNBONDING")).toBe("UNBONDING");
+  });
+
+  it("validates Round 2 hardened schemas and signing helpers", () => {
+    // R2-MED-19: buildCreatorPayoutSigningMessage canonical lowercase format
+    expect(buildCreatorPayoutSigningMessage("user-123", AUTHOR)).toBe(
+      `ForkPlayCreatorPayout:user-123:${AUTHOR.toLowerCase()}`,
+    );
+
+    // R2-MED-12: FIAT_ADAPTER checkout requires >= 0.50 USDC, non-fiat allows smaller
+    expect(
+      CheckoutSessionRequestSchema.safeParse({
+        kind: "DONATION",
+        provider: "FIAT_ADAPTER",
+        amountUsdc: "0.49",
+      }).success,
+    ).toBe(false);
+    expect(
+      CheckoutSessionRequestSchema.safeParse({
+        kind: "DONATION",
+        amountUsdc: "0.10",
+      }).success,
+    ).toBe(false);
+    expect(
+      CheckoutSessionRequestSchema.safeParse({
+        kind: "DONATION",
+        provider: "FIAT_ADAPTER",
+        amountUsdc: "0.50",
+      }).success,
+    ).toBe(true);
+    expect(
+      CheckoutSessionRequestSchema.safeParse({
+        kind: "DONATION",
+        provider: "TELEGRAM_TRIBUTE",
+        amountUsdc: "0.10",
+      }).success,
+    ).toBe(true);
+
+    // R2-MED-02: MultimodalReindexRequestSchema enforces SafeHttpOrLocalUploadUrlSchema
+    expect(
+      MultimodalReindexRequestSchema.safeParse({
+        imageUrl: "javascript:alert(1)",
+      }).success,
+    ).toBe(false);
+    expect(
+      MultimodalReindexRequestSchema.safeParse({
+        imageUrl: "/api/uploads/files/../../etc/passwd",
+      }).success,
+    ).toBe(false);
+    expect(
+      MultimodalReindexRequestSchema.safeParse({
+        imageUrl: "/api/uploads/files/cover.png",
+      }).success,
+    ).toBe(true);
+
+    // R2-MED-22: JoinRoomRequestSchema accepts optional expectedProjectSlug
+    expect(
+      JoinRoomRequestSchema.safeParse({
+        expectedProjectSlug: "iron-hollow",
+      }).success,
+    ).toBe(true);
+    expect(
+      JoinRoomRequestSchema.safeParse({
+        expectedProjectSlug: "Invalid_Slug!",
+      }).success,
+    ).toBe(false);
+
+    // R2-HIGH-05: Canonical ForkPlayNativeManifestV1 serialization
+    const canonical = serializeCanonicalNativeManifestV1({
+      v: 1,
+      projectSlug: "eyes-of-a-squirrel",
+      assetId: "11111111-1111-4111-8111-111111111111",
+      versionTag: "v1.0.0",
+      kind: "BUILD_BINARY",
+      runtime: "PYTHON",
+      archiveType: "zip",
+      entrypoint: "squirrel_world/main.py",
+      args: ["--play-seconds", "30"],
+      sha256: "A".repeat(64),
+      downloadUrl: "/api/uploads/files/build.zip",
+      trustTier: "TRUSTED_OFFICIAL",
+    });
+    expect(canonical).toBe(
+      `{"v":1,"projectSlug":"eyes-of-a-squirrel","assetId":"11111111-1111-4111-8111-111111111111","versionTag":"v1.0.0","kind":"BUILD_BINARY","runtime":"PYTHON","archiveType":"zip","entrypoint":"squirrel_world/main.py","args":["--play-seconds","30"],"sha256":"${"a".repeat(64)}","downloadUrl":"/api/uploads/files/build.zip","trustTier":"TRUSTED_OFFICIAL"}`,
+    );
+    expect(ForkPlayNativeManifestV1Schema.safeParse(JSON.parse(canonical)).success).toBe(true);
   });
 });

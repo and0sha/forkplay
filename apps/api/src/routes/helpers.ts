@@ -2,7 +2,10 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import {
   ApiErrorCode,
   buildFlattenedSplitsFromChain,
+  computeRequiredUpstreamBps,
   MAX_DAG_DEPTH,
+  MAX_UPSTREAM_BPS,
+  parseUsdcToBaseUnits,
   type ComputedFlattenedSplits,
   type DagChainNodeInput,
   type FlattenedSplitEntry,
@@ -20,6 +23,48 @@ import {
   type DbExecutor,
 } from "../db/index.js";
 import { AppError } from "../utils/errors.js";
+
+const MAX_SUBSCRIPTION_DURATION_MS = 3650 * 86400_000;
+
+export function computeSubscriptionExpiryMs(params: {
+  nowMs: number;
+  existing: { tierId: string; expiresAt: Date; amountUsdc: string } | null | undefined;
+  newTier: { id: string; priceUsdc: string; billingPeriodDays: number };
+  oldTier?: { priceUsdc: string; billingPeriodDays: number } | null;
+}): number {
+  const { nowMs, existing, newTier, oldTier } = params;
+  const tierPeriodMs = Math.max(1, newTier.billingPeriodDays) * 86400_000;
+
+  let baseMs = nowMs;
+  if (existing && existing.expiresAt.getTime() > nowMs) {
+    if (existing.tierId === newTier.id) {
+      baseMs = existing.expiresAt.getTime();
+    } else {
+      const remainingMs = existing.expiresAt.getTime() - nowMs;
+      const oldPriceMicro = parseUsdcToBaseUnits(oldTier?.priceUsdc ?? existing.amountUsdc);
+      const newPriceMicro = parseUsdcToBaseUnits(newTier.priceUsdc);
+      const oldPeriodMs = BigInt(Math.max(1, oldTier?.billingPeriodDays ?? 30) * 86400_000);
+      const newPeriodMs = BigInt(tierPeriodMs);
+
+      let convertedMs = 0;
+      if (oldPriceMicro > 0n && oldPeriodMs > 0n && newPriceMicro > 0n) {
+        const remBig = BigInt(remainingMs);
+        let rawConverted = (remBig * oldPriceMicro * newPeriodMs) / (oldPeriodMs * newPriceMicro);
+        if (rawConverted > remBig) {
+          rawConverted = remBig;
+        }
+        const maxCarry = BigInt(Math.max(0, MAX_SUBSCRIPTION_DURATION_MS - tierPeriodMs));
+        if (rawConverted > maxCarry) {
+          rawConverted = maxCarry;
+        }
+        convertedMs = Number(rawConverted);
+      }
+      baseMs = nowMs + convertedMs;
+    }
+  }
+
+  return Math.min(nowMs + MAX_SUBSCRIPTION_DURATION_MS, baseMs + tierPeriodMs);
+}
 
 export function isProjectVisibleToCaller(
   project: Pick<typeof projects.$inferSelect, "discoveryStatus" | "creatorId">,
@@ -202,9 +247,13 @@ export async function resolveRootInfoForProject(
 ): Promise<{
   rootProjectId: string;
   rootMinUpstreamBps: number;
+  effectiveMinUpstreamBps: number;
+  depth: number;
 }> {
   let currentId = projectId;
   const visited = new Set<string>([currentId]);
+  const chainIds: string[] = [currentId];
+  let depth = 0;
 
   for (let i = 0; i < 16; i += 1) {
     const [edge] = await executor
@@ -218,20 +267,29 @@ export async function resolveRootInfoForProject(
     }
     visited.add(edge.parentProjectId);
     currentId = edge.parentProjectId;
+    chainIds.push(currentId);
+    depth += 1;
   }
 
-  const [rootProj] = await executor
+  const chainProjs = await executor
     .select({
       id: projects.id,
       defaultMinUpstreamBps: projects.defaultMinUpstreamBps,
     })
     .from(projects)
-    .where(eq(projects.id, currentId))
-    .limit(1);
+    .where(inArray(projects.id, chainIds));
+
+  const rootProj = chainProjs.find((p) => p.id === currentId);
+  const effectiveMinUpstreamBps = chainProjs.reduce(
+    (maxMin, p) => Math.max(maxMin, p.defaultMinUpstreamBps),
+    0,
+  );
 
   return {
     rootProjectId: rootProj?.id ?? projectId,
     rootMinUpstreamBps: rootProj?.defaultMinUpstreamBps ?? 0,
+    effectiveMinUpstreamBps,
+    depth,
   };
 }
 
@@ -337,17 +395,26 @@ export async function recomputeDescendantSplits(
     frontier = nextFrontier;
   }
 
-  const queue: string[] = [parentProjectId];
+  const rootInfo = await resolveRootInfoForProject(parentProjectId, executor);
+  const queue: Array<{
+    projectId: string;
+    depth: number;
+    parentEffectiveMin: number;
+  }> = [
+    {
+      projectId: parentProjectId,
+      depth: rootInfo.depth,
+      parentEffectiveMin: rootInfo.effectiveMinUpstreamBps,
+    },
+  ];
   const visited = new Set<string>([parentProjectId]);
   let updatedCount = 0;
 
   while (queue.length > 0) {
-    const currentParentId = queue.shift()!;
-    const [parentProj] = await executor
-      .select({ defaultMinUpstreamBps: projects.defaultMinUpstreamBps })
-      .from(projects)
-      .where(eq(projects.id, currentParentId))
-      .limit(1);
+    const current = queue.shift()!;
+    const currentParentId = current.projectId;
+    const childDepth = current.depth + 1;
+    const parentEffectiveMin = current.parentEffectiveMin;
 
     const childEdges = childrenByParent.get(currentParentId) ?? [];
     for (const edge of childEdges) {
@@ -361,16 +428,21 @@ export async function recomputeDescendantSplits(
         .limit(1);
       if (!childProj) continue;
 
-      const effectiveMin = Math.max(
-        childProj.defaultMinUpstreamBps,
-        parentProj?.defaultMinUpstreamBps ?? 0,
+      const requiredUpstream = computeRequiredUpstreamBps(
+        childDepth,
+        parentEffectiveMin,
+        rootInfo.rootMinUpstreamBps,
       );
-      const effectiveUpstream = Math.max(edge.upstreamBps, effectiveMin);
+      const effectiveUpstream = Math.min(
+        MAX_UPSTREAM_BPS,
+        Math.max(edge.upstreamBps, requiredUpstream),
+      );
+      const nextParentEffectiveMin = Math.max(parentEffectiveMin, childProj.defaultMinUpstreamBps);
 
-      if (effectiveMin !== childProj.defaultMinUpstreamBps) {
+      if (nextParentEffectiveMin !== childProj.defaultMinUpstreamBps) {
         await executor
           .update(projects)
-          .set({ defaultMinUpstreamBps: effectiveMin, updatedAt: new Date() })
+          .set({ defaultMinUpstreamBps: nextParentEffectiveMin, updatedAt: new Date() })
           .where(eq(projects.id, childProj.id));
       }
       if (effectiveUpstream !== edge.upstreamBps) {
@@ -390,7 +462,7 @@ export async function recomputeDescendantSplits(
         childProjectId: childProj.id,
         childPayout,
         upstreamBps: effectiveUpstream,
-        minUpstreamBps: effectiveMin,
+        minUpstreamBps: nextParentEffectiveMin,
       });
 
       const [existingCfg] = await executor
@@ -443,7 +515,11 @@ export async function recomputeDescendantSplits(
       }
 
       updatedCount += 1;
-      queue.push(childProj.id);
+      queue.push({
+        projectId: childProj.id,
+        depth: childDepth,
+        parentEffectiveMin: nextParentEffectiveMin,
+      });
     }
   }
 

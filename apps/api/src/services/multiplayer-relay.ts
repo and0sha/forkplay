@@ -654,6 +654,42 @@ export async function joinMultiplayerRoom(params: {
   assertReadableProject(project, params.user);
   assertProjectNotBlockedForSdk(project);
 
+  if (params.body.expectedProjectSlug) {
+    const [expectedProject] = await db
+      .select()
+      .from(projects)
+      .where(eq(projects.slug, params.body.expectedProjectSlug))
+      .limit(1);
+
+    if (!expectedProject) {
+      throw new AppError(
+        404,
+        ApiErrorCode.NOT_FOUND,
+        `Project "${params.body.expectedProjectSlug}" not found`,
+      );
+    }
+    assertReadableProject(expectedProject, params.user);
+    assertProjectNotBlockedForSdk(expectedProject);
+
+    if (expectedProject.id !== project.id) {
+      if (!row.allowForks) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          `Room "${code}" does not allow joining from fork projects`,
+        );
+      }
+      const family = await walkVerifiedPublicLineageFamily(expectedProject);
+      if (!family.has(project.id)) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          `Room "${code}" belongs to "${project.slug}", outside verified fork lineage of "${expectedProject.slug}"`,
+        );
+      }
+    }
+  }
+
   if (row.passwordHash) {
     if (
       !params.body.password ||

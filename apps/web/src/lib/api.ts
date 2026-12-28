@@ -230,6 +230,36 @@ export interface RuntimeFeatures {
   clamavConfigured?: boolean;
   virusTotalConfigured?: boolean;
   reviewMinPlaytimeSeconds?: number;
+  sandboxPublicUrl?: string;
+}
+
+export interface SubscriptionQuoteResponse {
+  quote: {
+    projectId: `0x${string}`;
+    tierId: string;
+    minAmount: string;
+    durationSeconds: string;
+    sigExpiry: string;
+    nonce: string;
+    signature: `0x${string}`;
+  };
+  tier: {
+    id: string;
+    name: string;
+    sortOrder: number;
+    onChainTierId: number;
+    priceUsdc: string;
+    billingPeriodDays: number;
+  };
+}
+
+export interface CheckoutSessionStatusResponse {
+  externalPaymentId: string;
+  status: "PENDING" | "CONFIRMED" | "FAILED";
+  kind: "SUBSCRIPTION" | "DONATION";
+  projectId: string;
+  projectSlug: string;
+  consumed: boolean;
 }
 
 export interface ProjectRegistrationSigResponse {
@@ -671,6 +701,8 @@ export interface NotificationChannelConfigItem {
   channel: NotificationChannel;
   endpointOrTarget: string;
   enabled: boolean;
+  verifiedAt: string | null;
+  verified?: boolean;
   updatedAt: string;
 }
 
@@ -812,7 +844,7 @@ export const api = {
   // Creators
   getCreator: (handleOrId: string) =>
     requestJson<CreatorDetailResponse>(`/api/creators/${encodeURIComponent(handleOrId)}`),
-  updateMyCreatorProfile: (payload: CreatorProfileUpdateRequest) =>
+  updateMyCreatorProfile: (payload: CreatorProfileUpdateRequest & { payoutSignature?: string }) =>
     requestJson<{ profile: CreatorDetailResponse["profile"] }>("/api/creators/me", {
       method: "PUT",
       body: JSON.stringify(payload),
@@ -933,10 +965,21 @@ export const api = {
     );
   },
 
+  createSubscriptionQuote: (slug: string, payload: { tierId: string }) =>
+    requestJson<SubscriptionQuoteResponse>(
+      `/api/projects/${encodeURIComponent(slug)}/subscription-quote`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
   createCheckoutSession: (slug: string, payload: CheckoutSessionRequest) =>
     requestJson<CheckoutSessionResponse>(
       `/api/projects/${encodeURIComponent(slug)}/checkout-session`,
       { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  getCheckoutSession: (externalPaymentId: string) =>
+    requestJson<CheckoutSessionStatusResponse>(
+      `/api/checkout-sessions/${encodeURIComponent(externalPaymentId)}`,
     ),
 
   completeMockCheckout: (externalPaymentId: string) =>
@@ -1138,9 +1181,10 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) },
     ),
 
-  cancelBounty: (id: string) =>
+  cancelBounty: (id: string, txHash?: string) =>
     requestJson<{ bounty: BountyListItem }>(`/api/bounties/${encodeURIComponent(id)}/cancel`, {
       method: "POST",
+      body: JSON.stringify(txHash ? { txHash } : {}),
     }),
 
   refundBounty: (id: string, txHash: string) =>
@@ -1298,10 +1342,24 @@ export const api = {
     }),
 
   updateNotificationChannel: (payload: UpdateNotificationChannelRequest) =>
-    requestJson<{ channel: NotificationChannelConfigItem }>("/api/notifications/channels", {
+    requestJson<{
+      channel: NotificationChannelConfigItem;
+      verificationRequired?: boolean;
+      verificationInstructions?: string | null;
+      verificationTokenPreview?: string;
+    }>("/api/notifications/channels", {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+
+  verifyNotificationChannel: (channel: NotificationChannel, verificationToken: string) =>
+    requestJson<{ channel: NotificationChannelConfigItem; alreadyVerified: boolean }>(
+      `/api/notifications/channels/${encodeURIComponent(channel)}/verify`,
+      {
+        method: "POST",
+        body: JSON.stringify({ verificationToken }),
+      },
+    ),
 
   // Subscriptions & Payouts
   mySubscriptions: async (): Promise<UserSubscriptionItem[]> => {
@@ -1769,13 +1827,15 @@ export const api = {
       projectSlug: string;
       projectTitle: string;
       discoveryStatus: DiscoveryStatus;
-      nativeLaunch: NativeLaunchConfig | null;
+      gatedLocked: boolean;
+      nativeLaunch:
+        (Omit<NativeLaunchConfig, "downloadUrl"> & { downloadUrl: string | null }) | null;
       releaseAsset: {
         id: string;
         versionTag: string;
         title: string;
         kind: AssetKind;
-        url: string;
+        url: string | null;
         sha256: string | null;
         sizeBytes: number | null;
         trustTier: TrustTier;

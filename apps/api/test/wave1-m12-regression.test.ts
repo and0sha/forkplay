@@ -156,7 +156,7 @@ describe("Wave 1 M1.2 Security Regression Suite (CRIT-01, CRIT-07, CRIT-08, CRIT
     expect(sbxCsp).not.toContain("allow-same-origin");
   });
 
-  it("CRIT-07: OctokitClient verifies repo admin/maintain permissions and releases routes block unverified/non-PUBLIC collaborator grants", async () => {
+  it("CRIT-07: OctokitClient requires repo admin permissions (rejects maintain-only) and releases routes block unverified/non-PUBLIC collaborator grants", async () => {
     type MockOctokit = NonNullable<
       NonNullable<ConstructorParameters<typeof OctokitClient>[0]>["octokit"]
     >;
@@ -177,7 +177,7 @@ describe("Wave 1 M1.2 Security Regression Suite (CRIT-01, CRIT-07, CRIT-08, CRIT
 
     const client = new OctokitClient({ octokit: mockAdminOctokit });
     expect(await client.verifyUserRepoAdmin("org", "repo", "tok", mockAdminOctokit)).toBe(true);
-    expect(await client.verifyUserRepoAdmin("org", "repo", "tok", mockAdminOctokit)).toBe(true);
+    expect(await client.verifyUserRepoAdmin("org", "repo", "tok", mockAdminOctokit)).toBe(false);
     expect(await client.verifyUserRepoAdmin("org", "repo", "tok", mockAdminOctokit)).toBe(false);
     expect(await client.verifyUserRepoAdmin("org", "repo", "tok", mockAdminOctokit)).toBe(false);
     expect(await client.verifyUserRepoAdmin("org", "repo", "")).toBe(false);

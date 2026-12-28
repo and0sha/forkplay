@@ -510,6 +510,11 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
+    const onChainProjectId = computeOnChainProjectId(body.slug);
+    const parentOnChainId = (
+      parentProject.onChainProjectId ?? computeOnChainProjectId(parentProject.slug)
+    ).toLowerCase();
+
     let verifiedEvent: Awaited<ReturnType<typeof verifyTxEvent>> | null = null;
     if (body.txHash) {
       verifiedEvent = await verifyTxEvent({
@@ -517,6 +522,9 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
         contractAddress: contractAddresses.revenueSplitDag,
         abi: revenueSplitDagAbi,
         expectedEventName: "ProjectRegistered",
+        predicate: (args) =>
+          typeof args.projectId === "string" &&
+          args.projectId.toLowerCase() === onChainProjectId.toLowerCase(),
       });
     }
 
@@ -530,11 +538,6 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
       creatorProfile?.payoutAddress ??
       user.walletAddress ??
       "0x0000000000000000000000000000000000000002"
-    ).toLowerCase();
-
-    const onChainProjectId = computeOnChainProjectId(body.slug);
-    const parentOnChainId = (
-      parentProject.onChainProjectId ?? computeOnChainProjectId(parentProject.slug)
     ).toLowerCase();
 
     if (verifiedEvent) {
@@ -567,11 +570,11 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
           "ProjectRegistered parentId does not match parent project's onChainProjectId",
         );
       }
-      if (eventUpstreamBps < body.upstreamBps) {
+      if (eventUpstreamBps !== body.upstreamBps) {
         throw new AppError(
           400,
           ApiErrorCode.CHAIN_TX_INVALID,
-          "ProjectRegistered on-chain upstreamBps is lower than requested upstreamBps",
+          `ProjectRegistered on-chain upstreamBps (${eventUpstreamBps}) does not match requested upstreamBps (${body.upstreamBps})`,
         );
       }
       if (eventMinUpstreamBps !== body.defaultMinUpstreamBps) {

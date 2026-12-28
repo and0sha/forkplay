@@ -5,6 +5,7 @@ import { inflateRawSync } from "node:zlib";
 import { DANGEROUS_EXECUTABLE_EXTENSIONS } from "@forkplay/provenance";
 import type { UploadPurpose } from "@forkplay/shared";
 import { env } from "../../config/env.js";
+import { validateSvgSafety } from "../neural-embeddings.js";
 
 // EICAR standard anti-virus test signature
 const EICAR_SIGNATURE = Buffer.from(
@@ -32,10 +33,15 @@ export interface MalwareScanResult {
   engine: string;
   reasons: string[];
   details: Record<string, unknown>;
+  detectedMimeType?: string;
 }
 
 export function isDangerousFilename(filename: string, purpose: UploadPurpose): string | null {
-  const clean = filename.trim().toLowerCase().replace(/\0.*$/, "");
+  const clean = filename
+    .trim()
+    .toLowerCase()
+    .replace(/\0.*$/, "")
+    .replace(/[.\s/;]+$/, "");
   const allDangerous = [...DANGEROUS_EXECUTABLE_EXTENSIONS, ...EXTRA_BLOCKED_EXTENSIONS];
   for (const ext of allDangerous) {
     if (ext === ".sh" && purpose === "SOURCE_ARCHIVE") {
@@ -128,38 +134,29 @@ function decodeSvgEntities(input: string): string {
   return decodePass(decodePass(decodePass(input)));
 }
 
-function validateMediaMagic(bytes: Buffer, mimeType: string, filename: string): string | null {
-  const lowerMime = mimeType.toLowerCase();
-  const lowerName = filename.toLowerCase();
+const IMAGE_ALLOWED_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/svg+xml",
+]);
 
-  // SVG check (scan full buffer up to maxUploadBytes; block scripts, entities, doctype, SMIL, <use>, foreign frames)
-  if (lowerMime.includes("svg") || lowerName.endsWith(".svg")) {
-    const text = bytes.toString("utf8");
-    if (!/<svg[\s>]/i.test(text)) {
-      return "Invalid SVG file (missing <svg> root)";
-    }
+const VIDEO_ALLOWED_MIMES = new Set(["video/mp4", "video/webm"]);
 
-    const decoded = decodeSvgEntities(text);
-    const unsafeDirectiveOrTagRegex =
-      /<!(?:ENTITY|DOCTYPE)\b|<(?:[a-zA-Z0-9_-]+:)?(?:script|foreignObject|iframe|embed|object|use|animate|set|image)\b|\bsrcdoc\s*=|\bon[a-z]+\s*=/i;
+function normalizeDeclaredMediaMime(mimeType: string): string {
+  const base = mimeType.split(";")[0]?.trim().toLowerCase() || "";
+  if (base === "image/jpg") return "image/jpeg";
+  if (base === "video/quicktime") return "video/mp4";
+  return base;
+}
 
-    if (unsafeDirectiveOrTagRegex.test(text) || unsafeDirectiveOrTagRegex.test(decoded)) {
-      return "Unsafe active script, entity/doctype, or embedded element detected in SVG";
-    }
+function looksLikeSvgBytes(bytes: Buffer): boolean {
+  const head = bytes.subarray(0, Math.min(bytes.length, 1024)).toString("utf8").trimStart();
+  return /^<(?:svg|\?xml|!doctype\s+svg)/i.test(head) && /<svg[\s>]/i.test(bytes.toString("utf8"));
+}
 
-    // Strip ASCII control characters and whitespace so obfuscated URIs (e.g. java\tscript:) are caught
-    // eslint-disable-next-line no-control-regex
-    const compactRaw = text.replace(/[\u0000-\u0020]+/g, "");
-    // eslint-disable-next-line no-control-regex
-    const compactDecoded = decoded.replace(/[\u0000-\u0020]+/g, "");
-    const unsafeUriRegex = /(?:javascript|vbscript):|data:(?:text\/html|image\/svg\+xml)/i;
-    if (unsafeUriRegex.test(compactRaw) || unsafeUriRegex.test(compactDecoded)) {
-      return "Unsafe script or SVG data URI scheme detected in SVG";
-    }
-
-    return null;
-  }
-
+function detectBinaryMediaMagicMime(bytes: Buffer): string | null {
   // PNG
   if (
     bytes.length >= 8 &&
@@ -168,12 +165,12 @@ function validateMediaMagic(bytes: Buffer, mimeType: string, filename: string): 
     bytes[2] === 0x4e &&
     bytes[3] === 0x47
   ) {
-    return null;
+    return "image/png";
   }
 
   // JPEG
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return null;
+    return "image/jpeg";
   }
 
   // GIF87a / GIF89a
@@ -186,7 +183,7 @@ function validateMediaMagic(bytes: Buffer, mimeType: string, filename: string): 
     (bytes[4] === 0x37 || bytes[4] === 0x39) &&
     bytes[5] === 0x61
   ) {
-    return null;
+    return "image/gif";
   }
 
   // WebP (RIFF....WEBP)
@@ -195,12 +192,12 @@ function validateMediaMagic(bytes: Buffer, mimeType: string, filename: string): 
     bytes.toString("ascii", 0, 4) === "RIFF" &&
     bytes.toString("ascii", 8, 12) === "WEBP"
   ) {
-    return null;
+    return "image/webp";
   }
 
   // MP4 / MOV (....ftyp)
   if (bytes.length >= 12 && bytes.toString("ascii", 4, 8) === "ftyp") {
-    return null;
+    return "video/mp4";
   }
 
   // WebM / Matroska (EBML 0x1A45DFA3)
@@ -211,10 +208,110 @@ function validateMediaMagic(bytes: Buffer, mimeType: string, filename: string): 
     bytes[2] === 0xdf &&
     bytes[3] === 0xa3
   ) {
-    return null;
+    return "video/webm";
   }
 
-  return `File bytes do not match an allowed image/video format (${mimeType})`;
+  return null;
+}
+
+function validateMediaMagic(
+  bytes: Buffer,
+  mimeType: string,
+  filename: string,
+  purpose: UploadPurpose,
+): { detectedMimeType: string | null; error: string | null } {
+  const declaredMime = normalizeDeclaredMediaMime(mimeType);
+  const lowerName = filename.toLowerCase();
+
+  if (declaredMime === "text/html" || declaredMime === "application/xhtml+xml") {
+    return {
+      detectedMimeType: null,
+      error: `Unsafe HTML/XHTML MIME type rejected for media upload (${mimeType})`,
+    };
+  }
+
+  const allowedSet = purpose === "MEDIA_VIDEO" ? VIDEO_ALLOWED_MIMES : IMAGE_ALLOWED_MIMES;
+
+  // SVG check (scan full buffer up to maxUploadBytes; strict XML allowlist + SMIL/PI/data-URI checks)
+  if (declaredMime === "image/svg+xml" || lowerName.endsWith(".svg") || looksLikeSvgBytes(bytes)) {
+    if (!allowedSet.has("image/svg+xml")) {
+      return {
+        detectedMimeType: null,
+        error: `SVG is not permitted for upload purpose ${purpose}`,
+      };
+    }
+    if (declaredMime !== "image/svg+xml") {
+      return {
+        detectedMimeType: null,
+        error: `Declared MIME type (${mimeType}) does not match detected SVG payload`,
+      };
+    }
+
+    const text = bytes.toString("utf8");
+    if (!/<svg[\s>]/i.test(text)) {
+      return { detectedMimeType: null, error: "Invalid SVG file (missing <svg> root)" };
+    }
+
+    const decoded = decodeSvgEntities(text);
+    const unsafeDirectiveOrTagRegex =
+      /<!(?:ENTITY|DOCTYPE)\b|<\?xml-stylesheet\b|<(?:[a-zA-Z0-9_-]+:)?(?:script|foreignObject|iframe|embed|object|use|animate(?:Transform|Motion)?|set|image)\b|\bsrcdoc\s*=|\bon[a-z]+\s*=/i;
+
+    if (unsafeDirectiveOrTagRegex.test(text) || unsafeDirectiveOrTagRegex.test(decoded)) {
+      return {
+        detectedMimeType: null,
+        error: "Unsafe active script, entity/doctype, or embedded element detected in SVG",
+      };
+    }
+
+    // Strip ASCII control characters and whitespace so obfuscated URIs (e.g. java\tscript:) are caught
+    // eslint-disable-next-line no-control-regex
+    const compactRaw = text.replace(/[\u0000-\u0020]+/g, "");
+    // eslint-disable-next-line no-control-regex
+    const compactDecoded = decoded.replace(/[\u0000-\u0020]+/g, "");
+    const unsafeUriRegex =
+      /(?:javascript|vbscript):|data:(?:text\/html|application\/xhtml\+xml|text\/xml|image\/svg\+xml)/i;
+    if (unsafeUriRegex.test(compactRaw) || unsafeUriRegex.test(compactDecoded)) {
+      return {
+        detectedMimeType: null,
+        error: "Unsafe script or SVG data URI scheme detected in SVG",
+      };
+    }
+
+    try {
+      validateSvgSafety(bytes, "image/svg+xml");
+    } catch (err) {
+      return {
+        detectedMimeType: null,
+        error: err instanceof Error ? err.message : "Unsafe SVG payload rejected",
+      };
+    }
+
+    return { detectedMimeType: "image/svg+xml", error: null };
+  }
+
+  const detectedMime = detectBinaryMediaMagicMime(bytes);
+  if (!detectedMime) {
+    return {
+      detectedMimeType: null,
+      error: `File bytes do not match an allowed image/video format (${mimeType})`,
+    };
+  }
+
+  if (!allowedSet.has(detectedMime)) {
+    return {
+      detectedMimeType: null,
+      error: `Detected media format (${detectedMime}) is not allowed for purpose ${purpose}`,
+    };
+  }
+
+  if (declaredMime !== detectedMime) {
+    return {
+      detectedMimeType: null,
+      error: `Declared MIME type (${mimeType}) does not match detected file format (${detectedMime})`,
+    };
+  }
+
+  return { detectedMimeType: detectedMime, error: null };
 }
 
 interface ZipEntryInspection {
@@ -226,9 +323,11 @@ interface ZipEntryInspection {
   localHeaderOffset: number;
 }
 
-function findZipEocdOffset(bytes: Buffer): number {
-  if (bytes.length < 22) return -1;
+function inspectZipEocd(bytes: Buffer): { eocdOffset: number; signatureCount: number } {
+  if (bytes.length < 22) return { eocdOffset: -1, signatureCount: 0 };
   const minStart = Math.max(0, bytes.length - 65_557);
+  let validEocdOffset = -1;
+  let signatureCount = 0;
   for (let i = bytes.length - 22; i >= minStart; i -= 1) {
     if (
       bytes[i] === 0x50 &&
@@ -236,10 +335,18 @@ function findZipEocdOffset(bytes: Buffer): number {
       bytes[i + 2] === 0x05 &&
       bytes[i + 3] === 0x06
     ) {
-      return i;
+      signatureCount += 1;
+      const commentLen = bytes.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === bytes.length && validEocdOffset === -1) {
+        validEocdOffset = i;
+      }
     }
   }
-  return -1;
+  return { eocdOffset: validEocdOffset, signatureCount };
+}
+
+export function findZipEocdOffset(bytes: Buffer): number {
+  return inspectZipEocd(bytes).eocdOffset;
 }
 
 function isZipBuffer(bytes: Buffer, filename: string, mimeType: string): boolean {
@@ -251,7 +358,7 @@ function isZipBuffer(bytes: Buffer, filename: string, mimeType: string): boolean
   ) {
     return true;
   }
-  if (findZipEocdOffset(bytes) !== -1) {
+  if (inspectZipEocd(bytes).signatureCount > 0) {
     return true;
   }
   const lower = filename.toLowerCase();
@@ -263,7 +370,17 @@ function parseZipEntries(bytes: Buffer): {
   malformedReason?: string;
 } {
   // Locate End of Central Directory (EOCD: 0x06054b50) scanning backwards within last 66KB
-  const eocdOffset = findZipEocdOffset(bytes);
+  const { eocdOffset, signatureCount } = inspectZipEocd(bytes);
+
+  if (signatureCount > 1) {
+    return {
+      entries: [],
+      malformedReason: "Multiple ZIP EOCD signatures detected in archive tail",
+    };
+  }
+  if (signatureCount > 0 && eocdOffset === -1) {
+    return { entries: [], malformedReason: "Invalid ZIP EOCD comment length" };
+  }
 
   const entries: ZipEntryInspection[] = [];
 
@@ -276,8 +393,8 @@ function parseZipEntries(bytes: Buffer): {
       return { entries, malformedReason: "Corrupt ZIP central directory bounds" };
     }
 
-    if (totalEntries === 0 && (cdOffset !== 0 || cdSize !== 0)) {
-      return { entries, malformedReason: "Unexpected preamble bytes before empty ZIP archive" };
+    if (totalEntries === 0 && (bytes.length > 22 || cdOffset !== 0 || cdSize !== 0)) {
+      return { entries, malformedReason: "Unexpected bytes in empty ZIP archive" };
     }
 
     let cursor = cdOffset;
@@ -640,18 +757,34 @@ export class MalwareScanner {
       reasons.push(`Blocked executable binary signature: ${binaryMagic}`);
     }
 
+    const declaredBaseMime = normalizeDeclaredMediaMime(input.mimeType);
+    if (declaredBaseMime === "text/html" || declaredBaseMime === "application/xhtml+xml") {
+      reasons.push(`Unsafe HTML/XHTML MIME type blocked: ${input.mimeType}`);
+    }
+
+    let detectedMimeType: string | undefined;
     if (
       input.purpose === "COVER_IMAGE" ||
       input.purpose === "MEDIA_SCREENSHOT" ||
       input.purpose === "MEDIA_VIDEO"
     ) {
-      const mediaIssue = validateMediaMagic(input.bytes, input.mimeType, input.filename);
-      if (mediaIssue) {
-        reasons.push(mediaIssue);
+      const mediaResult = validateMediaMagic(
+        input.bytes,
+        input.mimeType,
+        input.filename,
+        input.purpose,
+      );
+      if (mediaResult.error) {
+        reasons.push(mediaResult.error);
+      } else if (mediaResult.detectedMimeType) {
+        detectedMimeType = mediaResult.detectedMimeType;
       }
     }
 
     if (isZipBuffer(input.bytes, input.filename, input.mimeType)) {
+      if (!detectedMimeType) {
+        detectedMimeType = "application/zip";
+      }
       const zipResult = inspectZipArchive(input.bytes, input.purpose, maxBytes);
       details.zip = {
         entryCount: zipResult.entryCount,
@@ -737,6 +870,7 @@ export class MalwareScanner {
       engine: engines.join("+"),
       reasons: [],
       details,
+      detectedMimeType,
     };
   }
 }

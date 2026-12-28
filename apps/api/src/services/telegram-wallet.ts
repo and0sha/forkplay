@@ -33,17 +33,19 @@ import {
   db,
   processedWebhookDeliveries,
   projects,
+  projectTiers,
   splitConfigs,
-  splitLedgerEntries,
   subscriptionPayments,
   subscriptions,
   tonProofNonces,
   userInteractions,
   users,
+  type DbExecutor,
 } from "../db/index.js";
 import { getProjectPayoutAddress } from "../routes/helpers.js";
 import { getAllowedSiweDomains, toUserSummary } from "./auth/session.js";
 import { contractAddresses, recordIndexedEventTx, verifyTxEvent } from "./blockchain/client.js";
+import { recalculateProjectDiscoveryScore } from "./discovery.js";
 import { dispatchNotification } from "./notifications/dispatcher.js";
 import { recordSplitLedgerEntries } from "./payments/adapter.js";
 import { AppError } from "../utils/errors.js";
@@ -1226,7 +1228,15 @@ export async function createCryptoTransfer(
       ? canonicalizeTonAddress(sender.tonWalletAddress)
       : null;
 
-    if (senderAddress && tonAddressesEqual(senderAddress, recipientAddress)) {
+    if (!senderAddress) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Connect your Telegram TON wallet before sending ${input.rail === "TELEGRAM_WALLET_TON" ? "TON" : "USDT"} transfers`,
+      );
+    }
+
+    if (tonAddressesEqual(senderAddress, recipientAddress)) {
       throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Self-transfers are not allowed");
     }
 
@@ -1435,7 +1445,7 @@ function canonicalizeTonTxHash(raw: string): string {
   return trimmed.toLowerCase();
 }
 
-async function verifyTonTransferOnChain(params: {
+export async function verifyTonTransferOnChain(params: {
   txHash: string;
   transfer: typeof cryptoTransfers.$inferSelect;
   callerTonAddress?: string | null;
@@ -1492,25 +1502,38 @@ async function verifyTonTransferOnChain(params: {
     );
   }
 
-  if (eventJson.timestamp !== undefined) {
-    if (typeof eventJson.timestamp !== "number" || !Number.isFinite(eventJson.timestamp)) {
-      throw new AppError(400, ApiErrorCode.CHAIN_TX_INVALID, "Invalid TON event timestamp");
-    }
-    const txTimestampMs =
-      eventJson.timestamp > 1e12 ? eventJson.timestamp : eventJson.timestamp * 1000;
-    if (txTimestampMs < params.transfer.createdAt.getTime() - 60_000) {
-      throw new AppError(
-        400,
-        ApiErrorCode.CHAIN_TX_INVALID,
-        "TON transaction predates transfer creation (historical replay rejected)",
-      );
-    }
+  if (
+    eventJson.timestamp === undefined ||
+    typeof eventJson.timestamp !== "number" ||
+    !Number.isFinite(eventJson.timestamp)
+  ) {
+    throw new AppError(
+      400,
+      ApiErrorCode.CHAIN_TX_INVALID,
+      "Missing or invalid TON event timestamp",
+    );
+  }
+  const txTimestampMs =
+    eventJson.timestamp > 1e12 ? eventJson.timestamp : eventJson.timestamp * 1000;
+  if (txTimestampMs < params.transfer.createdAt.getTime() - 60_000) {
+    throw new AppError(
+      400,
+      ApiErrorCode.CHAIN_TX_INVALID,
+      "TON transaction predates transfer creation (historical replay rejected)",
+    );
   }
 
   const canonicalTxHash = canonicalizeTonTxHash(
     eventJson.tx_hash || eventJson.event_id || params.txHash,
   );
   const expectedSender = params.transfer.senderAddress || params.callerTonAddress || null;
+  if (!expectedSender) {
+    throw new AppError(
+      400,
+      ApiErrorCode.CHAIN_TX_INVALID,
+      "Missing verified sender TON address for on-chain verification",
+    );
+  }
 
   if (params.transfer.rail === "TELEGRAM_WALLET_TON") {
     if (!params.transfer.recipientAddress) {
@@ -1646,6 +1669,52 @@ async function emitTransferConfirmedSideEffects(transfer: typeof cryptoTransfers
   }
 }
 
+async function recordConfirmedTransferLedgerTx(
+  tx: DbExecutor,
+  updated: typeof cryptoTransfers.$inferSelect,
+  resolvedTxHash: string | null,
+): Promise<void> {
+  if (!updated.projectId) {
+    return;
+  }
+
+  // Never record native TON directly into amountUsdc / USDC split_ledger_entries at 1:1 USD
+  if (updated.asset !== "USDC" && updated.asset !== "USDT") {
+    return;
+  }
+
+  if (updated.rail !== "EVM_USDC_P2P" && updated.rail !== "TELEGRAM_WALLET_PAY") {
+    return;
+  }
+
+  const [proj] = await tx
+    .select({ id: projects.id, creatorId: projects.creatorId })
+    .from(projects)
+    .where(eq(projects.id, updated.projectId))
+    .limit(1);
+  if (!proj) {
+    return;
+  }
+
+  const [cfg] = await tx
+    .select({ id: splitConfigs.id })
+    .from(splitConfigs)
+    .where(eq(splitConfigs.projectId, proj.id))
+    .limit(1);
+
+  const payoutAddr = await getProjectPayoutAddress(proj.id, proj.creatorId, tx);
+  await recordSplitLedgerEntries(tx, {
+    paymentType: updated.rail === "TELEGRAM_WALLET_PAY" ? "CUSTODIAL_TRANSFER" : "DONATION",
+    paymentId: updated.id,
+    projectId: proj.id,
+    splitConfigId: cfg?.id ?? null,
+    fallbackRecipientAddress: payoutAddr,
+    amountUsdc: updated.amount,
+    paymentRail: updated.rail === "EVM_USDC_P2P" ? "USDC_ONCHAIN" : "TELEGRAM_TRIBUTE",
+    txHash: resolvedTxHash ? resolvedTxHash.slice(0, 66) : null,
+  });
+}
+
 export async function confirmCryptoTransfer(
   user: typeof users.$inferSelect,
   transferId: string,
@@ -1703,11 +1772,23 @@ export async function confirmCryptoTransfer(
       );
     }
 
+    const expectedFrom = (transfer.senderAddress ?? user.walletAddress ?? "").toLowerCase();
+    const expectedTo = transfer.recipientAddress?.toLowerCase() ?? null;
+    const expectedBaseUnits = parseUsdcToBaseUnits(transfer.amount);
+
     const verifiedEvt = await verifyTxEvent({
       txHash: resolvedTxHash as `0x${string}`,
       contractAddress: contractAddresses.mockUsdc,
       abi: mockUsdcAbi,
       expectedEventName: "Transfer",
+      predicate: (args) => {
+        const from = typeof args.from === "string" ? args.from.toLowerCase() : "";
+        const to = typeof args.to === "string" ? args.to.toLowerCase() : "";
+        const value = args.value !== undefined ? BigInt(String(args.value)) : 0n;
+        if (expectedFrom && from !== expectedFrom) return false;
+        if (expectedTo && to !== expectedTo) return false;
+        return value >= expectedBaseUnits;
+      },
     });
 
     const fromAddr =
@@ -1746,7 +1827,6 @@ export async function confirmCryptoTransfer(
         "EVM Transfer event recipient does not match transfer recipientAddress",
       );
     }
-    const expectedBaseUnits = parseUsdcToBaseUnits(transfer.amount);
     if (valueRaw < expectedBaseUnits) {
       throw new AppError(
         400,
@@ -2009,6 +2089,9 @@ export async function confirmCryptoTransfer(
               custodialEscrow: true,
               settledToPlatformTreasury: true,
               payableToRecipientUserId: lockedTransfer.recipientUserId,
+              custodialAsset: lockedTransfer.asset,
+              custodialAmount: lockedTransfer.amount,
+              payableStatus: "ACCRUED",
             }
           : existingMeta;
 
@@ -2029,30 +2112,7 @@ export async function confirmCryptoTransfer(
         throw new AppError(409, ApiErrorCode.CONFLICT, "Transfer is no longer PENDING");
       }
 
-      if (updated.rail === "TELEGRAM_WALLET_PAY" && updated.projectId) {
-        let recipientLedgerAddress = (env.PROTOCOL_TREASURY_ADDRESS || ZERO_ADDRESS).toLowerCase();
-        if (updated.recipientUserId) {
-          const [recipUser] = await tx
-            .select({ walletAddress: users.walletAddress })
-            .from(users)
-            .where(eq(users.id, updated.recipientUserId))
-            .limit(1);
-          if (recipUser?.walletAddress) {
-            recipientLedgerAddress = recipUser.walletAddress.toLowerCase();
-          }
-        }
-        await tx.insert(splitLedgerEntries).values({
-          paymentType: "CUSTODIAL_TRANSFER",
-          paymentId: updated.id,
-          projectId: updated.projectId,
-          recipientAddress: recipientLedgerAddress,
-          recipientUserId: updated.recipientUserId,
-          role: "CREATOR",
-          amountUsdc: updated.amount,
-          paymentRail: "TELEGRAM_TRIBUTE",
-          txHash: resolvedTxHash ? resolvedTxHash.slice(0, 66) : null,
-        });
-      }
+      await recordConfirmedTransferLedgerTx(tx, updated, resolvedTxHash);
 
       return updated;
     });
@@ -2152,13 +2212,23 @@ export async function handleWalletPayWebhook(params: {
   const events = Array.isArray(params.body) ? params.body : [params.body];
   let lastConfirmedId: string | undefined;
   let hadDuplicate = false;
+  const confirmedTransfersToNotify: Array<typeof cryptoTransfers.$inferSelect> = [];
 
   for (const evt of events) {
     if (!evt || typeof evt !== "object") continue;
     const record = evt as {
       eventId?: string | number;
       type?: string;
-      payload?: { id?: string | number; externalId?: string; status?: string };
+      payload?: {
+        id?: string | number;
+        externalId?: string;
+        status?: string;
+        amount?: { currencyCode?: string; amount?: string | number };
+        orderAmount?: { currencyCode?: string; amount?: string | number };
+        selectedPaymentOption?: {
+          amount?: { currencyCode?: string; amount?: string | number };
+        };
+      };
     };
 
     const rawEventId =
@@ -2167,25 +2237,26 @@ export async function handleWalletPayWebhook(params: {
       ? `wpay:${rawEventId}`.slice(0, 128)
       : `wpay:sha256:${createHash("sha256").update(JSON.stringify(record)).digest("hex")}`;
 
-    const inserted = await db
-      .insert(processedWebhookDeliveries)
-      .values({
-        deliveryId,
-        eventName: record.type ?? "WALLET_PAY",
-      })
-      .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
-      .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
+    const txOutcome = await db.transaction(async (tx) => {
+      const inserted = await tx
+        .insert(processedWebhookDeliveries)
+        .values({
+          deliveryId,
+          eventName: record.type ?? "WALLET_PAY",
+        })
+        .onConflictDoNothing({ target: processedWebhookDeliveries.deliveryId })
+        .returning({ deliveryId: processedWebhookDeliveries.deliveryId });
 
-    if (inserted.length === 0) {
-      hadDuplicate = true;
-      continue;
-    }
+      if (inserted.length === 0) {
+        return { duplicate: true as const, confirmed: null };
+      }
 
-    if (record.type === "ORDER_PAID" && record.payload) {
-      const orderId = record.payload.id ? String(record.payload.id) : null;
-      if (!orderId) continue;
+      if (record.type === "ORDER_PAID" && record.payload) {
+        const orderId = record.payload.id ? String(record.payload.id) : null;
+        if (!orderId) {
+          return { duplicate: false as const, confirmed: null };
+        }
 
-      const confirmed = await db.transaction(async (tx) => {
         const [transfer] = await tx
           .select()
           .from(cryptoTransfers)
@@ -2193,7 +2264,42 @@ export async function handleWalletPayWebhook(params: {
           .for("update");
 
         if (!transfer || transfer.status !== "PENDING") {
-          return null;
+          return { duplicate: false as const, confirmed: null };
+        }
+
+        if (
+          record.payload.externalId !== undefined &&
+          record.payload.externalId !== null &&
+          String(record.payload.externalId) !== transfer.id
+        ) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "Wallet Pay webhook externalId does not match transfer id",
+          );
+        }
+
+        const paidObj =
+          record.payload.orderAmount ??
+          record.payload.selectedPaymentOption?.amount ??
+          record.payload.amount;
+        const paidCurrency = paidObj?.currencyCode?.trim().toUpperCase();
+        if (!paidCurrency || paidCurrency !== transfer.asset) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            `Wallet Pay webhook currency (${paidCurrency ?? "missing"}) does not match transfer asset (${transfer.asset})`,
+          );
+        }
+        const paidAmountRaw = paidObj?.amount !== undefined ? String(paidObj.amount) : "0";
+        if (
+          parseDecimalToBaseUnits(paidAmountRaw, 9) < parseDecimalToBaseUnits(transfer.amount, 9)
+        ) {
+          throw new AppError(
+            402,
+            ApiErrorCode.PAYMENT_REQUIRED,
+            `Wallet Pay webhook amount (${paidAmountRaw}) is below transfer amount (${transfer.amount})`,
+          );
         }
 
         const canonicalTxHash = `wpay_${orderId}`;
@@ -2212,7 +2318,7 @@ export async function handleWalletPayWebhook(params: {
           },
         });
         if (!dedup.inserted) {
-          return null;
+          return { duplicate: false as const, confirmed: null };
         }
 
         const existingMeta =
@@ -2230,20 +2336,37 @@ export async function handleWalletPayWebhook(params: {
               custodialEscrow: true,
               settledToPlatformTreasury: true,
               payableToRecipientUserId: transfer.recipientUserId,
+              custodialAsset: transfer.asset,
+              custodialAmount: transfer.amount,
+              payableStatus: "ACCRUED",
             },
             confirmedAt: new Date(),
           })
           .where(and(eq(cryptoTransfers.id, transfer.id), eq(cryptoTransfers.status, "PENDING")))
           .returning();
 
-        return updated ?? null;
-      });
+        if (updated) {
+          await recordConfirmedTransferLedgerTx(tx, updated, canonicalTxHash);
+        }
 
-      if (confirmed) {
-        lastConfirmedId = confirmed.id;
-        await emitTransferConfirmedSideEffects(confirmed);
+        return { duplicate: false as const, confirmed: updated ?? null };
       }
+
+      return { duplicate: false as const, confirmed: null };
+    });
+
+    if (txOutcome.duplicate) {
+      hadDuplicate = true;
+      continue;
     }
+    if (txOutcome.confirmed) {
+      lastConfirmedId = txOutcome.confirmed.id;
+      confirmedTransfersToNotify.push(txOutcome.confirmed);
+    }
+  }
+
+  for (const confirmed of confirmedTransfersToNotify) {
+    await emitTransferConfirmedSideEffects(confirmed);
   }
 
   if (lastConfirmedId) {
@@ -2311,14 +2434,44 @@ export async function handleTributeWebhook(params: {
     return { ok: true, ignored: true };
   }
 
-  const payload = event.payload ?? {};
-  const externalId =
-    payload.external_id ??
-    payload.payment_id ??
-    `${payload.subscription_id ?? payload.donation_request_id ?? ""}:${payload.period_id ?? ""}:${event.created_at ?? event.sent_at ?? createHash("sha256").update(params.rawBody).digest("hex").slice(0, 16)}`;
+  // Enforce webhook freshness (<= 300s) using sent_at or created_at
+  const rawTimestamp = event.sent_at ?? event.created_at;
+  let tsMs = NaN;
+  if (typeof rawTimestamp === "number" && Number.isFinite(rawTimestamp)) {
+    tsMs = rawTimestamp > 1e12 ? rawTimestamp : rawTimestamp * 1000;
+  } else if (typeof rawTimestamp === "string" && rawTimestamp.trim().length > 0) {
+    const trimmedTs = rawTimestamp.trim();
+    if (/^\d+$/.test(trimmedTs)) {
+      const num = Number(trimmedTs);
+      tsMs = num > 1e12 ? num : num * 1000;
+    } else {
+      tsMs = Date.parse(trimmedTs);
+    }
+  }
+  if (
+    !Number.isFinite(tsMs) ||
+    Math.abs(Date.now() - tsMs) > WALLET_PAY_WEBHOOK_MAX_SKEW_SECONDS * 1000
+  ) {
+    throw new AppError(
+      401,
+      ApiErrorCode.INVALID_SIGNATURE,
+      "Tribute webhook timestamp is missing or outside allowed freshness window",
+    );
+  }
 
+  const payload = event.payload ?? {};
   const deliveryId = createHash("sha256")
-    .update(`tribute:${eventName}:${String(externalId)}`)
+    .update(
+      [
+        "tribute",
+        eventName,
+        String(payload.subscription_id ?? payload.donation_request_id ?? ""),
+        String(payload.external_id ?? ""),
+        String(payload.payment_id ?? ""),
+        String(payload.period_id ?? ""),
+        String(event.sent_at ?? event.created_at ?? ""),
+      ].join(":"),
+    )
     .digest("hex");
 
   const externalRef =
@@ -2328,7 +2481,9 @@ export async function handleTributeWebhook(params: {
         ? payload.payment_id.trim()
         : null;
 
-  return db.transaction(async (tx) => {
+  let transferToNotify: typeof cryptoTransfers.$inferSelect | null = null;
+
+  const txResult = await db.transaction(async (tx) => {
     const inserted = await tx
       .insert(processedWebhookDeliveries)
       .values({
@@ -2345,7 +2500,7 @@ export async function handleTributeWebhook(params: {
     let completedSessionId: string | undefined;
     let confirmedTransferId: string | undefined;
     let updatedSubscriptionId: string | undefined;
-    let confirmedTransferRow: typeof cryptoTransfers.$inferSelect | null = null;
+    let linkedSessionRow: typeof checkoutSessions.$inferSelect | null = null;
 
     if (
       eventName === "new_donation" ||
@@ -2363,7 +2518,7 @@ export async function handleTributeWebhook(params: {
           .select()
           .from(checkoutSessions)
           .where(eq(checkoutSessions.externalPaymentId, externalRef))
-          .limit(1);
+          .for("update");
 
         if (sessionRow) {
           const isSubEvent =
@@ -2401,11 +2556,29 @@ export async function handleTributeWebhook(params: {
               `Checkout session "${externalRef}" has been refunded`,
             );
           }
+
+          const existingSessMeta =
+            sessionRow.metadataJson && typeof sessionRow.metadataJson === "object"
+              ? sessionRow.metadataJson
+              : {};
+          const nextSessMeta =
+            payload.subscription_id !== undefined && payload.subscription_id !== null
+              ? {
+                  ...existingSessMeta,
+                  tributeSubscriptionId: String(payload.subscription_id),
+                }
+              : existingSessMeta;
+
           await tx
             .update(checkoutSessions)
-            .set({ status: "CONFIRMED", updatedAt: new Date() })
+            .set({
+              status: "CONFIRMED",
+              metadataJson: nextSessMeta,
+              updatedAt: new Date(),
+            })
             .where(eq(checkoutSessions.id, sessionRow.id));
           completedSessionId = externalRef;
+          linkedSessionRow = sessionRow;
         }
 
         const [pendingTransfer] = await tx
@@ -2455,7 +2628,7 @@ export async function handleTributeWebhook(params: {
 
           if (updated) {
             confirmedTransferId = updated.id;
-            confirmedTransferRow = updated;
+            transferToNotify = updated;
           }
         }
       }
@@ -2465,11 +2638,33 @@ export async function handleTributeWebhook(params: {
         payload.subscription_id !== undefined
       ) {
         const subExtId = String(payload.subscription_id);
-        const [existingSub] = await tx
+        let [existingSub] = await tx
           .select()
           .from(subscriptions)
-          .where(eq(subscriptions.externalSubscriptionId, subExtId))
+          .where(
+            externalRef
+              ? or(
+                  eq(subscriptions.externalSubscriptionId, subExtId),
+                  eq(subscriptions.externalSubscriptionId, externalRef),
+                )
+              : eq(subscriptions.externalSubscriptionId, subExtId),
+          )
           .for("update");
+
+        if (!existingSub && linkedSessionRow) {
+          const [byBuyer] = await tx
+            .select()
+            .from(subscriptions)
+            .where(
+              and(
+                eq(subscriptions.projectId, linkedSessionRow.projectId),
+                eq(subscriptions.subscriberId, linkedSessionRow.buyerId),
+                eq(subscriptions.externalSubscriptionId, linkedSessionRow.externalPaymentId),
+              ),
+            )
+            .for("update");
+          existingSub = byBuyer;
+        }
 
         if (existingSub) {
           const expectedMinor = Math.round(Number(existingSub.amountUsdc) * 100);
@@ -2488,17 +2683,29 @@ export async function handleTributeWebhook(params: {
             );
           }
 
+          const [tierRow] = await tx
+            .select({ billingPeriodDays: projectTiers.billingPeriodDays })
+            .from(projectTiers)
+            .where(eq(projectTiers.id, existingSub.tierId))
+            .limit(1);
+          const periodDays = Math.max(1, tierRow?.billingPeriodDays ?? 30);
+
           const parsedExpiry = payload.expires_at ? new Date(payload.expires_at) : null;
           const nextExpiry =
             parsedExpiry && Number.isFinite(parsedExpiry.getTime())
               ? parsedExpiry
-              : new Date(
-                  Math.max(Date.now(), existingSub.expiresAt.getTime()) + 30 * 24 * 60 * 60 * 1000,
-                );
+              : eventName === "new_subscription" && existingSub.externalSubscriptionId !== subExtId
+                ? existingSub.expiresAt
+                : new Date(
+                    Math.max(Date.now(), existingSub.expiresAt.getTime()) +
+                      periodDays * 24 * 60 * 60 * 1000,
+                  );
+
           const [updatedSub] = await tx
             .update(subscriptions)
             .set({
               status: "ACTIVE",
+              externalSubscriptionId: subExtId,
               expiresAt: nextExpiry,
               updatedAt: new Date(),
             })
@@ -2509,12 +2716,26 @@ export async function handleTributeWebhook(params: {
             updatedSubscriptionId = updatedSub.id;
 
             if (eventName === "renewed_subscription") {
+              const now = new Date();
               const renewalAmountUsdc = (paidAmount / 100).toFixed(6);
+              const activePatrons = await tx
+                .select({ subscriberId: subscriptions.subscriberId })
+                .from(subscriptions)
+                .where(
+                  and(
+                    eq(subscriptions.projectId, existingSub.projectId),
+                    eq(subscriptions.status, "ACTIVE"),
+                    gt(subscriptions.expiresAt, now),
+                  ),
+                );
+              const uniquePatronsCount = new Set(activePatrons.map((p) => p.subscriberId)).size;
+
               await tx
                 .update(projects)
                 .set({
+                  activePatronsCount: uniquePatronsCount,
                   totalRaisedUsdc: drizzleSql`${projects.totalRaisedUsdc} + ${renewalAmountUsdc}::numeric`,
-                  updatedAt: new Date(),
+                  updatedAt: now,
                 })
                 .where(eq(projects.id, existingSub.projectId));
 
@@ -2587,13 +2808,11 @@ export async function handleTributeWebhook(params: {
                   externalPaymentId: `tribute_ren_${deliveryId.slice(0, 32)}`,
                 })
                 .onConflictDoNothing({ target: subscriptionPayments.externalPaymentId });
+
+              await recalculateProjectDiscoveryScore(tx, existingSub.projectId);
             }
           }
         }
-      }
-
-      if (confirmedTransferRow) {
-        await emitTransferConfirmedSideEffects(confirmedTransferRow);
       }
 
       return {
@@ -2617,15 +2836,32 @@ export async function handleTributeWebhook(params: {
         .limit(1);
 
       if (existingSub) {
+        const now = new Date();
         const [updatedSub] = await tx
           .update(subscriptions)
           .set({
             status: "CANCELLED",
-            updatedAt: new Date(),
+            updatedAt: now,
           })
           .where(eq(subscriptions.id, existingSub.id))
           .returning();
         if (updatedSub) {
+          const activePatrons = await tx
+            .select({ subscriberId: subscriptions.subscriberId })
+            .from(subscriptions)
+            .where(
+              and(
+                eq(subscriptions.projectId, existingSub.projectId),
+                eq(subscriptions.status, "ACTIVE"),
+                gt(subscriptions.expiresAt, now),
+              ),
+            );
+          const uniquePatronsCount = new Set(activePatrons.map((p) => p.subscriberId)).size;
+          await tx
+            .update(projects)
+            .set({ activePatronsCount: uniquePatronsCount, updatedAt: now })
+            .where(eq(projects.id, existingSub.projectId));
+          await recalculateProjectDiscoveryScore(tx, existingSub.projectId);
           return { ok: true, eventName, subscriptionId: updatedSub.id };
         }
       }
@@ -2633,4 +2869,10 @@ export async function handleTributeWebhook(params: {
 
     return { ok: true, eventName, ignored: true };
   });
+
+  if (transferToNotify) {
+    await emitTransferConfirmedSideEffects(transferToNotify);
+  }
+
+  return txResult;
 }

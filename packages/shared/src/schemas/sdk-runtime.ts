@@ -185,6 +185,7 @@ export type CreateRoomRequest = z.infer<typeof CreateRoomRequestSchema>;
 export const JoinRoomRequestSchema = z.object({
   password: z.string().max(64).optional(),
   peerDisplayName: z.string().trim().min(1).max(64).optional(),
+  expectedProjectSlug: SlugSchema.optional(),
 });
 export type JoinRoomRequest = z.infer<typeof JoinRoomRequestSchema>;
 

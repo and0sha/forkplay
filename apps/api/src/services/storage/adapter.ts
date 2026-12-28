@@ -19,6 +19,14 @@ export interface PutObjectResult {
   publicUrl: string;
 }
 
+export interface CopyObjectInput {
+  sourceKey: string;
+  destinationKey: string;
+  contentType: string;
+  contentDisposition?: string;
+  purpose?: UploadPurpose;
+}
+
 export interface GetObjectResult {
   buffer: Buffer;
   stream: Readable;
@@ -47,17 +55,40 @@ export interface PresignUploadResult {
 export interface StorageAdapter {
   readonly backend: StorageBackend;
   putObject(input: PutObjectInput): Promise<PutObjectResult>;
+  copyObject?(input: CopyObjectInput): Promise<PutObjectResult>;
   getObjectStream(key: string): Promise<GetObjectResult | null>;
   deleteObject(key: string): Promise<void>;
   createPresignedUploadUrl(input: PresignUploadInput): Promise<PresignUploadResult>;
 }
 
 const SAFE_SEGMENT_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/;
-const ATTACHMENT_PURPOSES = new Set<UploadPurpose>([
+export const ATTACHMENT_PURPOSES = new Set<UploadPurpose>([
   "BUILD_BINARY",
   "SOURCE_ARCHIVE",
   "SANDBOX_BUNDLE",
 ]);
+
+export const INLINE_SAFE_MEDIA_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/gif",
+  "image/webp",
+  "video/mp4",
+  "video/webm",
+]);
+
+export function resolveS3ContentDisposition(
+  contentType: string,
+  purpose?: UploadPurpose,
+  explicitDisposition?: string,
+): string | undefined {
+  const baseMime = contentType.split(";")[0]!.trim().toLowerCase();
+  if ((purpose && ATTACHMENT_PURPOSES.has(purpose)) || !INLINE_SAFE_MEDIA_MIMES.has(baseMime)) {
+    return "attachment";
+  }
+  return explicitDisposition;
+}
 
 function assertSafeHeaderValue(raw: string, label: string): string {
   const trimmed = raw.trim();
@@ -366,6 +397,7 @@ export class S3R2StorageAdapter implements StorageAdapter {
     payloadHash: string;
     contentType?: string;
     contentDisposition?: string;
+    extraHeaders?: Record<string, string>;
     now?: Date;
   }): Record<string, string> {
     const now = params.now ?? new Date();
@@ -388,6 +420,15 @@ export class S3R2StorageAdapter implements StorageAdapter {
       : undefined;
     if (safeDisposition) {
       headerMap["content-disposition"] = safeDisposition;
+    }
+    const safeExtraHeaders: Record<string, string> = {};
+    if (params.extraHeaders) {
+      for (const [rawKey, rawVal] of Object.entries(params.extraHeaders)) {
+        const lowerKey = rawKey.trim().toLowerCase();
+        const safeVal = assertSafeHeaderValue(rawVal, lowerKey);
+        headerMap[lowerKey] = safeVal;
+        safeExtraHeaders[lowerKey] = safeVal;
+      }
     }
 
     const sortedKeys = Object.keys(headerMap).sort();
@@ -419,6 +460,7 @@ export class S3R2StorageAdapter implements StorageAdapter {
     const out: Record<string, string> = {
       "x-amz-content-sha256": params.payloadHash,
       "x-amz-date": amzDate,
+      ...safeExtraHeaders,
       Authorization: authorization,
     };
     if (safeContentType) {
@@ -434,8 +476,7 @@ export class S3R2StorageAdapter implements StorageAdapter {
     const safeKey = normalizeStorageKey(input.key);
     const { url, canonicalUri } = this.buildObjectEndpoint(safeKey);
     const payloadHash = sha256Hex(input.body);
-    const contentDisposition =
-      input.purpose && ATTACHMENT_PURPOSES.has(input.purpose) ? "attachment" : undefined;
+    const contentDisposition = resolveS3ContentDisposition(input.contentType, input.purpose);
     const headers = this.signHeaders({
       method: "PUT",
       canonicalUri,
@@ -464,6 +505,52 @@ export class S3R2StorageAdapter implements StorageAdapter {
       storageBackend: "S3_R2",
       storageKey: safeKey,
       publicUrl: this.buildPublicUrl(safeKey),
+    };
+  }
+
+  async copyObject(input: CopyObjectInput): Promise<PutObjectResult> {
+    const safeSourceKey = normalizeStorageKey(input.sourceKey);
+    const safeDestKey = normalizeStorageKey(input.destinationKey);
+    const { url, canonicalUri } = this.buildObjectEndpoint(safeDestKey);
+    const copySource = `/${encodeURIComponent(this.bucket)}/${encodeS3Key(safeSourceKey)}`;
+    const safeContentType = assertSafeHeaderValue(input.contentType, "contentType");
+    const contentDisposition = resolveS3ContentDisposition(
+      safeContentType,
+      input.purpose,
+      input.contentDisposition,
+    );
+    const payloadHash = sha256Hex("");
+    const headers = this.signHeaders({
+      method: "PUT",
+      canonicalUri,
+      payloadHash,
+      contentType: safeContentType,
+      contentDisposition,
+      extraHeaders: {
+        "x-amz-copy-source": copySource,
+        "x-amz-metadata-directive": "REPLACE",
+      },
+    });
+
+    const res = await fetch(url, {
+      method: "PUT",
+      headers,
+      signal: AbortSignal.timeout(30_000),
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      throw new AppError(
+        502,
+        ApiErrorCode.INTERNAL_ERROR,
+        `S3/R2 copyObject failed (${res.status}): ${errBody.slice(0, 200)}`,
+      );
+    }
+
+    return {
+      storageBackend: "S3_R2",
+      storageKey: safeDestKey,
+      publicUrl: this.buildPublicUrl(safeDestKey),
     };
   }
 
@@ -530,9 +617,11 @@ export class S3R2StorageAdapter implements StorageAdapter {
       );
     }
     const contentLength = String(input.sizeBytes);
-    const rawDisposition =
-      input.contentDisposition ??
-      (input.purpose && ATTACHMENT_PURPOSES.has(input.purpose) ? "attachment" : undefined);
+    const rawDisposition = resolveS3ContentDisposition(
+      safeContentType,
+      input.purpose,
+      input.contentDisposition,
+    );
     const safeDisposition = rawDisposition
       ? assertSafeHeaderValue(rawDisposition, "contentDisposition")
       : undefined;

@@ -229,8 +229,18 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
 
     const requestedWallet = query.wallet?.toLowerCase() ?? null;
     const userWallet = currentUser.walletAddress?.toLowerCase() ?? null;
+    const [creatorProfile] = await db
+      .select({ payoutAddress: creatorProfiles.payoutAddress })
+      .from(creatorProfiles)
+      .where(eq(creatorProfiles.userId, currentUser.id))
+      .limit(1);
+    const profilePayoutWallet = creatorProfile?.payoutAddress?.toLowerCase() ?? null;
+    const isOwnedRequestedWallet = Boolean(
+      requestedWallet &&
+      (requestedWallet === userWallet || requestedWallet === profilePayoutWallet),
+    );
 
-    if (requestedWallet && !currentUser.isModerator && userWallet !== requestedWallet) {
+    if (requestedWallet && !currentUser.isModerator && !isOwnedRequestedWallet) {
       throw new AppError(
         403,
         ApiErrorCode.FORBIDDEN,
@@ -238,10 +248,10 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
-    const targetWallet = requestedWallet ?? userWallet;
+    const targetWallet = requestedWallet ?? userWallet ?? profilePayoutWallet;
 
     const ledgerWhereCond = requestedWallet
-      ? currentUser.isModerator && requestedWallet !== userWallet
+      ? currentUser.isModerator && !isOwnedRequestedWallet
         ? eq(splitLedgerEntries.recipientAddress, requestedWallet)
         : and(
             eq(splitLedgerEntries.recipientAddress, requestedWallet),
@@ -250,12 +260,12 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
               isNull(splitLedgerEntries.recipientUserId),
             ),
           )!
-      : userWallet
+      : targetWallet
         ? or(
             eq(splitLedgerEntries.recipientUserId, currentUser.id),
             and(
               isNull(splitLedgerEntries.recipientUserId),
-              eq(splitLedgerEntries.recipientAddress, userWallet),
+              eq(splitLedgerEntries.recipientAddress, targetWallet),
             ),
           )!
         : eq(splitLedgerEntries.recipientUserId, currentUser.id);

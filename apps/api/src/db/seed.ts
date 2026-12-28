@@ -284,7 +284,8 @@ async function ensureUsdcBalance(address: Address, minBalance: bigint): Promise<
     args: [address],
   })) as bigint;
   if (current >= minBalance) return;
-  const deployerClient = makeWalletClient(env.DEPLOYER_PRIVATE_KEY as Hex);
+  const deployerKey = (env.DEPLOYER_PRIVATE_KEY || SEED_ACCOUNTS.moderator.privateKey) as Hex;
+  const deployerClient = makeWalletClient(deployerKey);
   const tx = await deployerClient.writeContract({
     address: contractAddresses.mockUsdc,
     abi: mockUsdcAbi,
@@ -337,7 +338,10 @@ async function ensureProjectRegisteredOnChain(params: {
 
   if (node[6]) return null; // already registered
 
-  const registrarClient = makeWalletClient(env.DEPLOYER_PRIVATE_KEY as Hex);
+  const registrarKey = (env.REGISTRAR_PRIVATE_KEY ||
+    env.DEPLOYER_PRIVATE_KEY ||
+    SEED_ACCOUNTS.moderator.privateKey) as Hex;
+  const registrarClient = makeWalletClient(registrarKey);
   const txHash = await registrarClient.writeContract({
     address: contractAddresses.revenueSplitDag,
     abi: revenueSplitDagAbi,
@@ -352,6 +356,50 @@ async function ensureProjectRegisteredOnChain(params: {
   });
   await publicClient.waitForTransactionReceipt({ hash: txHash });
   return txHash;
+}
+
+async function ensureTierConfigsOnChain(params: {
+  projectId: string;
+  onChainProjectId: Hex;
+  creatorPrivateKey: Hex;
+}): Promise<void> {
+  const tiers = await db
+    .select()
+    .from(projectTiers)
+    .where(eq(projectTiers.projectId, params.projectId));
+
+  if (tiers.length === 0) return;
+
+  const client = makeWalletClient(params.creatorPrivateKey);
+  for (const tier of tiers) {
+    const onChainTierId = BigInt(tier.sortOrder + 1);
+    const minAmount = parseUsdcToBaseUnits(tier.priceUsdc);
+    const durationSeconds = BigInt(Math.min(365, Math.max(1, tier.billingPeriodDays)) * 86400);
+    if (minAmount < 1_000_000n || durationSeconds <= 0n) continue;
+
+    const existing = (await publicClient.readContract({
+      address: contractAddresses.patronageVault,
+      abi: patronageVaultAbi,
+      functionName: "tierConfigs",
+      args: [params.onChainProjectId, onChainTierId],
+    })) as readonly [bigint, bigint, boolean];
+
+    if (
+      existing[0] === minAmount &&
+      existing[1] === durationSeconds &&
+      existing[2] === tier.isActive
+    ) {
+      continue;
+    }
+
+    const txHash = await client.writeContract({
+      address: contractAddresses.patronageVault,
+      abi: patronageVaultAbi,
+      functionName: "setTierConfig",
+      args: [params.onChainProjectId, onChainTierId, minAmount, durationSeconds, tier.isActive],
+    });
+    await publicClient.waitForTransactionReceipt({ hash: txHash });
+  }
 }
 
 async function ensureListingBondOnChain(params: {
@@ -1538,6 +1586,29 @@ export async function runSeed(options: { withBlockchain?: boolean } = {}): Promi
         });
       }
     }
+  }
+
+  if (useChain) {
+    await ensureTierConfigsOnChain({
+      projectId: coralDrift.id,
+      onChainProjectId: coralDriftId,
+      creatorPrivateKey: SEED_ACCOUNTS.alice.privateKey,
+    });
+    await ensureTierConfigsOnChain({
+      projectId: whaleSlam.id,
+      onChainProjectId: forkBId,
+      creatorPrivateKey: SEED_ACCOUNTS.bob.privateKey,
+    });
+    await ensureTierConfigsOnChain({
+      projectId: juniwick.id,
+      onChainProjectId: forkCId,
+      creatorPrivateKey: SEED_ACCOUNTS.carol.privateKey,
+    });
+    await ensureTierConfigsOnChain({
+      projectId: squirrelGame.id,
+      onChainProjectId: squirrelId,
+      creatorPrivateKey: SEED_ACCOUNTS.daniel.privateKey,
+    });
   }
 
   const existingProposals = await db

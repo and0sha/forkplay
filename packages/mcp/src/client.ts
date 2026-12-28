@@ -377,6 +377,67 @@ export function inferMimeType(filePath: string): string {
   return "application/octet-stream";
 }
 
+const UPLOAD_SECRET_FILENAME_PATTERNS: RegExp[] = [
+  /^\.env(?:$|\.)/i,
+  /\.env$/i,
+  /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ovpn|secret)$/i,
+  /^(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|known_hosts)(?:\.|$)/i,
+  /^(?:credentials|secrets|service-account)(?:\.|$)/i,
+  /^\.(?:npmrc|pypirc|netrc|htpasswd|git-credentials|bash_history|zsh_history)$/i,
+  /^(?:shadow|passwd|htpasswd)$/i,
+];
+
+const UPLOAD_PURPOSE_ALLOWED_EXTENSIONS: Record<UploadPurpose, readonly string[]> = {
+  BUILD_BINARY: [".zip", ".tar.gz", ".tgz", ".exe", ".bin", ".appimage", ".dmg", ".pck", ".wasm"],
+  SANDBOX_BUNDLE: [".zip"],
+  COVER_IMAGE: [".png", ".jpg", ".jpeg", ".webp", ".gif"],
+  MEDIA_SCREENSHOT: [".png", ".jpg", ".jpeg", ".webp", ".gif"],
+  MEDIA_VIDEO: [".mp4", ".webm"],
+  SOURCE_ARCHIVE: [".zip", ".tar.gz", ".tgz", ".tar"],
+};
+
+function assertSafeUploadFileTarget(
+  rawFilePath: string,
+  safePath: string,
+  workspaceRoot: string,
+  purpose: UploadPurpose,
+): void {
+  const resolvedRoot = path.resolve(workspaceRoot);
+  const rawRel = path.relative(resolvedRoot, path.resolve(resolvedRoot, rawFilePath));
+  const realRel = path.relative(resolvedRoot, safePath);
+
+  for (const rel of [rawRel, realRel]) {
+    const segments = rel.split(/[\\/]+/).filter(Boolean);
+    for (const seg of segments) {
+      if (seg.startsWith(".")) {
+        throw new Error(
+          `Access denied: hidden files and dotfiles ("${seg}") cannot be uploaded via scan_upload_file.`,
+        );
+      }
+      if (UPLOAD_SECRET_FILENAME_PATTERNS.some((pattern) => pattern.test(seg))) {
+        throw new Error(
+          `Access denied: sensitive credential or key file ("${seg}") cannot be uploaded via scan_upload_file.`,
+        );
+      }
+    }
+  }
+
+  const baseNameLower = path.basename(safePath).toLowerCase();
+  if (UPLOAD_SECRET_FILENAME_PATTERNS.some((pattern) => pattern.test(baseNameLower))) {
+    throw new Error(
+      `Access denied: sensitive credential or key file ("${path.basename(safePath)}") cannot be uploaded via scan_upload_file.`,
+    );
+  }
+
+  const allowedExts = UPLOAD_PURPOSE_ALLOWED_EXTENSIONS[purpose];
+  const extMatch = allowedExts.some((ext) => baseNameLower.endsWith(ext));
+  if (!extMatch) {
+    throw new Error(
+      `Access denied: file extension for "${path.basename(safePath)}" is not allowed for upload purpose "${purpose}" (allowed: ${allowedExts.join(", ")}).`,
+    );
+  }
+}
+
 export interface ResolveSafeWorkspacePathOptions {
   expectedType?: "file" | "dir" | "any";
   maxBytes?: number;
@@ -1096,14 +1157,12 @@ export class ForkPlayApiClient {
       params.maxBytes !== undefined
         ? Math.max(1, Math.min(params.maxBytes, MAX_UPLOAD_BYTES))
         : MAX_UPLOAD_BYTES;
-    const safePath = await resolveSafeWorkspacePath(
-      params.filePath,
-      params.workspaceRoot ?? process.cwd(),
-      {
-        expectedType: "file",
-        maxBytes: effectiveMaxBytes,
-      },
-    );
+    const workspaceRoot = params.workspaceRoot ?? process.cwd();
+    const safePath = await resolveSafeWorkspacePath(params.filePath, workspaceRoot, {
+      expectedType: "file",
+      maxBytes: effectiveMaxBytes,
+    });
+    assertSafeUploadFileTarget(params.filePath, safePath, workspaceRoot, params.purpose);
     const bytes = await readFileBounded(safePath, effectiveMaxBytes);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const filename = path.basename(safePath);

@@ -385,12 +385,12 @@ describe("Wave 1 Milestone M1.3 Security Regression Suite (CRIT-03..07, CRIT-10)
   it("CRIT-04: confirmCryptoTransfer ignores body.externalOrderId/txHash, validates Wallet Pay fields, and records custodial liability", async () => {
     const alice = await devLogin("nora-reef");
     const bob = await devLogin("sol-whale");
-    const [coral] = await db
+    const [whale] = await db
       .select()
       .from(projects)
-      .where(eq(projects.slug, "coral-drift"))
+      .where(eq(projects.slug, "whale-slam"))
       .limit(1);
-    expect(coral).toBeTruthy();
+    expect(whale).toBeTruthy();
 
     const orderA = `wpay_ord_a_${randomUUID().slice(0, 8)}`;
     const orderB = `wpay_ord_b_${randomUUID().slice(0, 8)}`;
@@ -399,7 +399,7 @@ describe("Wave 1 Milestone M1.3 Security Regression Suite (CRIT-03..07, CRIT-10)
       .values({
         senderId: alice.user.id,
         recipientUserId: bob.user.id,
-        projectId: coral!.id,
+        projectId: whale!.id,
         rail: "TELEGRAM_WALLET_PAY",
         asset: "USDT",
         amount: "20.000000",
@@ -413,7 +413,7 @@ describe("Wave 1 Milestone M1.3 Security Regression Suite (CRIT-03..07, CRIT-10)
       .values({
         senderId: alice.user.id,
         recipientUserId: bob.user.id,
-        projectId: coral!.id,
+        projectId: whale!.id,
         rail: "TELEGRAM_WALLET_PAY",
         asset: "USDT",
         amount: "50.000000",
@@ -809,6 +809,7 @@ describe("Wave 1 Milestone M1.3 Security Regression Suite (CRIT-03..07, CRIT-10)
       const longBody = Buffer.from(
         JSON.stringify({
           name: "new_donation",
+          created_at: new Date().toISOString(),
           payload: { external_id: longExtId, amount: 500, currency: "usd" },
         }),
         "utf8",
@@ -835,6 +836,7 @@ describe("Wave 1 Milestone M1.3 Security Regression Suite (CRIT-03..07, CRIT-10)
       const mismatchBody = Buffer.from(
         JSON.stringify({
           name: "new_donation",
+          created_at: new Date().toISOString(),
           payload: {
             external_id: subSess.externalPaymentId,
             amount: 500,
@@ -878,6 +880,7 @@ describe("Wave 1 Milestone M1.3 Security Regression Suite (CRIT-03..07, CRIT-10)
       const renewBody = Buffer.from(
         JSON.stringify({
           name: "renewed_subscription",
+          created_at: new Date().toISOString(),
           payload: {
             subscription_id: extSubId,
             period_id: "period_2",

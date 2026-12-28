@@ -430,23 +430,6 @@ function ProjectHubInner() {
           (detail.project.onChainProjectId as `0x${string}` | null) ||
           computeOnChainProjectId(detail.project.slug);
 
-        const currentAllowance = (await publicClient.readContract({
-          address: contracts.mockUsdc,
-          abi: mockUsdcAbi,
-          functionName: "allowance",
-          args: [walletAddress, contracts.patronageVault],
-        })) as bigint;
-
-        if (currentAllowance < amountUnits) {
-          const approveHash = await writeContractAsync({
-            address: contracts.mockUsdc,
-            abi: mockUsdcAbi,
-            functionName: "approve",
-            args: [contracts.patronageVault, amountUnits],
-          });
-          await publicClient.waitForTransactionReceipt({ hash: approveHash });
-        }
-
         const curatorAddr = (selectedCuratorEntry?.curator?.walletAddress ||
           ZERO_ADDRESS) as `0x${string}`;
         const curatorBps = selectedCuratorEntry?.curator?.walletAddress
@@ -455,18 +438,44 @@ function ProjectHubInner() {
 
         let txHash: `0x${string}`;
         if (checkoutMode === "subscribe" && selectedTier) {
-          const durationSec = BigInt(selectedTier.billingPeriodDays * 86400);
+          const { quote } = await api.createSubscriptionQuote(slug, {
+            tierId: selectedTier.id,
+          });
+          const minAmountUnits = BigInt(quote.minAmount);
+          const payUnits = amountUnits > minAmountUnits ? amountUnits : minAmountUnits;
+
+          const currentAllowance = (await publicClient.readContract({
+            address: contracts.mockUsdc,
+            abi: mockUsdcAbi,
+            functionName: "allowance",
+            args: [walletAddress, contracts.patronageVault],
+          })) as bigint;
+
+          if (currentAllowance < payUnits) {
+            const approveHash = await writeContractAsync({
+              address: contracts.mockUsdc,
+              abi: mockUsdcAbi,
+              functionName: "approve",
+              args: [contracts.patronageVault, payUnits],
+            });
+            await publicClient.waitForTransactionReceipt({ hash: approveHash });
+          }
+
           txHash = await writeContractAsync({
             address: contracts.patronageVault,
             abi: patronageVaultAbi,
-            functionName: "subscribe",
+            functionName: "subscribeWithSig",
             args: [
-              onChainId,
-              BigInt(Math.max(1, selectedTier.sortOrder + 1)),
-              amountUnits,
-              durationSec,
+              quote.projectId,
+              BigInt(quote.tierId),
+              payUnits,
+              minAmountUnits,
+              BigInt(quote.durationSeconds),
               curatorAddr,
               curatorBps,
+              BigInt(quote.sigExpiry),
+              BigInt(quote.nonce),
+              quote.signature,
             ],
           });
           await publicClient.waitForTransactionReceipt({ hash: txHash });
@@ -478,6 +487,23 @@ function ProjectHubInner() {
           });
           setFeedback(`Subscribed to ${selectedTier.name} on-chain!`);
         } else {
+          const currentAllowance = (await publicClient.readContract({
+            address: contracts.mockUsdc,
+            abi: mockUsdcAbi,
+            functionName: "allowance",
+            args: [walletAddress, contracts.patronageVault],
+          })) as bigint;
+
+          if (currentAllowance < amountUnits) {
+            const approveHash = await writeContractAsync({
+              address: contracts.mockUsdc,
+              abi: mockUsdcAbi,
+              functionName: "approve",
+              args: [contracts.patronageVault, amountUnits],
+            });
+            await publicClient.waitForTransactionReceipt({ hash: approveHash });
+          }
+
           txHash = await writeContractAsync({
             address: contracts.patronageVault,
             abi: patronageVaultAbi,
@@ -507,9 +533,37 @@ function ProjectHubInner() {
         });
 
         if (paymentRail === "TELEGRAM_TRIBUTE" && !features.devAuthEnabled) {
-          window.open(session.checkoutUrl, "_blank", "noopener,noreferrer");
+          const safeUrl = toSafeHref(session.checkoutUrl);
+          if (!safeUrl) {
+            throw new Error("Invalid Telegram Tribute checkout URL");
+          }
+          window.open(safeUrl, "_blank", "noopener,noreferrer");
           setFeedback("Opened Telegram @tribute. Subscription activates after confirmation.");
           setCheckoutOpen(false);
+          return;
+        }
+
+        if (paymentRail === "FIAT_ADAPTER" && !features.devAuthEnabled) {
+          const safeUrl = toSafeHref(session.checkoutUrl);
+          if (!safeUrl) {
+            throw new Error("Invalid Stripe checkout URL");
+          }
+          try {
+            window.sessionStorage.setItem(
+              `forkplay_checkout_${session.externalPaymentId}`,
+              JSON.stringify({
+                slug,
+                kind: checkoutMode === "subscribe" ? "SUBSCRIPTION" : "DONATION",
+                ...(checkoutMode === "subscribe" && selectedTier
+                  ? { tierId: selectedTier.id }
+                  : { amountUsdc: activeAmountUsdc }),
+                ...(selectedCuratorEntry ? { curatorRefId: selectedCuratorEntry.curatorId } : {}),
+              }),
+            );
+          } catch {
+            // Ignore storage errors
+          }
+          window.location.assign(safeUrl);
           return;
         }
 
@@ -1246,7 +1300,7 @@ setInterval(() => {
           ) : null}
 
           {/* Patronage Tiers */}
-          <section className="hw-plate p-5">
+          <section id="tiers" className="hw-plate p-5">
             <div className="flex items-center justify-between gap-3">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
                 <Users className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
@@ -1377,7 +1431,14 @@ setInterval(() => {
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[#181a1d]">
                   <a
-                    href={toSafeHref(unlockedAsset.url) ?? "#"}
+                    href={
+                      toSafeHref(
+                        unlockedAsset.url.startsWith("/api/uploads/files/") &&
+                          unlockedAsset.accessToken
+                          ? `${unlockedAsset.url}${unlockedAsset.url.includes("?") ? "&" : "?"}token=${encodeURIComponent(unlockedAsset.accessToken)}`
+                          : unlockedAsset.url,
+                      ) ?? "#"
+                    }
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 break-all font-bold text-[#0b5e7a] underline"

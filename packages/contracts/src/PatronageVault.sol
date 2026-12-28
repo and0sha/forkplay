@@ -42,12 +42,16 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
     mapping(bytes32 => mapping(address => uint64)) public subscriptionExpiry;
     mapping(bytes32 => mapping(address => uint256)) public subscriptionTier;
+    mapping(bytes32 => mapping(address => uint256)) public subscriptionLastAmount;
+    mapping(bytes32 => mapping(address => uint64)) public subscriptionLastDuration;
     mapping(bytes32 => uint256) public totalFundedUsdc;
     mapping(bytes32 => mapping(uint256 => TierConfig)) public tierConfigs;
+    mapping(bytes32 => mapping(uint256 => bool)) public tierDeactivated;
     mapping(uint256 => bool) public usedQuoteNonces;
 
     error ZeroAddress();
     error ZeroAmount();
+    error InvalidTierId();
     error InvalidDuration();
     error AmountBelowMinimum(uint256 amount, uint256 minimum);
     error TierInactive();
@@ -122,6 +126,7 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     function setTierConfig(bytes32 projectId, uint256 tierId, uint256 minAmount, uint64 durationSeconds, bool active)
         external
     {
+        if (tierId == 0) revert InvalidTierId();
         (address payout,,,,,, bool registered) = splitDag.nodes(projectId);
         if (
             msg.sender != owner() && !splitDag.authorizedRegistrars(msg.sender) && (!registered || msg.sender != payout)
@@ -140,6 +145,7 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             revert InvalidDuration();
         }
 
+        tierDeactivated[projectId][tierId] = !active;
         tierConfigs[projectId][tierId] =
             TierConfig({minAmount: minAmount, durationSeconds: durationSeconds, active: active});
         emit TierConfigUpdated(projectId, tierId, minAmount, durationSeconds, active);
@@ -172,6 +178,7 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         address curator,
         uint16 curatorBps
     ) external nonReentrant whenNotPaused {
+        if (tierId == 0) revert InvalidTierId();
         if (amount == 0) revert ZeroAmount();
         if (durationSeconds == 0 || durationSeconds > MAX_BILLING_PERIOD) {
             revert InvalidDuration();
@@ -181,17 +188,15 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         }
 
         TierConfig storage cfg = tierConfigs[projectId][tierId];
-        if (cfg.minAmount > 0 || cfg.active) {
-            if (!cfg.active) revert TierInactive();
-            if (amount < cfg.minAmount) revert AmountBelowMinimum(amount, cfg.minAmount);
-            if (durationSeconds != cfg.durationSeconds) {
-                revert TierDurationMismatch(durationSeconds, cfg.durationSeconds);
-            }
+        if (!cfg.active) revert TierInactive();
+        if (amount < cfg.minAmount) revert AmountBelowMinimum(amount, cfg.minAmount);
+        if (durationSeconds != cfg.durationSeconds) {
+            revert TierDurationMismatch(durationSeconds, cfg.durationSeconds);
         }
 
         if (curator == msg.sender) revert SelfReferralNotAllowed();
 
-        _executeSubscribe(projectId, tierId, amount, durationSeconds, curator, curatorBps);
+        _executeSubscribe(projectId, tierId, amount, cfg.minAmount, durationSeconds, curator, curatorBps);
     }
 
     function subscribeWithSig(
@@ -206,6 +211,7 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         uint256 nonce,
         bytes calldata quoteSignature
     ) external nonReentrant whenNotPaused {
+        if (tierId == 0) revert InvalidTierId();
         if (amount == 0) revert ZeroAmount();
         if (durationSeconds == 0 || durationSeconds > MAX_BILLING_PERIOD) {
             revert InvalidDuration();
@@ -228,17 +234,19 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         usedQuoteNonces[nonce] = true;
 
         TierConfig storage cfg = tierConfigs[projectId][tierId];
-        if (cfg.minAmount > 0 || cfg.active) {
-            if (!cfg.active) revert TierInactive();
+        if (tierDeactivated[projectId][tierId] || (cfg.minAmount > 0 && !cfg.active)) {
+            revert TierInactive();
+        }
+        if (cfg.active) {
             if (amount < cfg.minAmount) revert AmountBelowMinimum(amount, cfg.minAmount);
-            if (durationSeconds != cfg.durationSeconds) {
+            if (durationSeconds > cfg.durationSeconds) {
                 revert TierDurationMismatch(durationSeconds, cfg.durationSeconds);
             }
         }
 
         if (curator == msg.sender) revert SelfReferralNotAllowed();
 
-        _executeSubscribe(projectId, tierId, amount, durationSeconds, curator, curatorBps);
+        _executeSubscribe(projectId, tierId, amount, minAmount, durationSeconds, curator, curatorBps);
     }
 
     function domainSeparator() external view returns (bytes32) {
@@ -249,6 +257,7 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         bytes32 projectId,
         uint256 tierId,
         uint256 amount,
+        uint256 unitPrice,
         uint64 durationSeconds,
         address curator,
         uint16 curatorBps
@@ -260,11 +269,44 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         uint256 net = amount - fee;
 
         uint64 currentExpiry = subscriptionExpiry[projectId][msg.sender];
-        uint64 base = currentExpiry > block.timestamp ? currentExpiry : uint64(block.timestamp);
+        uint256 currentTier = subscriptionTier[projectId][msg.sender];
+        uint64 nowTs = uint64(block.timestamp);
+        uint64 base;
+
+        if (currentExpiry <= nowTs || currentTier == 0) {
+            base = nowTs;
+        } else if (currentTier == tierId) {
+            base = currentExpiry;
+        } else {
+            uint64 remaining = currentExpiry - nowTs;
+            uint256 prevAmount = subscriptionLastAmount[projectId][msg.sender];
+            uint64 prevDuration = subscriptionLastDuration[projectId][msg.sender];
+            uint64 converted = 0;
+            if (prevAmount > 0 && prevDuration > 0 && unitPrice > 0) {
+                uint256 rawConverted = (uint256(remaining) * prevAmount * uint256(durationSeconds))
+                    / (uint256(prevDuration) * unitPrice);
+                if (rawConverted > uint256(remaining)) {
+                    rawConverted = uint256(remaining);
+                }
+                converted = uint64(rawConverted);
+            }
+            uint64 maxCarry = MAX_DURATION_SECONDS - durationSeconds;
+            if (converted > maxCarry) {
+                converted = maxCarry;
+            }
+            base = nowTs + converted;
+        }
+
+        uint64 maxExpiry = nowTs + MAX_DURATION_SECONDS;
         uint64 newExpiry = base + durationSeconds;
+        if (newExpiry > maxExpiry) {
+            newExpiry = maxExpiry;
+        }
 
         subscriptionExpiry[projectId][msg.sender] = newExpiry;
         subscriptionTier[projectId][msg.sender] = tierId;
+        subscriptionLastAmount[projectId][msg.sender] = unitPrice;
+        subscriptionLastDuration[projectId][msg.sender] = durationSeconds;
         totalFundedUsdc[projectId] += amount;
 
         if (fee > 0) {

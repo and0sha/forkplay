@@ -364,7 +364,10 @@ export const projectTiers = pgTable(
     isActive: boolean("is_active").default(true).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index("project_tiers_project_idx").on(table.projectId)],
+  (table) => [
+    index("project_tiers_project_idx").on(table.projectId),
+    uniqueIndex("project_tiers_project_sort_order_unique_idx").on(table.projectId, table.sortOrder),
+  ],
 );
 
 // 5. donations
@@ -905,7 +908,12 @@ export const disputes = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),
   },
-  (table) => [index("disputes_project_status_idx").on(table.projectId, table.status)],
+  (table) => [
+    index("disputes_project_status_idx").on(table.projectId, table.status),
+    uniqueIndex("disputes_open_project_reporter_unique_idx")
+      .on(table.projectId, table.reporterId)
+      .where(sql`${table.status} = 'OPEN'`),
+  ],
 );
 
 // 26. project_vouches
@@ -1169,6 +1177,10 @@ export const checkoutSessions = pgTable(
     checkoutUrl: text("checkout_url").notNull(),
     status: checkoutSessionStatusEnum("status").default("PENDING").notNull(),
     refunded: boolean("refunded").default(false).notNull(),
+    metadataJson: jsonb("metadata_json")
+      .$type<Record<string, unknown>>()
+      .default(sql`'{}'::jsonb`)
+      .notNull(),
     consumedAt: timestamp("consumed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
@@ -1613,6 +1625,7 @@ export const pendingSplitAttachments = pgTable(
     scheduleTxHash: varchar("schedule_tx_hash", { length: 128 }),
     executeTxHash: varchar("execute_tx_hash", { length: 128 }),
     status: varchar("status", { length: 32 }).default("SCHEDULED").notNull(),
+    attempts: integer("attempts").default(0).notNull(),
     lastError: text("last_error"),
     executedAt: timestamp("executed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),

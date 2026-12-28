@@ -5,6 +5,7 @@ import {
   db,
   patronAccessRequests,
   projects,
+  projectTiers,
   releaseAssets,
   subscriptions,
   users,
@@ -174,15 +175,17 @@ export async function revokeExpiredSubscriptions(): Promise<number> {
     if (stillActive) continue;
 
     let ghRemoved = true;
-    try {
-      const res = await octokit.removeCollaborator(
-        project.githubOwner,
-        project.githubRepo,
-        req.githubUsername,
-      );
-      ghRemoved = res.ok;
-    } catch {
-      ghRemoved = false;
+    if (project.githubRepoVerified && project.discoveryStatus === "PUBLIC") {
+      try {
+        const res = await octokit.removeCollaborator(
+          project.githubOwner,
+          project.githubRepo,
+          req.githubUsername,
+        );
+        ghRemoved = res.ok;
+      } catch {
+        ghRemoved = false;
+      }
     }
 
     if (ghRemoved) {
@@ -196,20 +199,55 @@ export async function revokeExpiredSubscriptions(): Promise<number> {
     }
   }
 
-  // Also revoke direct GitHub collaborators for expired users without an access request row
+  // Also revoke direct GitHub collaborators for expired users who lost a grantsPrivateBranch tier
+  const expiredTierIds = Array.from(new Set(expiredRows.map((r) => r.tierId)));
+  const privateBranchTierIds = new Set<string>();
+  if (expiredTierIds.length > 0) {
+    const tierRows = await db
+      .select({ id: projectTiers.id, grantsPrivateBranch: projectTiers.grantsPrivateBranch })
+      .from(projectTiers)
+      .where(inArray(projectTiers.id, expiredTierIds));
+    for (const t of tierRows) {
+      if (t.grantsPrivateBranch) {
+        privateBranchTierIds.add(t.id);
+      }
+    }
+  }
+
   for (const projectId of touchedProjectIds) {
     const [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
-    if (!project) continue;
+    if (!project || !project.githubRepoVerified || project.discoveryStatus !== "PUBLIC") {
+      continue;
+    }
 
-    const remainingActive = await db
+    const remainingActiveWithPrivateBranch = await db
       .select({ subscriberId: subscriptions.subscriberId })
       .from(subscriptions)
-      .where(and(eq(subscriptions.projectId, projectId), eq(subscriptions.status, "ACTIVE")));
-    const uniqueActiveSet = new Set(remainingActive.map((r) => r.subscriberId));
+      .innerJoin(projectTiers, eq(subscriptions.tierId, projectTiers.id))
+      .where(
+        and(
+          eq(subscriptions.projectId, projectId),
+          eq(subscriptions.status, "ACTIVE"),
+          eq(projectTiers.grantsPrivateBranch, true),
+        ),
+      );
+    const activePrivateBranchSet = new Set(
+      remainingActiveWithPrivateBranch.map((r) => r.subscriberId),
+    );
 
-    const expiredSubscribers = expiredRows
-      .filter((r) => r.projectId === projectId && !uniqueActiveSet.has(r.subscriberId))
-      .map((r) => r.subscriberId);
+    const expiredSubscribers = Array.from(
+      new Set(
+        expiredRows
+          .filter(
+            (r) =>
+              r.projectId === projectId &&
+              r.subscriberId !== project.creatorId &&
+              privateBranchTierIds.has(r.tierId) &&
+              !activePrivateBranchSet.has(r.subscriberId),
+          )
+          .map((r) => r.subscriberId),
+      ),
+    );
 
     if (expiredSubscribers.length > 0) {
       const expiredUsers = await db

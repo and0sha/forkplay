@@ -58,8 +58,11 @@ import {
 import { optionalAuth, requireAuth, toUserSummary } from "../services/auth/session.js";
 import {
   contractAddresses,
+  isRpcAvailable,
+  publicClient,
   readOnChainListingBond,
   recordIndexedEventTx,
+  signPatronageTierQuote,
   signProjectRegistration,
   verifyTxEvent,
 } from "../services/blockchain/client.js";
@@ -73,6 +76,7 @@ import { evaluateProjectUnlocks } from "../services/unlocks.js";
 import { AppError } from "../utils/errors.js";
 import {
   assertProjectVisibleToCaller,
+  computeSubscriptionExpiryMs,
   getFlattenedSplitsForProject,
   getProjectBySlugOrThrow,
   getProjectPayoutAddress,
@@ -195,25 +199,69 @@ async function verifyGithubRepoAdminAccess(
   owner: string,
   repo: string,
   userOauthToken: string,
+  expectedGithubId?: string | null,
 ): Promise<{ isAdmin: boolean; repoId: string | null }> {
   const staticFn = (
     OctokitClient as unknown as {
-      verifyUserRepoAdmin?: (o: string, r: string, t: string) => Promise<boolean>;
+      verifyUserRepoAdmin?: (
+        o: string,
+        r: string,
+        t: string,
+        override?: unknown,
+        expectedGithubId?: string | null,
+      ) => Promise<boolean>;
     }
   ).verifyUserRepoAdmin;
   if (typeof staticFn === "function") {
-    const isAdmin = await staticFn(owner, repo, userOauthToken);
+    const isAdmin = await staticFn(
+      owner,
+      repo,
+      userOauthToken,
+      undefined,
+      expectedGithubId ?? undefined,
+    );
     return { isAdmin, repoId: null };
   }
   const client = new OctokitClient({ token: userOauthToken });
   const instFn = (
     client as unknown as {
-      verifyUserRepoAdmin?: (o: string, r: string, t?: string) => Promise<boolean>;
+      verifyUserRepoAdmin?: (
+        o: string,
+        r: string,
+        t?: string,
+        override?: unknown,
+        expectedGithubId?: string | null,
+      ) => Promise<boolean>;
     }
   ).verifyUserRepoAdmin;
   if (typeof instFn === "function") {
-    const isAdmin = await instFn.call(client, owner, repo, userOauthToken);
-    return { isAdmin, repoId: null };
+    const isAdmin = await instFn.call(
+      client,
+      owner,
+      repo,
+      userOauthToken,
+      undefined,
+      expectedGithubId ?? undefined,
+    );
+    const repoId = isAdmin ? await client.getRepoNumericId(owner, repo).catch(() => null) : null;
+    return { isAdmin, repoId };
+  }
+  if (expectedGithubId) {
+    const userRes = await fetch("https://api.github.com/user", {
+      headers: {
+        authorization: `Bearer ${userOauthToken}`,
+        accept: "application/vnd.github+json",
+        "user-agent": "ForkPlay-API",
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!userRes.ok) {
+      return { isAdmin: false, repoId: null };
+    }
+    const authUser = (await userRes.json()) as { id?: number | string };
+    if (authUser.id === undefined || String(authUser.id) !== String(expectedGithubId)) {
+      return { isAdmin: false, repoId: null };
+    }
   }
   const res = await fetch(
     `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
@@ -234,7 +282,7 @@ async function verifyGithubRepoAdminAccess(
     permissions?: { admin?: boolean; maintain?: boolean };
   };
   return {
-    isAdmin: Boolean(data.permissions?.admin || data.permissions?.maintain),
+    isAdmin: data.permissions?.admin === true,
     repoId: data.id ? String(data.id) : null,
   };
 }
@@ -592,6 +640,9 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         contractAddress: contractAddresses.revenueSplitDag,
         abi: revenueSplitDagAbi,
         expectedEventName: "ProjectRegistered",
+        predicate: (args) =>
+          typeof args.projectId === "string" &&
+          args.projectId.toLowerCase() === onChainProjectId.toLowerCase(),
       });
     }
 
@@ -882,11 +933,19 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     let parentProject: { id: string; slug: string; title: string } | null = null;
     if (parentEdge) {
       const [p] = await db
-        .select({ id: projects.id, slug: projects.slug, title: projects.title })
+        .select({
+          id: projects.id,
+          slug: projects.slug,
+          title: projects.title,
+          discoveryStatus: projects.discoveryStatus,
+          creatorId: projects.creatorId,
+        })
         .from(projects)
         .where(eq(projects.id, parentEdge.parentProjectId))
         .limit(1);
-      parentProject = p ?? null;
+      if (p && isProjectVisibleToCaller(p, caller)) {
+        parentProject = { id: p.id, slug: p.slug, title: p.title };
+      }
     }
 
     const childEdges = await db
@@ -1014,6 +1073,55 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const body = UpdateProjectRequestSchema.parse(request.body);
 
     if (body.defaultMinUpstreamBps !== undefined) {
+      if (body.defaultMinUpstreamBps !== project.defaultMinUpstreamBps) {
+        const [existingSplitCfg] = await db
+          .select({
+            id: splitConfigs.id,
+            txHash: splitConfigs.txHash,
+            syncedAt: splitConfigs.syncedAt,
+          })
+          .from(splitConfigs)
+          .where(eq(splitConfigs.projectId, project.id))
+          .limit(1);
+
+        const [existingChildEdge] = await db
+          .select({ id: forkEdges.id })
+          .from(forkEdges)
+          .where(eq(forkEdges.parentProjectId, project.id))
+          .limit(1);
+
+        let isRegisteredOnChain = false;
+        if (project.onChainProjectId && (await isRpcAvailable()).ok) {
+          try {
+            const nodeTuple = (await publicClient.readContract({
+              address: contractAddresses.revenueSplitDag,
+              abi: revenueSplitDagAbi,
+              functionName: "nodes",
+              args: [project.onChainProjectId as `0x${string}`],
+            })) as readonly unknown[] | { registered?: boolean };
+            isRegisteredOnChain = Array.isArray(nodeTuple)
+              ? Boolean(nodeTuple[6])
+              : Boolean((nodeTuple as { registered?: boolean }).registered);
+          } catch {
+            isRegisteredOnChain = false;
+          }
+        }
+
+        if (
+          project.discoveryStatus !== "DRAFT" ||
+          Boolean(existingSplitCfg?.txHash) ||
+          Boolean(existingSplitCfg?.syncedAt) ||
+          Boolean(existingChildEdge) ||
+          isRegisteredOnChain
+        ) {
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            "defaultMinUpstreamBps cannot be modified after splits are synced, children fork this project, or the project is registered on-chain",
+          );
+        }
+      }
+
       if (body.defaultMinUpstreamBps < project.defaultMinUpstreamBps) {
         throw new AppError(
           400,
@@ -1126,16 +1234,19 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
+    const expectedGithubId =
+      user.githubId && /^\d+$/.test(user.githubId) ? user.githubId : undefined;
     const { isAdmin, repoId } = await verifyGithubRepoAdminAccess(
       project.githubOwner,
       project.githubRepo,
       userOauthToken,
+      expectedGithubId,
     );
     if (!isAdmin) {
       throw new AppError(
         403,
         ApiErrorCode.FORBIDDEN,
-        `Provided GitHub OAuth token lacks admin/maintain permissions on ${project.githubOwner}/${project.githubRepo}`,
+        `Provided GitHub OAuth token lacks admin permissions on ${project.githubOwner}/${project.githubRepo}`,
       );
     }
 
@@ -1167,6 +1278,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       contractAddress: contractAddresses.listingAndCurationStake,
       abi: listingAndCurationStakeAbi,
       expectedEventName: "ListingBondPosted",
+      predicate: (args) =>
+        !project.onChainProjectId ||
+        (typeof args.projectId === "string" &&
+          args.projectId.toLowerCase() === project.onChainProjectId.toLowerCase()),
     });
 
     const eventProjectId =
@@ -1340,6 +1455,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           contractAddress: contractAddresses.listingAndCurationStake,
           abi: listingAndCurationStakeAbi,
           expectedEventName: "ListingBondPosted",
+          predicate: (args) =>
+            !project.onChainProjectId ||
+            (typeof args.projectId === "string" &&
+              args.projectId.toLowerCase() === project.onChainProjectId.toLowerCase()),
         });
       } catch (err) {
         if (err instanceof AppError && err.code === "CHAIN_TX_PENDING") {
@@ -1416,6 +1535,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           contractAddress: contractAddresses.revenueSplitDag,
           abi: revenueSplitDagAbi,
           expectedEventName: "ProjectRegistered",
+          predicate: (args) =>
+            !project.onChainProjectId ||
+            (typeof args.projectId === "string" &&
+              args.projectId.toLowerCase() === project.onChainProjectId.toLowerCase()),
         });
         const eventProjectId =
           typeof regEvt.args.projectId === "string" ? regEvt.args.projectId.toLowerCase() : null;
@@ -1474,11 +1597,11 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
               "ProjectRegistered parentId does not match parent project's onChainProjectId",
             );
           }
-          if (eventUpstreamBps < parentEdge.upstreamBps) {
+          if (eventUpstreamBps !== parentEdge.upstreamBps) {
             throw new AppError(
               400,
               ApiErrorCode.CHAIN_TX_INVALID,
-              "ProjectRegistered on-chain upstreamBps is lower than fork upstreamBps",
+              `ProjectRegistered on-chain upstreamBps (${eventUpstreamBps}) does not match fork upstreamBps (${parentEdge.upstreamBps})`,
             );
           }
         } else {
@@ -1608,47 +1731,154 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(403, ApiErrorCode.FORBIDDEN, "Only creator can manage tiers");
     }
 
+    const rawBody = (request.body ?? {}) as Record<string, unknown>;
+    const sortOrderProvided = rawBody.sortOrder !== undefined;
     const body = CreateTierRequestSchema.parse(request.body);
-    if (body.id) {
-      const [updated] = await db
-        .update(projectTiers)
-        .set({
-          name: body.name,
-          description: body.description,
-          priceUsdc: body.priceUsdc,
-          billingPeriodDays: body.billingPeriodDays,
-          voteWeight: body.voteWeight,
-          grantsPrivateBranch: body.grantsPrivateBranch,
-          grantsGatedBuilds: body.grantsGatedBuilds,
-          sortOrder: body.sortOrder,
-          isActive: body.isActive,
-        })
-        .where(and(eq(projectTiers.id, body.id), eq(projectTiers.projectId, project.id)))
-        .returning();
 
-      if (!updated) {
-        throw new AppError(404, ApiErrorCode.NOT_FOUND, "Tier not found for project");
+    const isPgUniqueViolation = (err: unknown): boolean => {
+      if (!err || typeof err !== "object") return false;
+      const e = err as { code?: string; cause?: { code?: string } };
+      return e.code === "23505" || e.cause?.code === "23505";
+    };
+
+    try {
+      if (body.id) {
+        const updated = await db.transaction(async (tx) => {
+          const [row] = await tx
+            .update(projectTiers)
+            .set({
+              name: body.name,
+              description: body.description,
+              priceUsdc: body.priceUsdc,
+              billingPeriodDays: body.billingPeriodDays,
+              voteWeight: body.voteWeight,
+              grantsPrivateBranch: body.grantsPrivateBranch,
+              grantsGatedBuilds: body.grantsGatedBuilds,
+              ...(sortOrderProvided ? { sortOrder: body.sortOrder } : {}),
+              isActive: body.isActive,
+            })
+            .where(and(eq(projectTiers.id, body.id!), eq(projectTiers.projectId, project.id)))
+            .returning();
+          return row;
+        });
+
+        if (!updated) {
+          throw new AppError(404, ApiErrorCode.NOT_FOUND, "Tier not found for project");
+        }
+        return { tier: updated };
       }
-      return { tier: updated };
+
+      const tier = await db.transaction(async (tx) => {
+        await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(eq(projects.id, project.id))
+          .for("update");
+
+        let assignedSortOrder = body.sortOrder;
+        if (!sortOrderProvided) {
+          const [maxRow] = await tx
+            .select({
+              maxOrder: sql<number | null>`MAX(${projectTiers.sortOrder})`,
+            })
+            .from(projectTiers)
+            .where(eq(projectTiers.projectId, project.id));
+          assignedSortOrder = Number(maxRow?.maxOrder ?? -1) + 1;
+        }
+
+        const [created] = await tx
+          .insert(projectTiers)
+          .values({
+            projectId: project.id,
+            name: body.name,
+            description: body.description,
+            priceUsdc: body.priceUsdc,
+            billingPeriodDays: body.billingPeriodDays,
+            voteWeight: body.voteWeight,
+            grantsPrivateBranch: body.grantsPrivateBranch,
+            grantsGatedBuilds: body.grantsGatedBuilds,
+            sortOrder: assignedSortOrder,
+            isActive: body.isActive,
+          })
+          .returning();
+        return created;
+      });
+
+      return reply.status(201).send({ tier });
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          `A tier with sortOrder=${body.sortOrder} already exists for this project`,
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/projects/:slug/subscription-quote", async (request) => {
+    const user = await requireAuth(request);
+    const { slug } = request.params as { slug: string };
+    const project = await getProjectBySlugOrThrow(slug);
+    assertProjectVisibleToCaller(project, user);
+
+    if (project.discoveryStatus !== "PUBLIC") {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        `Cannot sign subscription quote while project discoveryStatus is ${project.discoveryStatus}`,
+      );
     }
 
-    const [tier] = await db
-      .insert(projectTiers)
-      .values({
-        projectId: project.id,
-        name: body.name,
-        description: body.description,
-        priceUsdc: body.priceUsdc,
-        billingPeriodDays: body.billingPeriodDays,
-        voteWeight: body.voteWeight,
-        grantsPrivateBranch: body.grantsPrivateBranch,
-        grantsGatedBuilds: body.grantsGatedBuilds,
-        sortOrder: body.sortOrder,
-        isActive: body.isActive,
-      })
-      .returning();
+    if (!project.onChainProjectId) {
+      throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Project is missing onChainProjectId");
+    }
 
-    return reply.status(201).send({ tier });
+    const body = z
+      .object({
+        tierId: z.string().uuid(),
+        sigExpiry: z.coerce.bigint().optional(),
+        nonce: z.coerce.bigint().optional(),
+      })
+      .parse(request.body ?? {});
+
+    const [tier] = await db
+      .select()
+      .from(projectTiers)
+      .where(
+        and(
+          eq(projectTiers.id, body.tierId),
+          eq(projectTiers.projectId, project.id),
+          eq(projectTiers.isActive, true),
+        ),
+      )
+      .limit(1);
+
+    if (!tier) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, "Active subscription tier not found");
+    }
+
+    const quote = await signPatronageTierQuote({
+      projectId: project.onChainProjectId as `0x${string}`,
+      tierId: BigInt(tier.sortOrder + 1),
+      minAmount: parseUsdcToBaseUnits(tier.priceUsdc),
+      durationSeconds: BigInt(tier.billingPeriodDays * 24 * 60 * 60),
+      sigExpiry: body.sigExpiry,
+      nonce: body.nonce,
+    });
+
+    return {
+      quote,
+      tier: {
+        id: tier.id,
+        name: tier.name,
+        sortOrder: tier.sortOrder,
+        onChainTierId: tier.sortOrder + 1,
+        priceUsdc: tier.priceUsdc,
+        billingPeriodDays: tier.billingPeriodDays,
+      },
+    };
   });
 
   app.get("/api/projects/:slug/split-preview", async (request) => {
@@ -1707,6 +1937,18 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const project = await getProjectBySlugOrThrow(slug);
     const body = CheckoutSessionRequestSchema.parse(request.body);
 
+    if (
+      project.discoveryStatus === "FROZEN" ||
+      project.discoveryStatus === "BANNED" ||
+      project.discoveryStatus === "SUSPECTED_PARASITE"
+    ) {
+      throw new AppError(
+        403,
+        ApiErrorCode.PROJECT_FROZEN,
+        `Project "${slug}" is ${project.discoveryStatus} and cannot accept payments`,
+      );
+    }
+
     let buyerId = "anonymous";
     let caller: Awaited<ReturnType<typeof optionalAuth>> = null;
     let amountUsdc = body.amountUsdc ?? "0";
@@ -1716,6 +1958,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       const user = await requireAuth(request);
       caller = user;
       buyerId = user.id;
+      assertProjectVisibleToCaller(project, user);
 
       const [tier] = await db
         .select()
@@ -1733,11 +1976,33 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         throw new AppError(404, ApiErrorCode.NOT_FOUND, "Active subscription tier not found");
       }
 
+      if (project.discoveryStatus !== "PUBLIC") {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          `Project "${slug}" is ${project.discoveryStatus} and cannot accept subscriptions`,
+        );
+      }
+
       tierId = tier.id;
       amountUsdc = tier.priceUsdc;
     } else {
       caller = await optionalAuth(request);
+      if (
+        (project.discoveryStatus === "DRAFT" || project.discoveryStatus === "PENDING_BOND") &&
+        !isProjectVisibleToCaller(project, caller)
+      ) {
+        assertProjectVisibleToCaller(project, caller);
+      }
       buyerId = caller?.id ?? "anonymous";
+    }
+
+    if (body.provider === "FIAT_ADAPTER" && Number(amountUsdc) < 0.5) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Minimum FIAT_ADAPTER payment is 0.50 USDC",
+      );
     }
 
     const curator = await resolveCuratorForPayment(project.id, body.curatorRefId, caller);
@@ -1774,6 +2039,38 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     });
 
     return reply.status(201).send(session);
+  });
+
+  app.get("/api/checkout-sessions/:externalPaymentId", async (request) => {
+    const user = await requireAuth(request);
+    const { externalPaymentId } = request.params as { externalPaymentId: string };
+
+    const [row] = await db
+      .select({
+        session: checkoutSessions,
+        projectSlug: projects.slug,
+      })
+      .from(checkoutSessions)
+      .innerJoin(projects, eq(checkoutSessions.projectId, projects.id))
+      .where(eq(checkoutSessions.externalPaymentId, externalPaymentId))
+      .limit(1);
+
+    if (!row) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, "Checkout session not found");
+    }
+
+    if (row.session.buyerId !== user.id && !user.isModerator) {
+      throw new AppError(403, ApiErrorCode.FORBIDDEN, "Not authorized to inspect checkout session");
+    }
+
+    return {
+      externalPaymentId: row.session.externalPaymentId,
+      status: row.session.status,
+      kind: row.session.kind,
+      projectId: row.session.projectId,
+      projectSlug: row.projectSlug,
+      consumed: row.session.consumedAt !== null,
+    };
   });
 
   app.post("/api/dev/mock-stripe/complete", async (request) => {
@@ -1831,7 +2128,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
 
     const deliveryId = createHash("sha256").update(`stripe:${eventId}`).digest("hex");
 
-    return db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
       const inserted = await tx
         .insert(processedWebhookDeliveries)
         .values({
@@ -1872,6 +2169,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
+      if (sessionObj.payment_status === "unpaid") {
+        return { ok: true, ignored: true };
+      }
+
       if (sessionObj.payment_status !== "paid") {
         throw new AppError(
           402,
@@ -1902,13 +2203,357 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
+      if (existingSession.consumedAt !== null) {
+        await tx
+          .update(checkoutSessions)
+          .set({ status: "CONFIRMED", updatedAt: new Date() })
+          .where(eq(checkoutSessions.id, existingSession.id));
+        return { ok: true, completedSessionId: sessionObj.id, alreadyConsumed: true };
+      }
+
+      const now = new Date();
       await tx
         .update(checkoutSessions)
-        .set({ status: "CONFIRMED", updatedAt: new Date() })
+        .set({
+          status: "CONFIRMED",
+          consumedAt: now,
+          updatedAt: now,
+        })
         .where(eq(checkoutSessions.id, existingSession.id));
+
+      const [project] = await tx
+        .select()
+        .from(projects)
+        .where(eq(projects.id, existingSession.projectId))
+        .limit(1);
+
+      if (!project) {
+        return { ok: true, completedSessionId: sessionObj.id };
+      }
+
+      const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
+      const { splitConfig } = await getFlattenedSplitsForProject(project.id, payoutAddr);
+      let curator: Awaited<ReturnType<typeof resolveCuratorForPayment>> = null;
+      try {
+        curator = await resolveCuratorForPayment(
+          project.id,
+          existingSession.curatorRefId ?? undefined,
+          existingSession.buyerId !== "anonymous" ? { id: existingSession.buyerId } : null,
+        );
+      } catch {
+        curator = null;
+      }
+      const amountUsdc = existingSession.amountUsdc;
+
+      if (existingSession.kind === "SUBSCRIPTION" && existingSession.tierId) {
+        const [tier] = await tx
+          .select()
+          .from(projectTiers)
+          .where(
+            and(
+              eq(projectTiers.id, existingSession.tierId),
+              eq(projectTiers.projectId, project.id),
+            ),
+          )
+          .limit(1);
+        const [buyer] = await tx
+          .select()
+          .from(users)
+          .where(eq(users.id, existingSession.buyerId))
+          .limit(1);
+
+        if (tier && buyer) {
+          const [existingPayment] = await tx
+            .select({ id: subscriptionPayments.id })
+            .from(subscriptionPayments)
+            .where(eq(subscriptionPayments.externalPaymentId, existingSession.externalPaymentId))
+            .limit(1);
+
+          if (!existingPayment) {
+            const [existingActive] = await tx
+              .select()
+              .from(subscriptions)
+              .where(
+                and(
+                  eq(subscriptions.projectId, project.id),
+                  eq(subscriptions.subscriberId, buyer.id),
+                  eq(subscriptions.status, "ACTIVE"),
+                ),
+              )
+              .limit(1);
+
+            let oldTier: { priceUsdc: string; billingPeriodDays: number } | null = null;
+            if (existingActive && existingActive.tierId !== tier.id) {
+              const [foundOldTier] = await tx
+                .select({
+                  priceUsdc: projectTiers.priceUsdc,
+                  billingPeriodDays: projectTiers.billingPeriodDays,
+                })
+                .from(projectTiers)
+                .where(eq(projectTiers.id, existingActive.tierId))
+                .limit(1);
+              oldTier = foundOldTier ?? null;
+            }
+
+            const expiresAt = new Date(
+              computeSubscriptionExpiryMs({
+                nowMs: now.getTime(),
+                existing: existingActive
+                  ? {
+                      tierId: existingActive.tierId,
+                      expiresAt: existingActive.expiresAt,
+                      amountUsdc: existingActive.amountUsdc,
+                    }
+                  : null,
+                newTier: tier,
+                oldTier,
+              }),
+            );
+
+            let subRow: typeof subscriptions.$inferSelect | undefined;
+            if (existingActive) {
+              const [updated] = await tx
+                .update(subscriptions)
+                .set({
+                  tierId: tier.id,
+                  amountUsdc,
+                  paymentRail: "FIAT_ADAPTER",
+                  curatorRefId: curator?.curatorUserId ?? existingActive.curatorRefId,
+                  externalSubscriptionId: existingSession.externalPaymentId,
+                  expiresAt,
+                  updatedAt: now,
+                })
+                .where(eq(subscriptions.id, existingActive.id))
+                .returning();
+              subRow = updated;
+            } else {
+              const [insertedSub] = await tx
+                .insert(subscriptions)
+                .values({
+                  projectId: project.id,
+                  tierId: tier.id,
+                  subscriberId: buyer.id,
+                  subscriberWallet: buyer.walletAddress ?? null,
+                  paymentRail: "FIAT_ADAPTER",
+                  amountUsdc,
+                  curatorRefId: curator?.curatorUserId ?? null,
+                  externalSubscriptionId: existingSession.externalPaymentId,
+                  status: "ACTIVE",
+                  startedAt: now,
+                  expiresAt,
+                })
+                .returning();
+              subRow = insertedSub;
+            }
+
+            if (subRow) {
+              await tx.insert(subscriptionPayments).values({
+                subscriptionId: subRow.id,
+                projectId: project.id,
+                tierId: tier.id,
+                subscriberId: buyer.id,
+                paymentRail: "FIAT_ADAPTER",
+                amountUsdc,
+                curatorRefId: curator?.curatorUserId ?? null,
+                externalPaymentId: existingSession.externalPaymentId,
+              });
+
+              const activePatrons = await tx
+                .select({ subscriberId: subscriptions.subscriberId })
+                .from(subscriptions)
+                .where(
+                  and(
+                    eq(subscriptions.projectId, project.id),
+                    eq(subscriptions.status, "ACTIVE"),
+                    gt(subscriptions.expiresAt, now),
+                  ),
+                );
+              const uniquePatronsCount = new Set(activePatrons.map((p) => p.subscriberId)).size;
+
+              await tx
+                .update(projects)
+                .set({
+                  activePatronsCount: uniquePatronsCount,
+                  totalRaisedUsdc: sql`${projects.totalRaisedUsdc} + ${amountUsdc}::numeric`,
+                  updatedAt: now,
+                })
+                .where(eq(projects.id, project.id));
+
+              await recordSplitLedgerEntries(tx, {
+                paymentType: "SUBSCRIPTION",
+                paymentId: subRow.id,
+                projectId: project.id,
+                splitConfigId: splitConfig?.id ?? null,
+                fallbackRecipientAddress: payoutAddr,
+                amountUsdc,
+                paymentRail: "FIAT_ADAPTER",
+                curatorAddress: curator?.curatorWallet ?? null,
+                curatorUserId: curator?.curatorUserId ?? null,
+                curatorBps: curator?.curatorBps ?? 0,
+              });
+
+              await recalculateProjectDiscoveryScore(tx, project.id);
+
+              return {
+                ok: true,
+                completedSessionId: sessionObj.id,
+                activatedKind: "SUBSCRIPTION" as const,
+                project,
+                tier,
+                buyer,
+                amountUsdc,
+              };
+            }
+          }
+        }
+      } else if (existingSession.kind === "DONATION") {
+        const [existingDon] = await tx
+          .select({ id: donations.id })
+          .from(donations)
+          .where(eq(donations.externalPaymentId, existingSession.externalPaymentId))
+          .limit(1);
+
+        if (!existingDon) {
+          const donorUser =
+            existingSession.buyerId !== "anonymous"
+              ? (
+                  await tx
+                    .select({ id: users.id, walletAddress: users.walletAddress })
+                    .from(users)
+                    .where(eq(users.id, existingSession.buyerId))
+                    .limit(1)
+                )[0]
+              : undefined;
+
+          const [donation] = await tx
+            .insert(donations)
+            .values({
+              projectId: project.id,
+              donorId: donorUser?.id ?? null,
+              donorWallet: donorUser?.walletAddress?.toLowerCase() ?? null,
+              paymentRail: "FIAT_ADAPTER",
+              amountUsdc,
+              fiatCurrency: existingSession.fiatCurrency,
+              fiatAmountMinor: existingSession.fiatAmountMinor,
+              externalPaymentId: existingSession.externalPaymentId,
+              curatorRefId: curator?.curatorUserId ?? null,
+              status: "CONFIRMED",
+            })
+            .returning();
+
+          if (donation) {
+            await tx
+              .update(projects)
+              .set({
+                totalRaisedUsdc: sql`${projects.totalRaisedUsdc} + ${amountUsdc}::numeric`,
+                updatedAt: now,
+              })
+              .where(eq(projects.id, project.id));
+
+            await recordSplitLedgerEntries(tx, {
+              paymentType: "DONATION",
+              paymentId: donation.id,
+              projectId: project.id,
+              splitConfigId: splitConfig?.id ?? null,
+              fallbackRecipientAddress: payoutAddr,
+              amountUsdc,
+              paymentRail: "FIAT_ADAPTER",
+              curatorAddress: curator?.curatorWallet ?? null,
+              curatorUserId: curator?.curatorUserId ?? null,
+              curatorBps: curator?.curatorBps ?? 0,
+            });
+
+            return {
+              ok: true,
+              completedSessionId: sessionObj.id,
+              activatedKind: "DONATION" as const,
+              project,
+              donorUserId: donorUser?.id ?? null,
+              amountUsdc,
+            };
+          }
+        }
+      }
 
       return { ok: true, completedSessionId: sessionObj.id };
     });
+
+    if ("activatedKind" in result && result.activatedKind === "SUBSCRIPTION") {
+      await evaluateProjectUnlocks(result.project.id);
+      await recordServerInteractionBestEffort({
+        userId: result.buyer.id,
+        projectId: result.project.id,
+        eventType: "SUBSCRIBE",
+        context: { tierId: result.tier.id },
+      });
+      await dispatchNotification({
+        userId: result.project.creatorId,
+        projectId: result.project.id,
+        type: "SUBSCRIPTION_CREATED",
+        title: `New Patron on ${result.project.title}`,
+        body: `${result.buyer.displayName} subscribed to "${result.tier.name}" (${result.amountUsdc} USDC via FIAT_ADAPTER).`,
+        payloadJson: {
+          projectSlug: result.project.slug,
+          tierId: result.tier.id,
+          amountUsdc: result.amountUsdc,
+          paymentRail: "FIAT_ADAPTER",
+        },
+      });
+      if (
+        result.tier.grantsPrivateBranch &&
+        result.buyer.githubLogin &&
+        result.project.githubRepoVerified === true &&
+        result.project.discoveryStatus === "PUBLIC" &&
+        result.buyer.id !== result.project.creatorId
+      ) {
+        const now = new Date();
+        await db
+          .insert(patronAccessRequests)
+          .values({
+            projectId: result.project.id,
+            patronId: result.buyer.id,
+            githubUsername: result.buyer.githubLogin,
+            status: "APPROVED",
+            reviewedById: result.project.creatorId,
+          })
+          .onConflictDoUpdate({
+            target: [patronAccessRequests.projectId, patronAccessRequests.patronId],
+            set: {
+              githubUsername: result.buyer.githubLogin,
+              status: "APPROVED",
+              reviewedById: result.project.creatorId,
+              updatedAt: now,
+            },
+          });
+        try {
+          const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
+          await octokit.addCollaborator(
+            result.project.githubOwner,
+            result.project.githubRepo,
+            result.buyer.githubLogin,
+            "pull",
+          );
+        } catch {
+          // Best-effort collaborator grant
+        }
+      }
+      return { ok: true, completedSessionId: result.completedSessionId };
+    }
+
+    if ("activatedKind" in result && result.activatedKind === "DONATION") {
+      await evaluateProjectUnlocks(result.project.id);
+      if (result.donorUserId) {
+        await recordServerInteractionBestEffort({
+          userId: result.donorUserId,
+          projectId: result.project.id,
+          eventType: "DONATE",
+          context: { amountUsdc: result.amountUsdc },
+        });
+      }
+      return { ok: true, completedSessionId: result.completedSessionId };
+    }
+
+    return result;
   });
 
   app.post("/api/projects/:slug/subscribe", async (request, reply) => {
@@ -1916,10 +2561,28 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
     if (
+      project.discoveryStatus === "FROZEN" ||
+      project.discoveryStatus === "BANNED" ||
+      project.discoveryStatus === "SUSPECTED_PARASITE"
+    ) {
+      throw new AppError(
+        403,
+        ApiErrorCode.PROJECT_FROZEN,
+        `Project "${slug}" is ${project.discoveryStatus} and cannot accept subscriptions`,
+      );
+    }
+    if (
       (project.discoveryStatus === "DRAFT" || project.discoveryStatus === "PENDING_BOND") &&
       !isProjectVisibleToCaller(project, user)
     ) {
       assertProjectVisibleToCaller(project, user);
+    }
+    if (project.discoveryStatus !== "PUBLIC") {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        `Project "${slug}" is ${project.discoveryStatus} and cannot accept subscriptions`,
+      );
     }
     const body = SubscribeRequestSchema.parse(request.body);
 
@@ -1939,6 +2602,43 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Active subscription tier not found");
     }
 
+    if (body.paymentRail !== "USDC_ONCHAIN" && body.externalPaymentId) {
+      const [existingRedemption] = await db
+        .select()
+        .from(subscriptionPayments)
+        .where(
+          and(
+            eq(subscriptionPayments.externalPaymentId, body.externalPaymentId),
+            eq(subscriptionPayments.projectId, project.id),
+            eq(subscriptionPayments.subscriberId, user.id),
+          ),
+        )
+        .limit(1);
+      if (existingRedemption) {
+        const [existingSub] = await db
+          .select()
+          .from(subscriptions)
+          .where(eq(subscriptions.id, existingRedemption.subscriptionId))
+          .limit(1);
+        if (existingSub) {
+          const ledger = await db
+            .select()
+            .from(splitLedgerEntries)
+            .where(
+              and(
+                eq(splitLedgerEntries.paymentType, "SUBSCRIPTION"),
+                eq(splitLedgerEntries.paymentId, existingSub.id),
+              ),
+            );
+          return reply.status(200).send({
+            subscription: existingSub,
+            ledgerEntries: ledger,
+            duplicate: true,
+          });
+        }
+      }
+    }
+
     let curator: {
       curatorUserId: string | null;
       curatorWallet: string;
@@ -1948,7 +2648,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const { splitConfig } = await getFlattenedSplitsForProject(project.id, payoutAddr);
 
     let verifiedOnChain: Awaited<ReturnType<typeof verifyTxEvent>> | null = null;
-    const externalSubscriptionId: string | null = body.externalPaymentId ?? null;
+    let externalSubscriptionId: string | null = body.externalPaymentId ?? null;
     let amountUsdc = tier.priceUsdc;
 
     if (body.paymentRail === "USDC_ONCHAIN") {
@@ -1971,6 +2671,16 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         contractAddress: contractAddresses.patronageVault,
         abi: patronageVaultAbi,
         expectedEventName: "Subscribed",
+        predicate: (args) => {
+          const matchesProject =
+            !project.onChainProjectId ||
+            (typeof args.projectId === "string" &&
+              args.projectId.toLowerCase() === project.onChainProjectId.toLowerCase());
+          const matchesSubscriber =
+            typeof args.subscriber === "string" &&
+            args.subscriber.toLowerCase() === user.walletAddress!.toLowerCase();
+          return matchesProject && matchesSubscriber;
+        },
       });
       const eventProjectId =
         typeof verifiedOnChain.args.projectId === "string"
@@ -1995,6 +2705,22 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           403,
           ApiErrorCode.CHAIN_TX_INVALID,
           "Subscribed txHash payer does not match authenticated wallet address",
+        );
+      }
+      if (verifiedOnChain.args.tierId !== undefined) {
+        const expectedOnChainTierId = tier.sortOrder + 1;
+        if (Number(verifiedOnChain.args.tierId) !== expectedOnChainTierId) {
+          throw new AppError(
+            400,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            `Subscribed on-chain tierId (${String(verifiedOnChain.args.tierId)}) does not match requested tier (${expectedOnChainTierId})`,
+          );
+        }
+      } else if (env.NODE_ENV === "production") {
+        throw new AppError(
+          400,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "Subscribed event is missing tierId",
         );
       }
 
@@ -2074,10 +2800,20 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           check.reason ?? "Checkout session is not confirmed",
         );
       }
+      if (body.paymentRail === "TELEGRAM_TRIBUTE" && body.externalPaymentId) {
+        const [sessionMetaRow] = await db
+          .select({ metadataJson: checkoutSessions.metadataJson })
+          .from(checkoutSessions)
+          .where(eq(checkoutSessions.externalPaymentId, body.externalPaymentId))
+          .limit(1);
+        const linkedSubId = sessionMetaRow?.metadataJson?.tributeSubscriptionId;
+        if (typeof linkedSubId === "string" && linkedSubId.trim().length > 0) {
+          externalSubscriptionId = linkedSubId.trim();
+        }
+      }
     }
 
     const now = new Date();
-    const durationMs = tier.billingPeriodDays * 24 * 60 * 60 * 1000;
 
     const txResult = await db.transaction(async (tx) => {
       if (body.paymentRail !== "USDC_ONCHAIN" && body.externalPaymentId) {
@@ -2163,11 +2899,33 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         )
         .limit(1);
 
-      const baseMs =
-        existingActive && existingActive.expiresAt.getTime() > now.getTime()
-          ? existingActive.expiresAt.getTime()
-          : now.getTime();
-      const expiresAt = new Date(baseMs + durationMs);
+      let oldTier: { priceUsdc: string; billingPeriodDays: number } | null = null;
+      if (existingActive && existingActive.tierId !== tier.id) {
+        const [foundOldTier] = await tx
+          .select({
+            priceUsdc: projectTiers.priceUsdc,
+            billingPeriodDays: projectTiers.billingPeriodDays,
+          })
+          .from(projectTiers)
+          .where(eq(projectTiers.id, existingActive.tierId))
+          .limit(1);
+        oldTier = foundOldTier ?? null;
+      }
+
+      const expiresAt = new Date(
+        computeSubscriptionExpiryMs({
+          nowMs: now.getTime(),
+          existing: existingActive
+            ? {
+                tierId: existingActive.tierId,
+                expiresAt: existingActive.expiresAt,
+                amountUsdc: existingActive.amountUsdc,
+              }
+            : null,
+          newTier: tier,
+          oldTier,
+        }),
+      );
 
       let subRow: typeof subscriptions.$inferSelect | undefined;
       if (existingActive) {
@@ -2294,7 +3052,13 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         },
       });
 
-      if (tier.grantsPrivateBranch && user.githubLogin) {
+      if (
+        tier.grantsPrivateBranch &&
+        user.githubLogin &&
+        project.githubRepoVerified === true &&
+        project.discoveryStatus === "PUBLIC" &&
+        user.id !== project.creatorId
+      ) {
         await db
           .insert(patronAccessRequests)
           .values({
@@ -2340,6 +3104,17 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
     if (
+      project.discoveryStatus === "FROZEN" ||
+      project.discoveryStatus === "BANNED" ||
+      project.discoveryStatus === "SUSPECTED_PARASITE"
+    ) {
+      throw new AppError(
+        403,
+        ApiErrorCode.PROJECT_FROZEN,
+        `Project "${slug}" is ${project.discoveryStatus} and cannot accept donations`,
+      );
+    }
+    if (
       (project.discoveryStatus === "DRAFT" || project.discoveryStatus === "PENDING_BOND") &&
       !isProjectVisibleToCaller(project, caller)
     ) {
@@ -2348,6 +3123,39 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const body = DonateRequestSchema.extend({
       donorWallet: EthereumAddressSchema.optional(),
     }).parse(request.body);
+
+    if (body.paymentRail !== "USDC_ONCHAIN" && body.externalPaymentId) {
+      const [existingDon] = await db
+        .select()
+        .from(donations)
+        .where(
+          and(
+            eq(donations.externalPaymentId, body.externalPaymentId),
+            eq(donations.projectId, project.id),
+          ),
+        )
+        .limit(1);
+      if (
+        existingDon &&
+        (caller ? existingDon.donorId === caller.id : existingDon.donorId === null)
+      ) {
+        const ledger = await db
+          .select()
+          .from(splitLedgerEntries)
+          .where(
+            and(
+              eq(splitLedgerEntries.paymentType, "DONATION"),
+              eq(splitLedgerEntries.paymentId, existingDon.id),
+            ),
+          );
+        return reply.status(200).send({
+          donation: existingDon,
+          ledgerEntries: ledger,
+          unlockedReleases: [],
+          duplicate: true,
+        });
+      }
+    }
 
     let curator: {
       curatorUserId: string | null;
@@ -2375,6 +3183,17 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         contractAddress: contractAddresses.patronageVault,
         abi: patronageVaultAbi,
         expectedEventName: "Donated",
+        predicate: (args) => {
+          const matchesProject =
+            !project.onChainProjectId ||
+            (typeof args.projectId === "string" &&
+              args.projectId.toLowerCase() === project.onChainProjectId.toLowerCase());
+          const expectedWallet = (caller?.walletAddress ?? body.donorWallet ?? "").toLowerCase();
+          const matchesDonor =
+            !expectedWallet ||
+            (typeof args.donor === "string" && args.donor.toLowerCase() === expectedWallet);
+          return matchesProject && matchesDonor;
+        },
       });
       const eventProjectId =
         typeof verifiedOnChain.args.projectId === "string"
@@ -2536,18 +3355,33 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           );
 
           if (existingDon && existingDon.projectId === project.id && sameDonor) {
+            let finalDonation = existingDon;
+            if (
+              existingDon.donorId === null &&
+              caller?.walletAddress &&
+              existingDon.donorWallet?.toLowerCase() === caller.walletAddress.toLowerCase()
+            ) {
+              const [backfilled] = await tx
+                .update(donations)
+                .set({ donorId: caller.id })
+                .where(eq(donations.id, existingDon.id))
+                .returning();
+              if (backfilled) {
+                finalDonation = backfilled;
+              }
+            }
             const ledger = await tx
               .select()
               .from(splitLedgerEntries)
               .where(
                 and(
                   eq(splitLedgerEntries.paymentType, "DONATION"),
-                  eq(splitLedgerEntries.paymentId, existingDon.id),
+                  eq(splitLedgerEntries.paymentId, finalDonation.id),
                 ),
               );
             return {
               duplicate: true,
-              donation: existingDon,
+              donation: finalDonation,
               ledgerEntries: ledger,
             };
           }

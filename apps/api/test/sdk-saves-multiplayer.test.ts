@@ -766,4 +766,53 @@ describe("Milestone 2 — Game SDK v2.0 (Cloud Saves, Ghost Replays & WebRTC/WS 
     expect(injected).toContain("unlockAchievement");
     expect(injected).not.toMatch(/https?:\/\//i);
   });
+
+  it("R2-MED-22: enforces expectedProjectSlug lineage check on private rooms without requiring public listing", async () => {
+    const nora = await devLogin("nora-reef");
+    const sol = await devLogin("sol-whale");
+
+    // Create a private room (isPublic: false) on coral-drift
+    const createPrivate = await app.inject({
+      method: "POST",
+      url: "/api/projects/coral-drift/rooms",
+      headers: { authorization: `Bearer ${nora.token}` },
+      payload: {
+        name: "Private Lineage Room",
+        mode: "WS_RELAY",
+        maxPlayers: 4,
+        isPublic: false,
+        allowForks: true,
+      },
+    });
+    expect(createPrivate.statusCode).toBe(201);
+    const privateRoomCode = createPrivate.json().room.roomCode as string;
+
+    try {
+      // Unrelated project slug rejected with 403
+      const wrongProjJoin = await app.inject({
+        method: "POST",
+        url: `/api/rooms/${privateRoomCode}/join`,
+        headers: { authorization: `Bearer ${sol.token}` },
+        payload: { expectedProjectSlug: "eyes-of-a-squirrel" },
+      });
+      expect(wrongProjJoin.statusCode).toBe(403);
+
+      // Verified fork lineage (whale-slam forks coral-drift) succeeds on private room
+      const forkJoin = await app.inject({
+        method: "POST",
+        url: `/api/rooms/${privateRoomCode}/join`,
+        headers: { authorization: `Bearer ${sol.token}` },
+        payload: { expectedProjectSlug: "whale-slam", peerDisplayName: "ForkJoiner" },
+      });
+      expect(forkJoin.statusCode).toBe(200);
+      expect(forkJoin.json().room.isPublic).toBe(false);
+    } finally {
+      await app.inject({
+        method: "POST",
+        url: `/api/rooms/${privateRoomCode}/leave`,
+        headers: { authorization: `Bearer ${nora.token}` },
+        payload: {},
+      });
+    }
+  });
 });

@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { ExternalLink, Send, ShieldCheck, User, Wallet } from "lucide-react";
+import { useAccount, useSignMessage } from "wagmi";
+import { buildCreatorPayoutSigningMessage } from "@forkplay/shared";
 import { api, type CreatorDetailResponse } from "@/lib/api";
 import {
   formatPlaytime,
@@ -21,6 +23,8 @@ export default function CreatorProfilePage() {
   const handle = decodeURIComponent(params.handle);
   const { user } = useAuth();
   const { locale, dict } = useT();
+  const { address: walletAddress } = useAccount();
+  const { signMessageAsync } = useSignMessage();
 
   const [data, setData] = useState<CreatorDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -31,6 +35,9 @@ export default function CreatorProfilePage() {
   const [websiteUrl, setWebsiteUrl] = useState("");
   const [githubOrg, setGithubOrg] = useState("");
   const [payoutAddress, setPayoutAddress] = useState("");
+  const [savedPayoutAddress, setSavedPayoutAddress] = useState("");
+  const [payoutSignature, setPayoutSignature] = useState("");
+  const [signingPayout, setSigningPayout] = useState(false);
   const [tributeUrl, setTributeUrl] = useState("");
   const [tributeDonateUrl, setTributeDonateUrl] = useState("");
   const [saving, setSaving] = useState(false);
@@ -47,10 +54,13 @@ export default function CreatorProfilePage() {
       const res = await api.getCreator(handle);
       setData(res);
       const cUser = res.creator ?? res.user;
+      const initialPayout = res.profile?.payoutAddress ?? cUser?.walletAddress ?? "";
       setBio(res.profile?.bio ?? "");
       setWebsiteUrl(res.profile?.websiteUrl ?? "");
       setGithubOrg(res.profile?.githubOrg ?? "");
-      setPayoutAddress(res.profile?.payoutAddress ?? cUser?.walletAddress ?? "");
+      setPayoutAddress(initialPayout);
+      setSavedPayoutAddress(initialPayout);
+      setPayoutSignature("");
       setTributeUrl(res.profile?.tributeUrl ?? "");
       setTributeDonateUrl(res.profile?.tributeDonateUrl ?? "");
     } catch (err) {
@@ -64,17 +74,53 @@ export default function CreatorProfilePage() {
     void loadCreator();
   }, [loadCreator]);
 
+  const normalizedPayoutInput = payoutAddress.trim().toLowerCase();
+  const payoutMatchesUserWallet = Boolean(
+    user?.walletAddress && user.walletAddress.toLowerCase() === normalizedPayoutInput,
+  );
+  const payoutChanged =
+    normalizedPayoutInput !== savedPayoutAddress.trim().toLowerCase() || !payoutMatchesUserWallet;
+  const needsPayoutSignature =
+    Boolean(user) && Boolean(normalizedPayoutInput) && !payoutMatchesUserWallet && payoutChanged;
+
+  async function handleSignPayoutAddress() {
+    if (!user || !normalizedPayoutInput) return;
+    setSigningPayout(true);
+    setError(null);
+    try {
+      const message = buildCreatorPayoutSigningMessage(user.id, normalizedPayoutInput);
+      const sig = await signMessageAsync({ message });
+      setPayoutSignature(sig);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to sign payout address");
+    } finally {
+      setSigningPayout(false);
+    }
+  }
+
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
     setError(null);
     setFeedback(null);
     try {
+      let sig = payoutSignature.trim() || undefined;
+      if (!payoutMatchesUserWallet && !sig && user) {
+        if (walletAddress && walletAddress.toLowerCase() === normalizedPayoutInput) {
+          const message = buildCreatorPayoutSigningMessage(user.id, normalizedPayoutInput);
+          sig = await signMessageAsync({ message });
+          setPayoutSignature(sig);
+        } else {
+          throw new Error(dict.creator.sigRequired);
+        }
+      }
+
       await api.updateMyCreatorProfile({
         bio,
         websiteUrl: websiteUrl.trim() || null,
         githubOrg: githubOrg.trim() || null,
         payoutAddress: payoutAddress.trim(),
+        ...(sig ? { payoutSignature: sig } : {}),
         tributeUrl: tributeUrl.trim() || null,
         tributeDonateUrl: tributeDonateUrl.trim() || null,
       });
@@ -268,10 +314,43 @@ export default function CreatorProfilePage() {
                 id="cr-payout"
                 required
                 value={payoutAddress}
-                onChange={(e) => setPayoutAddress(e.target.value)}
+                onChange={(e) => {
+                  setPayoutAddress(e.target.value);
+                  setPayoutSignature("");
+                }}
                 className="hw-input min-h-10 w-full px-3 font-mono text-xs"
               />
             </div>
+            {needsPayoutSignature && user ? (
+              <div className="sm:col-span-2 rounded-xl border border-[#c9a32a] bg-[#fff9e0] p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="cr-payout-sig"
+                    className="font-mono text-[10px] font-bold uppercase text-[#5c3d00]"
+                  >
+                    {dict.creator.payoutSignature}
+                  </label>
+                  <button
+                    type="button"
+                    disabled={signingPayout || !walletAddress}
+                    onClick={() => void handleSignPayoutAddress()}
+                    className="hw-btn-pill min-h-8 rounded-lg px-3 font-mono text-[11px] font-bold uppercase"
+                  >
+                    {signingPayout ? dict.common.loading : dict.creator.signPayout}
+                  </button>
+                </div>
+                <input
+                  id="cr-payout-sig"
+                  value={payoutSignature}
+                  onChange={(e) => setPayoutSignature(e.target.value)}
+                  placeholder="0x..."
+                  className="hw-input min-h-9 w-full px-3 font-mono text-xs"
+                />
+                <div className="break-all font-mono text-[10px] text-[#45494f]">
+                  {buildCreatorPayoutSigningMessage(user.id, normalizedPayoutInput)}
+                </div>
+              </div>
+            ) : null}
             <div>
               <label
                 htmlFor="cr-web"

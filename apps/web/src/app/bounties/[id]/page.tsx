@@ -139,6 +139,16 @@ export default function BountyDetailPage() {
     );
   }, [detail]);
 
+  const { data: challengeBondRaw } = useReadContract({
+    address: contracts.bountyEscrow,
+    abi: bountyEscrowAbi,
+    functionName: "challengeBondUsdc",
+    query: {
+      enabled: detail?.bounty.status === "PENDING_SETTLEMENT",
+    },
+  });
+  const challengeBondUnits = (challengeBondRaw as bigint | undefined) ?? undefined;
+
   const { data: pendingClaimRaw, refetch: refetchPendingClaim } = useReadContract({
     address: contracts.bountyEscrow,
     abi: bountyEscrowAbi,
@@ -356,6 +366,31 @@ export default function BountyDetailPage() {
     setSettlementBusy(true);
     setError(null);
     try {
+      const bond = (await publicClient.readContract({
+        address: contracts.bountyEscrow,
+        abi: bountyEscrowAbi,
+        functionName: "challengeBondUsdc",
+      })) as bigint;
+
+      if (bond > 0n) {
+        const allowance = (await publicClient.readContract({
+          address: contracts.mockUsdc,
+          abi: mockUsdcAbi,
+          functionName: "allowance",
+          args: [walletAddress, contracts.bountyEscrow],
+        })) as bigint;
+
+        if (allowance < bond) {
+          const approveHash = await writeContractAsync({
+            address: contracts.mockUsdc,
+            abi: mockUsdcAbi,
+            functionName: "approve",
+            args: [contracts.bountyEscrow, bond],
+          });
+          await publicClient.waitForTransactionReceipt({ hash: approveHash });
+        }
+      }
+
       const hash = await writeContractAsync({
         address: contracts.bountyEscrow,
         abi: bountyEscrowAbi,
@@ -363,6 +398,7 @@ export default function BountyDetailPage() {
         args: [onChainBountyId],
       });
       await publicClient.waitForTransactionReceipt({ hash });
+      refreshChainBalances();
       setFeedback(`Claim challenged (${shortenAddress(hash)}). Awaiting moderator resolution.`);
       void refetchPendingClaim();
       await loadBounty();
@@ -427,16 +463,17 @@ export default function BountyDetailPage() {
     if (!detail || !onChainBountyId) return;
     setError(null);
     try {
+      let txHash: `0x${string}` | undefined;
       if (walletAddress && publicClient) {
-        const hash = await writeContractAsync({
+        txHash = await writeContractAsync({
           address: contracts.bountyEscrow,
           abi: bountyEscrowAbi,
           functionName: "cancelBounty",
           args: [onChainBountyId],
         });
-        await publicClient.waitForTransactionReceipt({ hash });
+        await publicClient.waitForTransactionReceipt({ hash: txHash });
       }
-      await api.cancelBounty(bountyId);
+      await api.cancelBounty(bountyId, txHash);
       setFeedback("Bounty cancelled. Contributors can now claim refunds.");
       await loadBounty();
     } catch (err) {
@@ -568,17 +605,24 @@ export default function BountyDetailPage() {
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {isContributor && !pendingClaim?.challenged && !canFinalizeSettlement ? (
-                <button
-                  type="button"
-                  disabled={settlementBusy}
-                  onClick={() => void handleChallengeClaim()}
-                  className="hw-btn-danger inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
-                >
-                  <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-                  {settlementBusy ? "Challenging…" : "Challenge Claim"}
-                </button>
+                <>
+                  {challengeBondUnits !== undefined && challengeBondUnits > 0n ? (
+                    <span className="hw-lcd px-2.5 py-1 font-mono text-xs font-bold text-[#112418]">
+                      {dict.bounties.challengeBond}: {formatUsdc(challengeBondUnits, 2, locale)}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={settlementBusy}
+                    onClick={() => void handleChallengeClaim()}
+                    className="hw-btn-danger inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                    {settlementBusy ? dict.common.loading : dict.bounties.challengeClaim}
+                  </button>
+                </>
               ) : null}
               {canFinalizeSettlement ? (
                 <button
@@ -588,7 +632,7 @@ export default function BountyDetailPage() {
                   className="hw-btn-orange inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
                 >
                   <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  {settlementBusy ? "Finalizing…" : "Finalize Bounty Claim"}
+                  {settlementBusy ? dict.common.loading : dict.bounties.finalizeClaim}
                 </button>
               ) : null}
             </div>

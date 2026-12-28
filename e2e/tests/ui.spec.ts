@@ -78,6 +78,8 @@ test.describe("Browser UI & Console-Error-Free E2E", () => {
       "/dashboard/payouts",
       "/notifications",
       "/publish",
+      "/checkout/success",
+      "/checkout/cancel?slug=coral-drift",
     ];
 
     for (const route of routes) {
@@ -364,6 +366,24 @@ test.describe("Browser UI & Console-Error-Free E2E", () => {
       `Expected JetBrains Mono in document.fonts or computed font-mono (loaded=${JSON.stringify(fontInfo.loadedFamilies)}, computed=${fontInfo.computedMono})`,
     ).toBe(true);
 
+    await expect(page.locator("body")).toBeVisible();
     assertCleanTracker(tracker, "a11y-and-fonts");
+  });
+
+  test("Checkout callback routes (/checkout/success and /checkout/cancel) render cleanly", async ({
+    page,
+  }) => {
+    const tracker = attachErrorTrackers(page);
+
+    await page.goto("/checkout/cancel?slug=coral-drift", { waitUntil: "networkidle" });
+    await expect(page.locator("h1")).toHaveCount(1);
+    await expect(page.locator("h1")).toContainText(/Checkout Cancelled/i);
+    await expect(page.locator('a[href="/projects/coral-drift"]')).toBeVisible();
+
+    await page.goto("/checkout/success", { waitUntil: "networkidle" });
+    await expect(page.locator("h1")).toHaveCount(1);
+    await expect(page.locator("h1")).toContainText(/Missing Session/i);
+
+    assertCleanTracker(tracker, "checkout-callbacks");
   });
 });

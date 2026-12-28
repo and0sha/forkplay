@@ -261,6 +261,7 @@ const ScanUploadFileArgsSchema = z
 export interface ForkPlayMcpServerOptions {
   apiBaseUrl?: string;
   token?: string;
+  privateKey?: Hex;
   fetchFn?: typeof fetch;
   workspaceRoot?: string;
 }
@@ -268,6 +269,7 @@ export interface ForkPlayMcpServerOptions {
 export class ForkPlayMcpServer {
   private readonly defaultApiBaseUrl: string;
   private readonly defaultToken?: string;
+  private readonly defaultPrivateKey?: Hex;
   private readonly fetchFn?: typeof fetch;
   private readonly workspaceRoot: string;
 
@@ -276,8 +278,29 @@ export class ForkPlayMcpServer {
       options.apiBaseUrl?.trim() || process.env.FORKPLAY_API_URL?.trim() || DEFAULT_API_BASE_URL;
     this.defaultApiBaseUrl = validateApiBaseUrl(rawBase);
     this.defaultToken = options.token;
+    if (options.privateKey !== undefined) {
+      const trimmedKey = options.privateKey.trim();
+      if (!PRIVATE_KEY_REGEX.test(trimmedKey)) {
+        throw new Error(
+          "Invalid privateKey option: expected a 0x-prefixed 32-byte hex private key.",
+        );
+      }
+      this.defaultPrivateKey = trimmedKey as Hex;
+    }
     this.fetchFn = options.fetchFn;
     this.workspaceRoot = path.resolve(options.workspaceRoot ?? process.cwd());
+  }
+
+  private getPrivateKey(required: true): Hex;
+  private getPrivateKey(required: false): Hex | undefined;
+  private getPrivateKey(required: boolean): Hex | undefined {
+    if (this.defaultPrivateKey !== undefined) {
+      return this.defaultPrivateKey;
+    }
+    if (required) {
+      return getValidatedEnvPrivateKey(true);
+    }
+    return getValidatedEnvPrivateKey(false);
   }
 
   private getClient(): ForkPlayApiClient {
@@ -320,7 +343,7 @@ export class ForkPlayMcpServer {
 
       case "sign_bounty_pr": {
         const parsed = SignBountyPrArgsSchema.parse(args);
-        const privateKey = getValidatedEnvPrivateKey(true);
+        const privateKey = this.getPrivateKey(true);
         const client = this.getClient();
         return signAndOptionallySubmitBountyPr({
           bountyId: parsed.bountyId,
@@ -336,7 +359,7 @@ export class ForkPlayMcpServer {
 
       case "register_fork": {
         const parsed = RegisterForkArgsSchema.parse(args);
-        const privateKey = getValidatedEnvPrivateKey(false);
+        const privateKey = this.getPrivateKey(false);
         const client = this.getClient();
         const parentContext = await client.getProjectContext(parsed.parentSlug);
         const parentMinBps = parentContext.project.defaultMinUpstreamBps;
@@ -447,7 +470,7 @@ export class ForkPlayMcpServer {
 
       case "scan_upload_file": {
         const parsed = ScanUploadFileArgsSchema.parse(args);
-        const privateKey = getValidatedEnvPrivateKey(false);
+        const privateKey = this.getPrivateKey(false);
         const client = this.getClient();
         if (privateKey) {
           await client.authenticateWithPrivateKey(privateKey);

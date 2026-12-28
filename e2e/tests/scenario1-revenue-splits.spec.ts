@@ -176,14 +176,16 @@ test.describe("Scenario 1: Revenue Split DAG (60/25/15 + 2% Curator) & Pull With
       getSplitDagClaimable(curAddr),
     ]);
 
-    // 5. Execute PatronageVault.subscribe on Anvil & register subscription via API
+    // 5. Execute PatronageVault.subscribeWithSig on Anvil & register subscription via API
     const txHash = await subscribeOnChain({
       subscriberPrivateKey: subscriberWallet.privateKey,
       projectSlug: "juniwick-planets",
+      tierId: tier.id,
       amountUsdc: tier.priceUsdc,
       durationSeconds: BigInt(tier.billingPeriodDays) * 86400n,
       curatorAddress: curAddr,
       curatorSplitBps,
+      apiClient: subscriber,
     });
 
     const subRes = await subscriber.request<{ subscription: { id: string; status: string } }>(

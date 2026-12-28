@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { and, asc, desc, eq, inArray, isNull, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, ne, or } from "drizzle-orm";
 import {
   ApiErrorCode,
   type DiscoveryProjectCard,
@@ -22,8 +22,11 @@ import {
   projectEmbeddings,
   projectMedia,
   projects,
+  projectTiers,
   projectVisualEmbeddings,
+  releaseAssets,
   sql as pgSql,
+  subscriptions,
   uploadedAssets,
   users,
   type DbExecutor,
@@ -153,6 +156,7 @@ export async function resolveImageBytes(input: {
   imageUrl?: string;
   imageBytes?: Buffer;
   imageMimeType?: string;
+  caller?: typeof users.$inferSelect | null;
 }): Promise<{ bytes: Buffer; mimeType: string }> {
   if (input.imageBytes && input.imageBytes.length > 0) {
     if (input.imageBytes.length > MAX_REMOTE_IMAGE_BYTES) {
@@ -184,9 +188,13 @@ export async function resolveImageBytes(input: {
     const safeKey = normalizeStorageKey(rawKey);
     const [assetRow] = await db
       .select({
+        projectId: uploadedAssets.projectId,
+        uploaderId: uploadedAssets.uploaderId,
+        publicUrl: uploadedAssets.publicUrl,
         scanStatus: uploadedAssets.scanStatus,
         mimeType: uploadedAssets.mimeType,
         sizeBytes: uploadedAssets.sizeBytes,
+        scanDetailJson: uploadedAssets.scanDetailJson,
       })
       .from(uploadedAssets)
       .where(eq(uploadedAssets.storageKey, safeKey))
@@ -198,6 +206,125 @@ export async function resolveImageBytes(input: {
         ApiErrorCode.UNSAFE_LINK,
         "Unscanned, missing, or blocked upload cannot be searched",
       );
+    }
+
+    const baseMime = (assetRow.mimeType || "").split(";")[0]!.trim().toLowerCase();
+    const detail = (assetRow.scanDetailJson ?? {}) as { purpose?: string };
+    if (
+      !baseMime.startsWith("image/") ||
+      (detail.purpose !== undefined &&
+        detail.purpose !== "COVER_IMAGE" &&
+        detail.purpose !== "MEDIA_SCREENSHOT")
+    ) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Uploaded asset is not an image eligible for visual search",
+      );
+    }
+
+    const fileRouteUrl = `/api/uploads/files/${safeKey}`;
+    const candidateUrls =
+      assetRow.publicUrl && assetRow.publicUrl !== fileRouteUrl
+        ? [fileRouteUrl, assetRow.publicUrl]
+        : [fileRouteUrl];
+
+    const linkedReleases = await db
+      .select()
+      .from(releaseAssets)
+      .where(inArray(releaseAssets.url, candidateUrls));
+
+    if (linkedReleases.some((r) => r.trustTier === "BLOCKED")) {
+      throw new AppError(403, ApiErrorCode.UNSAFE_LINK, "Release asset is blocked");
+    }
+
+    const projectIds = Array.from(
+      new Set(
+        [assetRow.projectId, ...linkedReleases.map((r) => r.projectId)].filter((id): id is string =>
+          Boolean(id),
+        ),
+      ),
+    );
+    const linkedProjects =
+      projectIds.length > 0
+        ? await db.select().from(projects).where(inArray(projects.id, projectIds))
+        : [];
+    const projectById = new Map(linkedProjects.map((p) => [p.id, p]));
+    const caller = input.caller ?? null;
+
+    for (const proj of linkedProjects) {
+      if (proj.discoveryStatus === "FROZEN" || proj.discoveryStatus === "BANNED") {
+        throw new AppError(
+          403,
+          ApiErrorCode.PROJECT_FROZEN,
+          `Upload access blocked: project is ${proj.discoveryStatus}`,
+        );
+      }
+      if (proj.discoveryStatus === "SUSPECTED_PARASITE") {
+        throw new AppError(
+          403,
+          ApiErrorCode.PARASITE_DETECTED,
+          "Upload access blocked: project is under provenance review",
+        );
+      }
+      if (proj.discoveryStatus !== "PUBLIC") {
+        const isCreatorOrMod = Boolean(
+          caller && (caller.id === proj.creatorId || caller.isModerator),
+        );
+        if (!isCreatorOrMod) {
+          throw new AppError(
+            403,
+            ApiErrorCode.FORBIDDEN,
+            "Access to non-public project upload is restricted to the creator or moderator",
+          );
+        }
+      }
+    }
+
+    const gatedReleases = linkedReleases.filter((r) => r.isGated && r.unlockStatus === "GATED");
+    if (gatedReleases.length > 0) {
+      const now = new Date();
+      for (const gatedAsset of gatedReleases) {
+        const proj = projectById.get(gatedAsset.projectId);
+        const isCreatorOrMod = Boolean(
+          caller && proj && (caller.id === proj.creatorId || caller.isModerator),
+        );
+        if (isCreatorOrMod) continue;
+
+        let patronAuthorized = false;
+        if (caller) {
+          const [activeSub] = await db
+            .select({
+              grantsGatedBuilds: projectTiers.grantsGatedBuilds,
+              grantsPrivateBranch: projectTiers.grantsPrivateBranch,
+            })
+            .from(subscriptions)
+            .innerJoin(projectTiers, eq(subscriptions.tierId, projectTiers.id))
+            .where(
+              and(
+                eq(subscriptions.projectId, gatedAsset.projectId),
+                eq(subscriptions.subscriberId, caller.id),
+                eq(subscriptions.status, "ACTIVE"),
+                gt(subscriptions.expiresAt, now),
+              ),
+            )
+            .limit(1);
+
+          if (activeSub) {
+            patronAuthorized =
+              gatedAsset.kind === "DEV_BRANCH"
+                ? activeSub.grantsPrivateBranch
+                : activeSub.grantsGatedBuilds;
+          }
+        }
+        if (!patronAuthorized) {
+          throw new AppError(
+            403,
+            ApiErrorCode.FORBIDDEN,
+            "Active patron subscription is required to search gated release assets",
+          );
+        }
+      }
     }
 
     if (assetRow.sizeBytes <= 0 || assetRow.sizeBytes > MAX_VISUAL_IMAGE_BYTES) {
@@ -627,6 +754,7 @@ export async function upsertProjectVisualEmbedding(
     imageDataUrl?: string;
     bytes?: Buffer;
     mimeType?: string;
+    caller?: typeof users.$inferSelect | null;
   },
 ): Promise<typeof projectVisualEmbeddings.$inferSelect | null> {
   const [project] = await executor
@@ -646,6 +774,7 @@ export async function upsertProjectVisualEmbedding(
       const resolved = await resolveImageBytes({
         imageDataUrl: override.imageDataUrl,
         imageUrl: override.imageUrl,
+        caller: override.caller,
       });
       bytes = resolved.bytes;
       mimeType = resolved.mimeType;
@@ -655,7 +784,10 @@ export async function upsertProjectVisualEmbedding(
       if (!primary.imageUrl) {
         return null;
       }
-      const resolved = await resolveImageBytes({ imageUrl: primary.imageUrl });
+      const resolved = await resolveImageBytes({
+        imageUrl: primary.imageUrl,
+        caller: override?.caller,
+      });
       bytes = resolved.bytes;
       mimeType = resolved.mimeType;
     }
@@ -758,6 +890,7 @@ export async function visualSearchProjects(params: {
   imageMimeType?: string;
   query?: string;
   limit?: number;
+  caller?: typeof users.$inferSelect | null;
 }): Promise<VisualSearchResponse> {
   const limit = Math.max(1, Math.min(24, params.limit ?? 12));
   const resolved = await resolveImageBytes({
@@ -765,6 +898,7 @@ export async function visualSearchProjects(params: {
     imageUrl: params.imageUrl,
     imageBytes: params.imageBytes,
     imageMimeType: params.imageMimeType,
+    caller: params.caller,
   });
 
   const queryEmb = await computeVisualEmbeddingForProvider(resolved.bytes, resolved.mimeType);

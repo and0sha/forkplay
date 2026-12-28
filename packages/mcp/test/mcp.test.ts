@@ -1769,4 +1769,103 @@ describe("@forkplay/mcp server, client, and CLI", () => {
       }
     });
   });
+
+  describe("R2-MED-16 security regressions", () => {
+    it("blocks dotfiles, secret keys, and mismatched extensions in scan_upload_file / uploadFileDirect", async () => {
+      const r2Dir = path.join(tempDir, "r2-med16-uploads");
+      await mkdir(path.join(r2Dir, ".git"), { recursive: true });
+      await mkdir(path.join(r2Dir, ".ssh"), { recursive: true });
+      await mkdir(path.join(r2Dir, "nested", ".hidden"), { recursive: true });
+
+      const secretFiles: Array<{ rel: string; purpose: "SOURCE_ARCHIVE" | "COVER_IMAGE" }> = [
+        { rel: ".env", purpose: "SOURCE_ARCHIVE" },
+        { rel: ".env.production", purpose: "SOURCE_ARCHIVE" },
+        { rel: ".npmrc", purpose: "SOURCE_ARCHIVE" },
+        { rel: ".pypirc", purpose: "SOURCE_ARCHIVE" },
+        { rel: ".git/config", purpose: "SOURCE_ARCHIVE" },
+        { rel: ".ssh/id_rsa", purpose: "SOURCE_ARCHIVE" },
+        { rel: "nested/.hidden/config.zip", purpose: "SOURCE_ARCHIVE" },
+        { rel: "server.key", purpose: "SOURCE_ARCHIVE" },
+        { rel: "cert.pem", purpose: "SOURCE_ARCHIVE" },
+        { rel: "credentials.json", purpose: "SOURCE_ARCHIVE" },
+        { rel: "notes.txt", purpose: "COVER_IMAGE" },
+        { rel: "payload.sh", purpose: "SOURCE_ARCHIVE" },
+      ];
+
+      for (const item of secretFiles) {
+        const full = path.join(r2Dir, item.rel);
+        await writeFile(full, "SENSITIVE=1\n", "utf8");
+      }
+
+      const mcp = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: r2Dir });
+      for (const item of secretFiles) {
+        await expect(
+          mcp.executeTool("scan_upload_file", {
+            filePath: item.rel,
+            purpose: item.purpose,
+          }),
+        ).rejects.toThrow(/access denied/i);
+      }
+    });
+
+    it("passes privateKey via server options for --key-file without mutating process.env.FORKPLAY_PRIVATE_KEY", async () => {
+      const r2KeyDir = path.join(tempDir, "r2-med16-keyfile");
+      await mkdir(r2KeyDir, { recursive: true });
+      const keyFilePath = path.join(r2KeyDir, "agent.key");
+      await writeFile(keyFilePath, `${TEST_PRIVATE_KEY}\n`, { mode: 0o600 });
+      if (process.platform !== "win32") {
+        await chmod(keyFilePath, 0o600);
+      }
+
+      const prevEnvKey = process.env.FORKPLAY_PRIVATE_KEY;
+      delete process.env.FORKPLAY_PRIVATE_KEY;
+      try {
+        // 1. ForkPlayMcpServer accepts privateKey option directly without reading process.env
+        const directServer = createForkPlayMcpServer({
+          apiBaseUrl,
+          workspaceRoot: tempDir,
+          privateKey: TEST_PRIVATE_KEY,
+        });
+        const signRes = (await directServer.executeTool("sign_bounty_pr", {
+          bountyId: TEST_BOUNTY_ID,
+          prNumber: 105,
+        })) as { prNumber: number; signature: string };
+        expect(signRes.prNumber).toBe(105);
+        expect(signRes.signature).toMatch(/^0x[0-9a-f]+$/i);
+        expect(process.env.FORKPLAY_PRIVATE_KEY).toBeUndefined();
+
+        // 2. CLI `fork --key-file` works without mutating process.env.FORKPLAY_PRIVATE_KEY
+        const out: string[] = [];
+        const err: string[] = [];
+        const forkCode = await runCli(
+          [
+            "fork",
+            "--parent",
+            "coral-drift",
+            "--owner",
+            "modder",
+            "--repo",
+            "clean-fork",
+            "--slug",
+            "clean-fork",
+            "--title",
+            "Clean Fork",
+            "--key-file",
+            keyFilePath,
+            "--api",
+            apiBaseUrl,
+          ],
+          { stdout: (l) => out.push(l), stderr: (l) => err.push(l) },
+        );
+        expect(forkCode).toBe(0);
+        expect(process.env.FORKPLAY_PRIVATE_KEY).toBeUndefined();
+      } finally {
+        if (prevEnvKey === undefined) {
+          delete process.env.FORKPLAY_PRIVATE_KEY;
+        } else {
+          process.env.FORKPLAY_PRIVATE_KEY = prevEnvKey;
+        }
+      }
+    });
+  });
 });

@@ -9,7 +9,7 @@ import type {
   ProjectAnalyticsResponse,
 } from "@forkplay/shared";
 import { api } from "@/lib/api";
-import { cn, formatUsdc } from "@/lib/utils";
+import { cn, formatUsdc, resolveIntlLocale } from "@/lib/utils";
 import { LcdReadout } from "@/components/HardwarePrimitives";
 import { useT } from "@/components/I18nProvider";
 import { RetentionCohortChart } from "@/components/RetentionCohortChart";
@@ -32,7 +32,11 @@ export function CreatorAnalyticsSection({
   creatorHandleOrId?: string;
   defaultWindow?: AnalyticsWindow;
 }) {
-  const { dict } = useT();
+  const { locale, dict } = useT();
+  const pctFmt = new Intl.NumberFormat(resolveIntlLocale(locale), {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
   const [windowKey, setWindowKey] = useState<AnalyticsWindow>(defaultWindow);
   const [data, setData] = useState<ProjectAnalyticsResponse | CreatorAnalyticsResponse | null>(
     null,
@@ -120,26 +124,26 @@ export function CreatorAnalyticsSection({
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <LcdReadout
               label="Creator Net"
-              value={formatUsdc(data.summary.totalCreatorNetUsdc, 2)}
+              value={formatUsdc(data.summary.totalCreatorNetUsdc, 2, locale)}
               sublabel={`${data.summary.totalEntriesCount} entries`}
               ledColor="orange"
             />
             <LcdReadout
               label={dict.analytics.directUsdc}
-              value={formatUsdc(data.summary.directCreatorUsdc, 2)}
+              value={formatUsdc(data.summary.directCreatorUsdc, 2, locale)}
               sublabel="Primary"
               ledColor="orange"
             />
             <LcdReadout
               label={dict.analytics.forkRoyalties}
-              value={formatUsdc(data.summary.forkUpstreamUsdc, 2)}
+              value={formatUsdc(data.summary.forkUpstreamUsdc, 2, locale)}
               sublabel={`${data.forkInflows.length} forks`}
               ledColor="yellow"
             />
             <LcdReadout
               label={dict.analytics.curatorPool}
-              value={formatUsdc(data.summary.curatorFeeUsdc, 2)}
-              sublabel={`Gross ${formatUsdc(data.summary.curatorReferredGrossUsdc, 2)}`}
+              value={formatUsdc(data.summary.curatorFeeUsdc, 2, locale)}
+              sublabel={`Gross ${formatUsdc(data.summary.curatorReferredGrossUsdc, 2, locale)}`}
               ledColor="green"
             />
           </div>
@@ -179,7 +183,7 @@ export function CreatorAnalyticsSection({
                           </span>
                         </div>
                         <span className="shrink-0 font-mono font-bold text-[#0b6b49]">
-                          {formatUsdc(f.amountUsdc, 2)} ({f.sharePct.toFixed(1)}%)
+                          {formatUsdc(f.amountUsdc, 2, locale)} ({pctFmt.format(f.sharePct)}%)
                         </span>
                       </li>
                     ))}
@@ -200,7 +204,7 @@ export function CreatorAnalyticsSection({
                       >
                         <span className="font-bold text-[#181a1d]">{r.rail}</span>
                         <span className="font-bold text-[#0b6b49]">
-                          {formatUsdc(r.amountUsdc, 2)} ({r.sharePct.toFixed(1)}%)
+                          {formatUsdc(r.amountUsdc, 2, locale)} ({pctFmt.format(r.sharePct)}%)
                         </span>
                       </li>
                     ))}

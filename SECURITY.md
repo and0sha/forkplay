@@ -24,7 +24,8 @@ ForkPlay handles on-chain USDC patronage, crowdfunded bounty escrows, sandboxed 
   - `postListingBond()` verifies authorization via `splitDag` payout ownership, `authorizedLockers`, or `owner()`.
   - `requestUnstakeCuration()` immediately revokes active referral eligibility when unbonding starts; `slashCuration()` credits `withdrawableRefunds` via pull pattern so blacklisted addresses cannot brick slashing.
 - **Governance & Signer Isolation (`Deploy.s.sol`):**
-  - Production deployments support `GOVERNANCE_TIMELOCK_ADDRESS` (`Ownable2Step` ownership transfer across all 4 contracts) and separate operational signer keys (`REGISTRAR_PRIVATE_KEY`, `LOCKER_PRIVATE_KEY`, `ORACLE_PRIVATE_KEY`) so the API does not need contract `owner()` keys in memory.
+  - Production deployments require non-zero `GOVERNANCE_TIMELOCK_ADDRESS` (`Ownable2Step` ownership transfer across all 4 contracts) and separate operational signer keys (`REGISTRAR_PRIVATE_KEY`, `LOCKER_PRIVATE_KEY`, `ARBITRATOR_PRIVATE_KEY`, `SLASHER_PRIVATE_KEY`, `RESOLVER_PRIVATE_KEY`, `ORACLE_PRIVATE_KEY`, `MANIFEST_SIGNING_PRIVATE_KEY`) so the hot API never holds contract `owner()` keys in memory.
+  - `PatronageVault.subscribe()` is fail-closed on active `TierConfig`, `subscribeWithSig()` verifies EIP-712 `TierQuote` signatures from `quoteSigner`, and `BountyEscrow` credits challenged bond refunds via pull-pattern `claimable` balances with `sweepExcess()` preserving accounted balances.
 
 ### 1.2 Sandbox Origin Isolation, Web Security Headers & CSRF
 
@@ -55,11 +56,10 @@ ForkPlay handles on-chain USDC patronage, crowdfunded bounty escrows, sandboxed 
 - **WebView & IPC Confinement:**
   - `withGlobalTauri` is disabled (`false`), `ui/` scripts and styles are externalized without `'unsafe-inline'`, and `on_navigation` blocks navigation away from `web_base_url` or into `/api/sandbox/*` and `/api/uploads/*`.
   - `api_base_url` is fixed at startup (`set_desktop_auth` cannot override it), `auth_token` uses `Zeroizing` memory wiping and is redacted in `Debug` output, and commands verify the calling window's origin and prompt for native OS user confirmation before installing or launching native games.
-- **Supply-Chain, SSRF, ZIP-Bomb & Integrity Verification:**
-  - `install_native_game` requires a valid UUID `asset_id` and fetches authoritative URL, SHA-256, and trust tier from `api_base_url/api/releases/{asset_id}/access` (client-supplied `downloadUrl`/`expectedSha256`/`trustTier` are ignored).
-  - HTTP requests use a custom `SsrfSafeDnsResolver` pinning validated non-private IPv4/IPv6 addresses with redirects disabled.
-  - Archive extraction enforces byte, file-count, single-file, compression-ratio, path-depth, case-collision, and runtime extension allowlist limits.
-  - All extracted files are recorded in an app-private HMAC-SHA256 install receipt and verified under a per-slug mutex before launch; child processes are bound to a Windows Job Object (`CREATE_SUSPENDED`) or Unix process group (`setpgid`).
+- **Supply-Chain, Ed25519 Manifests, SSRF, ZIP-Bomb & Integrity Verification:**
+  - `install_native_game` requires a valid UUID `asset_id`, fetches authoritative URL, SHA-256, `runtime`, `entrypoint`, `args`, `trustTier`, and Ed25519-signed canonical manifest from `api_base_url/api/releases/{asset_id}/access`, verifies the Ed25519 signature against the embedded trusted public key before extraction, and prompts via native OS confirmation (`MessageBoxW` on Windows / absolute-path clean-env dialogs on Unix) after verification.
+  - Local receipt HMAC keys are protected via Windows DPAPI (`CryptProtectData`/`CryptUnprotectData`) or `0600` isolated paths outside launched game environments.
+  - HTTP requests use a custom `SsrfSafeDnsResolver` pinning validated non-private IPv4/IPv6 addresses with redirects disabled, send `X-Release-Access-Token` for gated same-origin downloads, and enforce bounded ZIP extraction limits.
 
 ### 1.5 `@forkplay/mcp` Agent Security (`packages/mcp`)
 
@@ -94,17 +94,17 @@ ForkPlay handles on-chain USDC patronage, crowdfunded bounty escrows, sandboxed 
 
 Before deploying ForkPlay to any public or production environment:
 
-1. **Replace all default secrets and keys** from `.env.example` (`DEPLOYER_PRIVATE_KEY`, `ORACLE_PRIVATE_KEY`, `SESSION_SECRET`, `GITHUB_WEBHOOK_SECRET`, `REDIS_PASSWORD`).
-2. **Isolate governance & operational keys:** Set `GOVERNANCE_TIMELOCK_ADDRESS` so `Deploy.s.sol` transfers contract `owner()` via `Ownable2Step`, and provision dedicated `REGISTRAR_PRIVATE_KEY`, `LOCKER_PRIVATE_KEY`, and `ORACLE_PRIVATE_KEY` signers in KMS/HSM.
-3. **Separate the sandbox origin:** Configure `SANDBOX_PUBLIC_URL` and `NEXT_PUBLIC_SANDBOX_URL` on a distinct origin/domain from `WEB_PUBLIC_URL` so untrusted game HTML never shares cookies or origin privileges with the main web app.
-4. **Enforce production flags:** Set `NODE_ENV=production`, `ENABLE_DEV_AUTH=false`, `ENABLE_WEBHOOK_SIMULATOR=false`, `AUTO_SEED=false`, configure `TRUST_PROXY` accurately for your ingress topology, and set `INDEXER_CONFIRMATIONS >= 3`.
+1. **Replace all default secrets and keys** from `.env.example` (`DEPLOYER_PRIVATE_KEY`, `ORACLE_PRIVATE_KEY`, `SESSION_SECRET`, `GITHUB_WEBHOOK_SECRET`, `REDIS_PASSWORD`, `MANIFEST_SIGNING_PRIVATE_KEY`).
+2. **Isolate governance & operational keys:** Set `GOVERNANCE_TIMELOCK_ADDRESS` so `Deploy.s.sol` transfers contract `owner()` via `Ownable2Step`, and provision dedicated `REGISTRAR_PRIVATE_KEY`, `LOCKER_PRIVATE_KEY`, `ARBITRATOR_PRIVATE_KEY`, `SLASHER_PRIVATE_KEY`, `RESOLVER_PRIVATE_KEY`, and `ORACLE_PRIVATE_KEY` signers in KMS/HSM without passing `DEPLOYER_PRIVATE_KEY` to `docker-compose.prod.yml`.
+3. **Separate the sandbox origin:** Configure `SANDBOX_PUBLIC_URL` and `NEXT_PUBLIC_SANDBOX_URL` on a distinct origin/domain from `WEB_PUBLIC_URL` (e.g., `http://127.0.0.1:3001` locally vs `http://localhost:3000`, or a dedicated sandbox subdomain in production) so untrusted game HTML never shares cookies or origin privileges with the main web app.
+4. **Enforce production flags:** Use `docker-compose.prod.yml` with `NODE_ENV=production`, `ENABLE_DEV_AUTH=false`, `ENABLE_WEBHOOK_SIMULATOR=false`, `AUTO_SEED=false`, configure `TRUST_PROXY` accurately for your ingress topology, and set `INDEXER_CONFIRMATIONS >= 3`.
 5. **Audit smart contracts:** ForkPlay contracts have not been independently audited for mainnet value; conduct a formal third-party audit before deploying outside testnets/local chains.
 
 ---
 
 ## 3. CI & Supply-Chain Controls
 
-- `.github/workflows/ci.yml` restricts default token scope via `permissions: { contents: read }`, pins all GitHub Actions to 40-character commit SHAs, pins Docker test services (`pgvector/pgvector:pg16`, `redis:7-alpine`) by manifest digest, and executes workspace lint/typecheck/build, `pnpm audit --prod --audit-level=high`, Foundry contract tests, Rust `cargo fmt`/`clippy`/`test`, Python ML & headless game checks, `pgvector` Drizzle migrations, and Playwright full-stack E2E tests.
+- `.github/workflows/ci.yml` restricts default token scope via `permissions: { contents: read }`, pins all GitHub Actions to 40-character commit SHAs, pins Docker base and test service images (`node:22-alpine`, `pgvector/pgvector:pg16`, `redis:7-alpine`, `ghcr.io/foundry-rs/foundry:v1.1.0`) by manifest digest, pins Python ML dependencies in `apps/api/python/requirements-ml.txt`, and executes workspace lint/typecheck/build, `pnpm audit --prod --audit-level=high`, `cargo-audit`, Foundry contract tests, Rust `cargo fmt`/`clippy`/`test`, Python ML & headless game checks, `pgvector` Drizzle migrations (`0000`–`0010`), Docker `migrator`/`api`/`web` smoke builds + Compose config validation, and Playwright full-stack E2E tests.
 
 ---
 

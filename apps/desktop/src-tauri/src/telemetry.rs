@@ -216,8 +216,17 @@ pub async fn monitor_child_and_telemetry(
         }
     }
 
-    // Final flush on exit if elapsed >= min_flush_seconds (default 10s) and un-flushed time exists
     let total_elapsed = started.elapsed().as_secs();
+
+    // Terminate the child process tree BEFORE final telemetry flush to avoid PID-reuse races
+    {
+        let mut guard = tree_guard.lock().await;
+        if let Some(mut g) = guard.take() {
+            g.terminate_tree();
+        }
+    }
+
+    // Final flush on exit if elapsed >= min_flush_seconds (default 10s) and un-flushed time exists
     if total_elapsed >= intervals.min_flush_seconds && total_elapsed > last_heartbeat_elapsed_secs {
         if let (Some(session), Some(c), Some(base)) =
             (remote_session.as_ref(), client.as_ref(), api_url.as_ref())
@@ -229,13 +238,6 @@ pub async fn monitor_child_and_telemetry(
                 info.heartbeats_sent += 1;
                 info.verified_playtime_seconds = hb.duration_seconds;
             }
-        }
-    }
-
-    {
-        let mut guard = tree_guard.lock().await;
-        if let Some(mut g) = guard.take() {
-            g.terminate_tree();
         }
     }
 

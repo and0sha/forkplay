@@ -68,6 +68,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     mapping(address => uint256) public accountedBalances;
 
     mapping(address => bool) public authorizedRegistrars;
+    mapping(address => bool) public authorizedArbitrators;
     mapping(address => bool) public authorizedRouters;
     mapping(address => bool) public allowedTokens;
     mapping(uint256 => bool) public usedRegistrationNonces;
@@ -113,6 +114,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     error TimelockChangeNotReady(uint64 executeAfter);
 
     event RegistrarUpdated(address indexed registrar, bool allowed);
+    event ArbitratorUpdated(address indexed arbitrator, bool allowed);
     event RegistrarSignerUpdated(address indexed oldSigner, address indexed newSigner);
     event AuthorizedRouterUpdated(address indexed router, bool allowed);
     event AllowedTokenUpdated(address indexed token, bool allowed);
@@ -152,6 +154,12 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         if (registrar == address(0)) revert ZeroAddress();
         authorizedRegistrars[registrar] = allowed;
         emit RegistrarUpdated(registrar, allowed);
+    }
+
+    function setArbitrator(address arbitrator, bool allowed) external onlyOwner {
+        if (arbitrator == address(0)) revert ZeroAddress();
+        authorizedArbitrators[arbitrator] = allowed;
+        emit ArbitratorUpdated(arbitrator, allowed);
     }
 
     function setRegistrarSigner(address newSigner) external onlyOwner {
@@ -284,18 +292,18 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
     function attachUpstreamSplit(bytes32 childId, bytes32 parentId, uint16 upstreamBps)
         external
-        onlyOwner
         whenNotPaused
     {
+        if (msg.sender != owner() && !authorizedArbitrators[msg.sender]) revert Unauthorized();
         if (arbitrationTimelockSeconds > 0) revert TimelockRequired();
         _executeAttach(childId, parentId, upstreamBps);
     }
 
     function scheduleAttachUpstreamSplit(bytes32 childId, bytes32 parentId, uint16 upstreamBps)
         external
-        onlyOwner
         whenNotPaused
     {
+        if (msg.sender != owner() && !authorizedArbitrators[msg.sender]) revert Unauthorized();
         _validateAttach(childId, parentId, upstreamBps);
         if (arbitrationTimelockSeconds == 0) {
             _executeAttach(childId, parentId, upstreamBps);
@@ -309,7 +317,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         emit UpstreamSplitScheduled(childId, parentId, upstreamBps, executeAfter);
     }
 
-    function executeAttachUpstreamSplit(bytes32 childId) external onlyOwner whenNotPaused {
+    function executeAttachUpstreamSplit(bytes32 childId) external whenNotPaused {
         PendingUpstreamAttach memory att = pendingAttachments[childId];
         if (!att.pending) revert AttachmentNotPending();
         if (block.timestamp < att.executeAfter) revert TimelockNotElapsed(att.executeAfter);
@@ -318,7 +326,8 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         _executeAttach(childId, att.parentId, att.upstreamBps);
     }
 
-    function cancelAttachUpstreamSplit(bytes32 childId) external onlyOwner {
+    function cancelAttachUpstreamSplit(bytes32 childId) external {
+        if (msg.sender != owner() && !authorizedArbitrators[msg.sender]) revert Unauthorized();
         if (!pendingAttachments[childId].pending) revert AttachmentNotPending();
         delete pendingAttachments[childId];
         emit UpstreamSplitCancelled(childId);

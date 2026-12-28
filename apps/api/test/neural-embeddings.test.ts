@@ -17,6 +17,7 @@ import { runSeed } from "../src/db/seed.js";
 import {
   embedImageGemini,
   embedTextGemini,
+  NeuralWorkerClient,
   shutdownNeuralWorker,
   STARTUP_TIMEOUT_MS,
   validateSvgSafety,
@@ -441,8 +442,100 @@ describe("Milestone 1: Multimodal Neural Embeddings (BGE-M3 + SigLIP + Gemini)",
       };
       expect(pyParsed.ok).toBe(false);
       expect(pyParsed.error).toMatch(/Unsafe SVG/i);
+
+      // R2-MED-15: SVG with extreme 1e308 coordinates & large translate() clamps cleanly without OverflowError
+      const extremeSvg =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g transform="translate(1e308, -1e308)"><rect x="1e308" y="10" width="1e308" height="40" rx="1e308" fill="#33ccaa"/><circle cx="50" cy="50" r="25" fill="#ff5500"/></g></svg>';
+      const pyExtremeOut = execFileSync(
+        env.NEURAL_PYTHON_BIN || "python",
+        [
+          "-c",
+          [
+            "import json, sys",
+            `sys.path.insert(0, ${JSON.stringify(pyDir)})`,
+            "from neural_embedder import rasterize_svg_bytes",
+            `img = rasterize_svg_bytes(${JSON.stringify(extremeSvg)}.encode('utf-8'))`,
+            "print(json.dumps({'ok': True, 'size': list(img.size)}))",
+          ].join("\n"),
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            PYTHONUTF8: "1",
+            PYTHONIOENCODING: "utf-8",
+            USE_TF: "0",
+            TRANSFORMERS_NO_TF: "1",
+            USE_TORCH: "1",
+            USERNAME: process.env.USERNAME || "forkplay",
+            USER: process.env.USER || "forkplay",
+          },
+        },
+      );
+      const pyExtremeParsed = JSON.parse(pyExtremeOut.trim().split(/\r?\n/).pop() || "{}") as {
+        ok?: boolean;
+        size?: number[];
+      };
+      expect(pyExtremeParsed.ok).toBe(true);
+      expect(pyExtremeParsed.size?.[0]).toBeGreaterThan(0);
+
+      const extremeSearchRes = await app.inject({
+        method: "POST",
+        url: "/api/search/visual",
+        payload: {
+          imageDataUrl: `data:image/svg+xml;base64,${Buffer.from(extremeSvg, "utf8").toString("base64")}`,
+          limit: 3,
+        },
+      });
+      expect(extremeSearchRes.statusCode).toBe(200);
+      expect(extremeSearchRes.json().results.length).toBeGreaterThanOrEqual(1);
     } finally {
       restoreEnv();
     }
   }, 180_000);
+
+  it("R2-HIGH-06: handles stdin EPIPE crashes gracefully with 503 without crashing Node and enforces restart limit", async () => {
+    const fsPromises = await import("node:fs/promises");
+    const os = await import("node:os");
+    const tempDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), "forkplay-epipe-"));
+    const crashScript = path.join(tempDir, "epipe-worker.mjs");
+    await fsPromises.writeFile(
+      crashScript,
+      [
+        "process.stdout.write(JSON.stringify({",
+        '  id: "__ready__", ok: true,',
+        '  result: { ok: true, device: "cpu", cudaAvailable: false, textModel: "m", textDim: 4, visionModel: "m", visionDim: 4 }',
+        '}) + "\\n");',
+        "process.stdin.once('data', () => { process.exit(1); });",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const client = new NeuralWorkerClient({
+      scriptPath: crashScript,
+      pythonBin: process.execPath,
+      startupTimeoutMs: 5_000,
+      requestTimeoutMs: 2_000,
+      maxRestarts: 1,
+    });
+
+    try {
+      // Large payload triggers EPIPE / exit while writing without crashing process
+      await expect(
+        client.call("embed_text", { texts: ["A".repeat(256 * 1024)] }),
+      ).rejects.toMatchObject({ statusCode: 503 });
+
+      // Second crash hits restart limit cleanly
+      await expect(
+        client.call("embed_text", { texts: ["B".repeat(256 * 1024)] }),
+      ).rejects.toMatchObject({ statusCode: 503 });
+
+      await expect(client.call("embed_text", { texts: ["C"] })).rejects.toMatchObject({
+        statusCode: 503,
+      });
+    } finally {
+      await client.shutdown();
+      await fsPromises.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
 });

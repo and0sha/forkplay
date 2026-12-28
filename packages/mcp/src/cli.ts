@@ -337,49 +337,41 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         }
 
         const keyFromSource = await resolvePrivateKey();
-        const prevEnvKey = process.env.FORKPLAY_PRIVATE_KEY;
-        if (keyFromSource !== undefined) {
-          process.env.FORKPLAY_PRIVATE_KEY = keyFromSource;
-        }
+        const server = createForkPlayMcpServer({
+          apiBaseUrl,
+          token,
+          privateKey: keyFromSource,
+        });
+        const bpsRaw = getStringFlag(flags, "bps");
+        const upstreamBps = bpsRaw ? Number.parseInt(bpsRaw, 10) : undefined;
+        const forkType = getStringFlag(flags, "type") as ForkType | undefined;
 
-        try {
-          const server = createForkPlayMcpServer({ apiBaseUrl, token });
-          const bpsRaw = getStringFlag(flags, "bps");
-          const upstreamBps = bpsRaw ? Number.parseInt(bpsRaw, 10) : undefined;
-          const forkType = getStringFlag(flags, "type") as ForkType | undefined;
+        const res = await server.executeTool("register_fork", {
+          parentSlug,
+          manifestPath: getStringFlag(flags, "manifest"),
+          targetDir: getStringFlag(flags, "dir"),
+          slug: getStringFlag(flags, "slug"),
+          title: getStringFlag(flags, "title"),
+          description: getStringFlag(flags, "description"),
+          engine: getStringFlag(flags, "engine"),
+          language: getStringFlag(flags, "language"),
+          githubOwner,
+          githubRepo,
+          forkType,
+          upstreamBps,
+        });
 
-          const res = await server.executeTool("register_fork", {
-            parentSlug,
-            manifestPath: getStringFlag(flags, "manifest"),
-            targetDir: getStringFlag(flags, "dir"),
-            slug: getStringFlag(flags, "slug"),
-            title: getStringFlag(flags, "title"),
-            description: getStringFlag(flags, "description"),
-            engine: getStringFlag(flags, "engine"),
-            language: getStringFlag(flags, "language"),
-            githubOwner,
-            githubRepo,
-            forkType,
-            upstreamBps,
-          });
-
-          io.stdout(JSON.stringify(res, null, 2));
-          return 0;
-        } finally {
-          if (prevEnvKey === undefined) {
-            delete process.env.FORKPLAY_PRIVATE_KEY;
-          } else {
-            process.env.FORKPLAY_PRIVATE_KEY = prevEnvKey;
-          }
-        }
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
       }
 
       case "mcp": {
         const keyFromSource = await resolvePrivateKey();
-        if (keyFromSource !== undefined) {
-          process.env.FORKPLAY_PRIVATE_KEY = keyFromSource;
-        }
-        const server = createForkPlayMcpServer({ apiBaseUrl, token });
+        const server = createForkPlayMcpServer({
+          apiBaseUrl,
+          token,
+          privateKey: keyFromSource,
+        });
         attachMcpStdioTransport(server, process.stdin, process.stdout);
         return 0;
       }

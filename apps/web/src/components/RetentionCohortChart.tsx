@@ -1,8 +1,8 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { RetentionAnalytics } from "@forkplay/shared";
-import { cn } from "@/lib/utils";
+import { cn, resolveIntlLocale } from "@/lib/utils";
 import { LcdReadout } from "@/components/HardwarePrimitives";
 import { useT } from "@/components/I18nProvider";
 import { playKeyClick } from "@/lib/sfx";
@@ -13,8 +13,13 @@ function formatPct(rate: number | null): string {
 }
 
 export function RetentionCohortChart({ retention }: { retention: RetentionAnalytics }) {
-  const { dict } = useT();
+  const { locale, dict } = useT();
   const [selectedDay, setSelectedDay] = useState<number | null>(null);
+  const numberFmt = new Intl.NumberFormat(resolveIntlLocale(locale));
+
+  useEffect(() => {
+    setSelectedDay(null);
+  }, [retention]);
 
   const d1Point = retention.curve.find((c) => c.day === 1);
   const d7Point = retention.curve.find((c) => c.day === 7);
@@ -86,7 +91,7 @@ export function RetentionCohortChart({ retention }: { retention: RetentionAnalyt
           {dict.analytics.retention}
         </h3>
         <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
-          VERIFIED PLAYERS: {retention.totalVerifiedPlayers}
+          VERIFIED PLAYERS: {numberFmt.format(retention.totalVerifiedPlayers)}
         </span>
       </div>
 

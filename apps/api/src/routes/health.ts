@@ -33,11 +33,13 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
     const telegramWalletPayConfigured = Boolean(env.TELEGRAM_WALLET_PAY_API_KEY);
     const embeddingProvider = env.EMBEDDING_PROVIDER;
     const neuralHealth = await getNeuralWorkerHealth({ probe: false });
+    const sandboxPublicUrl = env.SANDBOX_PUBLIC_URL.trim() || null;
 
     const payload = {
       ok: dbOk,
       status: dbOk ? "healthy" : "degraded",
       timestamp: new Date().toISOString(),
+      sandboxPublicUrl,
       branding: env.branding,
       chain: {
         chainId: env.CHAIN_ID,
@@ -59,6 +61,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         telegramWalletDemoEnabled,
         telegramWalletPayConfigured,
         tributeConfigured: Boolean(env.TRIBUTE_API_KEY),
+        sandboxPublicUrl,
         embeddingProvider,
         neuralEmbeddings: {
           provider: env.EMBEDDING_PROVIDER,

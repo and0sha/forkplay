@@ -819,6 +819,41 @@ contract RevenueSplitDAGTest is Test {
         assertEq(dag.accountedBalances(address(usdc)), 0);
         assertEq(usdc.balanceOf(address(dag)), 0);
     }
+
+    function test_R2High09_ArbitratorRoleAndPermissionlessExecuteAttach() public {
+        address arbitrator = makeAddr("arbitrator");
+        dag.setArbitrator(arbitrator, true);
+
+        vm.startPrank(registrar);
+        dag.registerProject(ID_A, alice, bytes32(0), 0, 1500);
+        dag.registerProject(ID_B, bob, bytes32(0), 0, 500);
+        vm.stopPrank();
+
+        dag.setArbitrationTimelock(48 hours);
+
+        // Arbitrator cannot call onlyOwner admin functions
+        vm.startPrank(arbitrator);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, arbitrator));
+        dag.pause();
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, arbitrator));
+        dag.setArbitrationTimelock(72 hours);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, arbitrator));
+        dag.setRegistrar(attacker, true);
+
+        // Arbitrator can schedule and cancel attachment
+        dag.scheduleAttachUpstreamSplit(ID_B, ID_A, 2000);
+        dag.cancelAttachUpstreamSplit(ID_B);
+        dag.scheduleAttachUpstreamSplit(ID_B, ID_A, 2000);
+        vm.stopPrank();
+
+        // Any third party (permissionless) can execute once timelock elapses
+        vm.warp(block.timestamp + 48 hours);
+        vm.prank(payer);
+        dag.executeAttachUpstreamSplit(ID_B);
+
+        (, bytes32 parentId,,,,,) = dag.nodes(ID_B);
+        assertEq(parentId, ID_A);
+    }
 }
 
 contract RevenueSplitDAGInvariantTest is Test {
