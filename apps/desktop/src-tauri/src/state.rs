@@ -286,6 +286,7 @@ pub struct RunningGameEntry {
 pub struct DesktopState {
     pub config: RwLock<DesktopConfig>,
     pub running_games: Mutex<HashMap<String, RunningGameEntry>>,
+    pub game_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl DesktopState {
@@ -293,7 +294,16 @@ impl DesktopState {
         Self {
             config: RwLock::new(config),
             running_games: Mutex::new(HashMap::new()),
+            game_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub async fn slug_lock(&self, slug: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.game_locks.lock().await;
+        locks
+            .entry(slug.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub async fn shutdown_all(&self) {

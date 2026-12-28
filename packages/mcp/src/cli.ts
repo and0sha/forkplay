@@ -1,16 +1,20 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { lstat, open, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { BountyStatus, ForkType } from "@forkplay/shared";
 import type { Hex } from "viem";
+import { z } from "zod";
 import {
   ForkPlayApiClient,
   runLocalWinnowingCheck,
   signAndOptionallySubmitBountyPr,
 } from "./client.js";
-import { attachMcpStdioTransport, createForkPlayMcpServer } from "./server.js";
+import { attachMcpStdioTransport, createForkPlayMcpServer, PRIVATE_KEY_REGEX } from "./server.js";
+
+const MAX_SECRET_FILE_BYTES = 8192;
+const UuidSchema = z.string().uuid();
 
 export interface CliIo {
   stdout: (line: string) => void;
@@ -64,18 +68,61 @@ function getStringFlag(flags: Record<string, string | boolean>, key: string): st
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
 }
 
+async function readSecretFromFile(filePath: string, label: string): Promise<string> {
+  if (!filePath || filePath.includes("\0")) {
+    throw new Error(`Invalid ${label} file path.`);
+  }
+  const resolvedPath = path.resolve(filePath);
+  const pathStat = await lstat(resolvedPath);
+  if (pathStat.isSymbolicLink()) {
+    throw new Error(`Refusing ${label} file "${filePath}": symbolic links are not permitted.`);
+  }
+  if (!pathStat.isFile()) {
+    throw new Error(`Refusing ${label} file "${filePath}": expected a regular file.`);
+  }
+
+  const fh = await open(resolvedPath, "r");
+  try {
+    const info = await fh.stat();
+    if (!info.isFile()) {
+      throw new Error(`Refusing ${label} file "${filePath}": expected a regular file.`);
+    }
+    if (process.platform !== "win32" && (info.mode & 0o077) !== 0) {
+      const octalMode = (info.mode & 0o777).toString(8).padStart(3, "0");
+      throw new Error(
+        `Refusing ${label} file "${filePath}" with permissions ${octalMode}; file must not be group- or world-readable (expected 0600 or 0400).`,
+      );
+    }
+    if (info.size > MAX_SECRET_FILE_BYTES) {
+      throw new Error(
+        `Refusing ${label} file "${filePath}": exceeds max secret file size (${MAX_SECRET_FILE_BYTES} bytes).`,
+      );
+    }
+    const raw = (await fh.readFile("utf8")).trim();
+    if (!raw) {
+      throw new Error(`Refusing ${label} file "${filePath}": file is empty.`);
+    }
+    return raw;
+  } finally {
+    await fh.close();
+  }
+}
+
 function printHelp(io: CliIo): void {
   io.stdout(
     [
       "ForkPlay Agent CLI & MCP Server (@forkplay/mcp)",
       "",
       "Usage:",
-      "  forkplay bounties [--project <slug>] [--status OPEN] [--api <url>]",
-      "  forkplay context <slug> [--write-manifest] [--out <path>] [--api <url>]",
-      "  forkplay check [dir] [--parent <slug>] [--api <url>]",
-      "  forkplay sign-pr --bounty <id> --pr <num> [--url <prUrl>] [--submit] [--ai] [--key <hex>]",
-      "  forkplay fork --parent <slug> --owner <ghOwner> --repo <ghRepo> [--manifest forkplay.json] [--bps <num>]",
-      "  forkplay mcp [--api <url>]",
+      "  forkplay bounties [--project <slug>] [--status OPEN] [--api <url>] [--token-file <path>]",
+      "  forkplay context <slug> [--write-manifest] [--out <path>] [--api <url>] [--token-file <path>]",
+      "  forkplay check [dir] [--parent <slug>] [--api <url>] [--token-file <path>]",
+      "  forkplay sign-pr --bounty <uuid> --pr <num> [--url <prUrl>] [--submit] [--ai] [--key-file <path>] [--token-file <path>]",
+      "  forkplay fork --parent <slug> --owner <ghOwner> --repo <ghRepo> [--manifest forkplay.json] [--bps <num>] [--key-file <path>] [--token-file <path>]",
+      "  forkplay mcp [--api <url>] [--key-file <path>] [--token-file <path>]",
+      "",
+      "Secrets:",
+      "  Provide credentials via FORKPLAY_PRIVATE_KEY / FORKPLAY_TOKEN env vars or --key-file / --token-file (never --key or --token).",
     ].join("\n"),
   );
 }
@@ -89,11 +136,54 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     return 0;
   }
 
+  if (Object.prototype.hasOwnProperty.call(flags, "key")) {
+    io.stderr(
+      "Error: --key CLI flag has been removed for secret hygiene. Use FORKPLAY_PRIVATE_KEY env var or --key-file <path>.",
+    );
+    return 1;
+  }
+  if (Object.prototype.hasOwnProperty.call(flags, "token")) {
+    io.stderr(
+      "Error: --token CLI flag has been removed for secret hygiene. Use FORKPLAY_TOKEN env var or --token-file <path>.",
+    );
+    return 1;
+  }
+
   const apiBaseUrl = getStringFlag(flags, "api");
-  const token = getStringFlag(flags, "token");
-  const client = new ForkPlayApiClient({ apiBaseUrl, token });
+
+  const resolvePrivateKey = async (): Promise<Hex | undefined> => {
+    let raw: string | undefined;
+    if (Object.prototype.hasOwnProperty.call(flags, "key-file")) {
+      const keyFile = getStringFlag(flags, "key-file");
+      if (!keyFile) {
+        throw new Error("--key-file requires a valid file path");
+      }
+      raw = await readSecretFromFile(keyFile, "private key");
+    } else {
+      raw = process.env.FORKPLAY_PRIVATE_KEY?.trim() || undefined;
+    }
+    if (!raw) {
+      return undefined;
+    }
+    if (!PRIVATE_KEY_REGEX.test(raw)) {
+      throw new Error(
+        "Invalid private key: expected a 0x-prefixed 32-byte hex string in FORKPLAY_PRIVATE_KEY or --key-file.",
+      );
+    }
+    return raw as Hex;
+  };
 
   try {
+    let token = process.env.FORKPLAY_TOKEN?.trim() || undefined;
+    if (Object.prototype.hasOwnProperty.call(flags, "token-file")) {
+      const tokenFile = getStringFlag(flags, "token-file");
+      if (!tokenFile) {
+        io.stderr("Error: --token-file requires a valid file path");
+        return 1;
+      }
+      token = await readSecretFromFile(tokenFile, "token");
+    }
+    const client = new ForkPlayApiClient({ apiBaseUrl, token });
     switch (command) {
       case "bounties": {
         const projectSlug = getStringFlag(flags, "project");
@@ -150,16 +240,20 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       case "sign-pr": {
         const bountyId = getStringFlag(flags, "bounty");
         const prRaw = getStringFlag(flags, "pr");
-        const prNumber = prRaw ? Number.parseInt(prRaw, 10) : NaN;
-        const privateKey = (getStringFlag(flags, "key") ??
-          process.env.FORKPLAY_PRIVATE_KEY?.trim()) as Hex | undefined;
+        const prNumber = prRaw && /^[1-9]\d*$/.test(prRaw) ? Number.parseInt(prRaw, 10) : NaN;
 
-        if (!bountyId || !Number.isFinite(prNumber) || prNumber <= 0) {
-          io.stderr("Error: --bounty <uuid> and positive --pr <number> are required");
+        if (!bountyId || !UuidSchema.safeParse(bountyId).success) {
+          io.stderr("Error: --bounty <uuid> must be a valid UUID");
           return 1;
         }
+        if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+          io.stderr("Error: --pr <number> must be a positive integer");
+          return 1;
+        }
+
+        const privateKey = await resolvePrivateKey();
         if (!privateKey) {
-          io.stderr("Error: --key <0x...> or FORKPLAY_PRIVATE_KEY env var is required");
+          io.stderr("Error: FORKPLAY_PRIVATE_KEY env var or --key-file <path> is required");
           return 1;
         }
 
@@ -186,32 +280,49 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           return 1;
         }
 
-        const server = createForkPlayMcpServer({ apiBaseUrl, token });
-        const bpsRaw = getStringFlag(flags, "bps");
-        const upstreamBps = bpsRaw ? Number.parseInt(bpsRaw, 10) : undefined;
-        const forkType = getStringFlag(flags, "type") as ForkType | undefined;
+        const keyFromSource = await resolvePrivateKey();
+        const prevEnvKey = process.env.FORKPLAY_PRIVATE_KEY;
+        if (keyFromSource !== undefined) {
+          process.env.FORKPLAY_PRIVATE_KEY = keyFromSource;
+        }
 
-        const res = await server.executeTool("register_fork", {
-          parentSlug,
-          manifestPath: getStringFlag(flags, "manifest"),
-          targetDir: getStringFlag(flags, "dir"),
-          slug: getStringFlag(flags, "slug"),
-          title: getStringFlag(flags, "title"),
-          description: getStringFlag(flags, "description"),
-          engine: getStringFlag(flags, "engine"),
-          language: getStringFlag(flags, "language"),
-          githubOwner,
-          githubRepo,
-          forkType,
-          upstreamBps,
-          privateKey: getStringFlag(flags, "key"),
-        });
+        try {
+          const server = createForkPlayMcpServer({ apiBaseUrl, token });
+          const bpsRaw = getStringFlag(flags, "bps");
+          const upstreamBps = bpsRaw ? Number.parseInt(bpsRaw, 10) : undefined;
+          const forkType = getStringFlag(flags, "type") as ForkType | undefined;
 
-        io.stdout(JSON.stringify(res, null, 2));
-        return 0;
+          const res = await server.executeTool("register_fork", {
+            parentSlug,
+            manifestPath: getStringFlag(flags, "manifest"),
+            targetDir: getStringFlag(flags, "dir"),
+            slug: getStringFlag(flags, "slug"),
+            title: getStringFlag(flags, "title"),
+            description: getStringFlag(flags, "description"),
+            engine: getStringFlag(flags, "engine"),
+            language: getStringFlag(flags, "language"),
+            githubOwner,
+            githubRepo,
+            forkType,
+            upstreamBps,
+          });
+
+          io.stdout(JSON.stringify(res, null, 2));
+          return 0;
+        } finally {
+          if (prevEnvKey === undefined) {
+            delete process.env.FORKPLAY_PRIVATE_KEY;
+          } else {
+            process.env.FORKPLAY_PRIVATE_KEY = prevEnvKey;
+          }
+        }
       }
 
       case "mcp": {
+        const keyFromSource = await resolvePrivateKey();
+        if (keyFromSource !== undefined) {
+          process.env.FORKPLAY_PRIVATE_KEY = keyFromSource;
+        }
         const server = createForkPlayMcpServer({ apiBaseUrl, token });
         attachMcpStdioTransport(server, process.stdin, process.stdout);
         return 0;

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import {
   ApiErrorCode,
   MAX_CLOUD_SAVE_BYTES,
@@ -12,10 +12,21 @@ import {
   type SaveMigrationConfig,
   type UpsertCloudSaveRequest,
 } from "@forkplay/shared";
-import { cloudSaves, db, forkEdges, ghostReplays, projects, users } from "../db/index.js";
+import {
+  cloudSaves,
+  db,
+  forkEdges,
+  ghostReplays,
+  projectLeaderboards,
+  projects,
+  users,
+} from "../db/index.js";
 import { AppError } from "../utils/errors.js";
 
 const MAX_LINEAGE_DEPTH = 8;
+export const MAX_CLOUD_SAVE_SLOTS_PER_PROJECT = 16;
+export const MAX_CLOUD_SAVE_TOTAL_BYTES_PER_PROJECT = 5 * 1024 * 1024;
+export const MAX_GHOST_REPLAYS_PER_USER_BOARD = 20;
 const FORBIDDEN_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 type ProjectRow = typeof projects.$inferSelect;
@@ -409,6 +420,50 @@ export async function getCloudSaveSlot(params: {
   return formatCloudSaveRecord(row, project.slug, migratedFromSlug);
 }
 
+async function assertCloudSaveQuota(
+  executor: Pick<typeof db, "select">,
+  params: {
+    userId: string;
+    projectId: string;
+    slotKey: string;
+    newSizeBytes: number;
+    isNewSlot: boolean;
+  },
+): Promise<void> {
+  const [agg] = await executor
+    .select({
+      otherSlotsCount: sql<number>`COUNT(*)::int`,
+      otherBytes: sql<number>`COALESCE(SUM(${cloudSaves.sizeBytes}), 0)::int`,
+    })
+    .from(cloudSaves)
+    .where(
+      and(
+        eq(cloudSaves.userId, params.userId),
+        eq(cloudSaves.projectId, params.projectId),
+        ne(cloudSaves.slotKey, params.slotKey),
+      ),
+    );
+
+  const otherSlotsCount = agg?.otherSlotsCount ?? 0;
+  const otherBytes = agg?.otherBytes ?? 0;
+
+  if (params.isNewSlot && otherSlotsCount >= MAX_CLOUD_SAVE_SLOTS_PER_PROJECT) {
+    throw new AppError(
+      429,
+      "RATE_LIMIT_EXCEEDED",
+      `Cloud save slot quota exceeded (max ${MAX_CLOUD_SAVE_SLOTS_PER_PROJECT} slots per project)`,
+    );
+  }
+
+  if (otherBytes + params.newSizeBytes > MAX_CLOUD_SAVE_TOTAL_BYTES_PER_PROJECT) {
+    throw new AppError(
+      429,
+      "RATE_LIMIT_EXCEEDED",
+      `Cloud save storage quota exceeded (max ${MAX_CLOUD_SAVE_TOTAL_BYTES_PER_PROJECT} bytes per project)`,
+    );
+  }
+}
+
 export async function upsertCloudSaveSlot(params: {
   project: ProjectRow;
   user: UserRow;
@@ -450,6 +505,14 @@ export async function upsertCloudSaveSlot(params: {
       );
     }
 
+    await assertCloudSaveQuota(db, {
+      userId: user.id,
+      projectId: project.id,
+      slotKey,
+      newSizeBytes: sizeBytes,
+      isNewSlot: false,
+    });
+
     const [updated] = await db
       .update(cloudSaves)
       .set({
@@ -486,6 +549,14 @@ export async function upsertCloudSaveSlot(params: {
       { expectedRevision: body.expectedRevision, currentRevision: null },
     );
   }
+
+  await assertCloudSaveQuota(db, {
+    userId: user.id,
+    projectId: project.id,
+    slotKey,
+    newSizeBytes: sizeBytes,
+    isNewSlot: true,
+  });
 
   const ancestors = await walkVerifiedLineageAncestors(project.id, user, MAX_LINEAGE_DEPTH);
   const rootProject = ancestors.length > 0 ? ancestors[ancestors.length - 1]!.project : project;
@@ -653,6 +724,14 @@ export async function migrateCloudSaveFromAncestor(params: {
     .limit(1);
 
   if (existingTarget) {
+    await assertCloudSaveQuota(db, {
+      userId: user.id,
+      projectId: targetProject.id,
+      slotKey: finalTargetSlotKey,
+      newSizeBytes: sizeBytes,
+      isNewSlot: false,
+    });
+
     const [updated] = await db
       .update(cloudSaves)
       .set({
@@ -675,6 +754,14 @@ export async function migrateCloudSaveFromAncestor(params: {
       appliedMigration: Boolean(migrationConfig),
     };
   }
+
+  await assertCloudSaveQuota(db, {
+    userId: user.id,
+    projectId: targetProject.id,
+    slotKey: finalTargetSlotKey,
+    newSizeBytes: sizeBytes,
+    isNewSlot: true,
+  });
 
   const [inserted] = await db
     .insert(cloudSaves)
@@ -725,21 +812,62 @@ export async function createGhostReplayForProject(params: {
     "Ghost replay framesJson",
   );
 
-  const [inserted] = await db
-    .insert(ghostReplays)
-    .values({
-      projectId: project.id,
-      userId: user.id,
-      boardKey: body.boardKey,
-      title: body.title,
-      durationMs: body.durationMs,
-      score: body.score,
-      tickRateHz: body.tickRateHz,
-      framesJson: body.frames,
-      framesSha256: sha256,
-      metadataJson: body.metadata ?? {},
-    })
-    .returning();
+  const inserted = await db.transaction(async (tx) => {
+    const [created] = await tx
+      .insert(ghostReplays)
+      .values({
+        projectId: project.id,
+        userId: user.id,
+        boardKey: body.boardKey,
+        title: body.title,
+        durationMs: body.durationMs,
+        score: body.score,
+        tickRateHz: body.tickRateHz,
+        framesJson: body.frames,
+        framesSha256: sha256,
+        metadataJson: body.metadata ?? {},
+      })
+      .returning();
+
+    if (!created) {
+      return null;
+    }
+
+    const [board] = await tx
+      .select({ sortDirection: projectLeaderboards.sortDirection })
+      .from(projectLeaderboards)
+      .where(
+        and(
+          eq(projectLeaderboards.projectId, project.id),
+          eq(projectLeaderboards.boardKey, body.boardKey),
+        ),
+      )
+      .limit(1);
+
+    const scoreOrder =
+      board?.sortDirection === "ASC" ? asc(ghostReplays.score) : desc(ghostReplays.score);
+
+    const allUserBoardGhosts = await tx
+      .select({ id: ghostReplays.id })
+      .from(ghostReplays)
+      .where(
+        and(
+          eq(ghostReplays.userId, user.id),
+          eq(ghostReplays.projectId, project.id),
+          eq(ghostReplays.boardKey, body.boardKey),
+        ),
+      )
+      .orderBy(scoreOrder, desc(ghostReplays.createdAt));
+
+    if (allUserBoardGhosts.length > MAX_GHOST_REPLAYS_PER_USER_BOARD) {
+      const idsToPrune = allUserBoardGhosts
+        .slice(MAX_GHOST_REPLAYS_PER_USER_BOARD)
+        .map((g) => g.id);
+      await tx.delete(ghostReplays).where(inArray(ghostReplays.id, idsToPrune));
+    }
+
+    return created;
+  });
 
   if (!inserted) {
     throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to save ghost replay");

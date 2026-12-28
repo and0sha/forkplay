@@ -3,7 +3,23 @@ pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
 import {MockUSDC} from "../src/MockUSDC.sol";
+import {RevenueSplitDAG} from "../src/RevenueSplitDAG.sol";
 import {ListingAndCurationStake} from "../src/ListingAndCurationStake.sol";
+
+contract BlacklistableUSDC is MockUSDC {
+    mapping(address => bool) public blacklisted;
+
+    function setBlacklisted(address account, bool blocked) external {
+        blacklisted[account] = blocked;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (blacklisted[to] || blacklisted[from]) {
+            revert("USDC: blacklisted");
+        }
+        super._update(from, to, value);
+    }
+}
 
 contract StakeHandler is Test {
     ListingAndCurationStake public immutable stakeContract;
@@ -217,9 +233,10 @@ contract ListingAndCurationStakeTest is Test {
         vm.prank(locker);
         stakeContract.setCurationLock(stakeId, false);
 
-        // 2-step unbonding (7 days)
+        // 2-step unbonding (7 days) — referral eligibility revoked immediately upon request
         vm.startPrank(curator);
         stakeContract.requestUnstakeCuration(stakeId);
+        assertFalse(stakeContract.hasActiveCurationStake(curator, PROJECT_ID));
 
         vm.expectRevert(ListingAndCurationStake.UnbondingPeriodActive.selector);
         stakeContract.completeUnstakeCuration(stakeId);
@@ -231,7 +248,7 @@ contract ListingAndCurationStakeTest is Test {
         assertEq(usdc.balanceOf(curator), 500e6);
         assertFalse(stakeContract.hasActiveCurationStake(curator, PROJECT_ID));
 
-        // Re-stake with new salt and partial slash (2500 bps = 25%) defaulting to protocolTreasury
+        // Re-stake with new salt and partial slash (2500 bps = 25%) credits pull refund
         bytes32 salt2 = keccak256("salt-2");
         vm.prank(curator);
         bytes32 stakeId2 = stakeContract.stakeCuration(PROJECT_ID, salt2, 100e6);
@@ -239,8 +256,14 @@ contract ListingAndCurationStakeTest is Test {
 
         stakeContract.slashCuration(stakeId2, 2500, address(0));
         assertEq(usdc.balanceOf(treasury), 25e6);
-        assertEq(usdc.balanceOf(curator), 475e6);
+        assertEq(stakeContract.withdrawableRefunds(curator), 75e6);
+        assertEq(usdc.balanceOf(curator), 400e6);
         assertFalse(stakeContract.hasActiveCurationStake(curator, PROJECT_ID));
+
+        vm.prank(curator);
+        stakeContract.withdrawRefund();
+        assertEq(usdc.balanceOf(curator), 475e6);
+        assertEq(stakeContract.withdrawableRefunds(curator), 0);
 
         vm.prank(curator);
         vm.expectRevert(ListingAndCurationStake.StakeSlashed.selector);
@@ -261,6 +284,88 @@ contract ListingAndCurationStakeTest is Test {
         vm.expectRevert();
         stakeContract.slashCuration(keccak256("s"), 1000, treasury);
         vm.stopPrank();
+    }
+
+    function test_High18_PostListingBondBlocksFrontrunnerWhenSplitDagConfigured() public {
+        RevenueSplitDAG dag = new RevenueSplitDAG();
+        stakeContract.setSplitDag(address(dag));
+
+        // Unregistered project cannot have listing bond posted by attacker
+        vm.startPrank(attacker);
+        usdc.approve(address(stakeContract), 20e6);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
+        stakeContract.postListingBond(PROJECT_ID, 10e6);
+        vm.stopPrank();
+
+        // Register PROJECT_ID with payout = creator
+        dag.registerProject(PROJECT_ID, creator, bytes32(0), 0, 1000);
+
+        // Attacker still cannot frontrun creator's listing bond
+        vm.prank(attacker);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
+        stakeContract.postListingBond(PROJECT_ID, 10e6);
+
+        // Registered payout creator succeeds
+        vm.startPrank(creator);
+        usdc.approve(address(stakeContract), 10e6);
+        stakeContract.postListingBond(PROJECT_ID, 10e6);
+        vm.stopPrank();
+
+        (address depositor, uint256 amt, , bool active, , ) = stakeContract.listingBonds(
+            PROJECT_ID
+        );
+        assertEq(depositor, creator);
+        assertEq(amt, 10e6);
+        assertTrue(active);
+    }
+
+    function test_High18_UnbondingCuratorLosesReferralImmediatelyAndCanStillBeSlashed() public {
+        vm.startPrank(curator);
+        usdc.approve(address(stakeContract), 50e6);
+        bytes32 stakeId = stakeContract.stakeCuration(PROJECT_ID, LIST_SALT, 50e6);
+        assertTrue(stakeContract.hasActiveCurationStake(curator, PROJECT_ID));
+
+        stakeContract.requestUnstakeCuration(stakeId);
+        // Immediate revocation of referral eligibility while unbonding
+        assertFalse(stakeContract.hasActiveCurationStake(curator, PROJECT_ID));
+        vm.stopPrank();
+
+        // Slashing during the 7-day unbonding window still succeeds without underflow
+        stakeContract.slashCuration(stakeId, 5000, treasury);
+        assertEq(usdc.balanceOf(treasury), 25e6);
+        assertEq(stakeContract.withdrawableRefunds(curator), 25e6);
+        assertFalse(stakeContract.hasActiveCurationStake(curator, PROJECT_ID));
+
+        vm.prank(curator);
+        stakeContract.withdrawRefund();
+        assertEq(usdc.balanceOf(curator), 475e6);
+    }
+
+    function test_High18_BlacklistedCuratorDoesNotBrickSlashCuration() public {
+        BlacklistableUSDC blUsdc = new BlacklistableUSDC();
+        ListingAndCurationStake blStake = new ListingAndCurationStake(address(blUsdc));
+        blStake.setProtocolTreasury(treasury);
+
+        blUsdc.mint(curator, 100e6);
+        vm.startPrank(curator);
+        blUsdc.approve(address(blStake), 100e6);
+        bytes32 stakeId = blStake.stakeCuration(PROJECT_ID, LIST_SALT, 100e6);
+        vm.stopPrank();
+
+        // Blacklist curator on USDC before partial slash
+        blUsdc.setBlacklisted(curator, true);
+
+        // Partial slash (5000 bps = 50%) must NOT revert despite blacklisted curator
+        blStake.slashCuration(stakeId, 5000, treasury);
+        assertEq(blUsdc.balanceOf(treasury), 50e6);
+        assertEq(blStake.withdrawableRefunds(curator), 50e6);
+
+        // Once unblacklisted, curator can pull refund
+        blUsdc.setBlacklisted(curator, false);
+        vm.prank(curator);
+        blStake.withdrawRefund();
+        assertEq(blUsdc.balanceOf(curator), 50e6);
+        assertEq(blStake.withdrawableRefunds(curator), 0);
     }
 }
 

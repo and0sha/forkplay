@@ -7,6 +7,7 @@ import {
   computeOnChainStakeIdV2,
   MAX_DAG_DEPTH,
   MAX_UPSTREAM_BPS,
+  MIN_DIRECT_PARENT_BPS,
   previewPaymentBreakdown,
   previewPaymentBreakdownUsdc,
   TOTAL_BPS,
@@ -35,7 +36,7 @@ describe("RevenueSplitDAG v2 differential parity suite", () => {
       { projectId: "iron-hollow", payout: ALICE, upstreamBps: 0, minUpstreamBps: 1500 },
       { projectId: "iron-hollow-coop", payout: BOB, upstreamBps: 2000, minUpstreamBps: 1500 },
       { projectId: "neon-hollow-2099", payout: CHARLIE, upstreamBps: 2000, minUpstreamBps: 1500 },
-      { projectId: "fork-4", payout: DAVE, upstreamBps: 1500, minUpstreamBps: 1500 },
+      { projectId: "fork-4", payout: DAVE, upstreamBps: 1600, minUpstreamBps: 1500 },
       { projectId: "fork-5", payout: EVE, upstreamBps: 2500, minUpstreamBps: 1500 },
       { projectId: "fork-6", payout: FRANK, upstreamBps: 3000, minUpstreamBps: 1500 },
     ]);
@@ -43,17 +44,12 @@ describe("RevenueSplitDAG v2 differential parity suite", () => {
     expect(depth5.depth).toBe(5);
     expect(depth5.totalBps).toBe(TOTAL_BPS);
 
-    // Exact Solidity output:
-    // D had: D=8500, A=1500 (B and C dropped to 0 and were omitted)
-    // E (2500) had: E=7500, D=1000, A=1500
-    // F (3000) pins A=1500, remainingUpstream=1500 across nonRootParentSum=8500:
-    // E = floor(7500*1500/8500) = 1323
-    // D = floor(1000*1500/8500) = 176
-    // F = 7000 + (1500 - 1323 - 176) = 7001
+    // Exact Solidity output (with MIN_DIRECT_PARENT_BPS = 100):
     expect(depth5.splits.map((s) => ({ recipient: s.recipient, bps: s.bps }))).toEqual([
-      { recipient: FRANK, bps: 7001 },
-      { recipient: EVE, bps: 1323 },
-      { recipient: DAVE, bps: 176 },
+      { recipient: FRANK, bps: 7002 },
+      { recipient: EVE, bps: 1335 },
+      { recipient: DAVE, bps: 162 },
+      { recipient: CHARLIE, bps: 1 },
       { recipient: ALICE, bps: 1500 },
     ]);
 
@@ -73,8 +69,8 @@ describe("RevenueSplitDAG v2 differential parity suite", () => {
 
     expect(chain.splits.map((s) => ({ recipient: s.recipient, bps: s.bps }))).toEqual([
       { recipient: DAVE, bps: 8001 },
-      { recipient: ALICE, bps: 1794 },
-      { recipient: BOB, bps: 205 },
+      { recipient: ALICE, bps: 1835 },
+      { recipient: BOB, bps: 164 },
     ]);
 
     // Guard: passing coalesced parentSplits without parentInternalSplits when rootProjectId was merged throws
@@ -210,7 +206,7 @@ describe("RevenueSplitDAG v2 differential parity suite", () => {
   });
 
   it("matches Solidity RevenueSplitDAG.previewSplit bit-for-bit on 8-hop prime chain and 997 base units", () => {
-    const ups = [0, 1501, 2333, 3777, 4999, 1500, 2777, 3333, 1999];
+    const ups = [0, 1501, 2333, 3777, 4999, 1600, 2777, 3333, 1999];
     const chain = ups.map((upstreamBps, idx) => ({
       projectId: `prime-8hop-${idx}`,
       payout: getAddress(`0x000000000000000000000000000000000000100${idx}`),
@@ -221,9 +217,9 @@ describe("RevenueSplitDAG v2 differential parity suite", () => {
     const flattened = buildFlattenedSplitsFromChain(chain);
     expect(flattened.splits.map((s) => ({ recipient: s.recipient, bps: s.bps }))).toEqual([
       { recipient: getAddress("0x0000000000000000000000000000000000001008"), bps: 8002 },
-      { recipient: getAddress("0x0000000000000000000000000000000000001007"), bps: 391 },
-      { recipient: getAddress("0x0000000000000000000000000000000000001006"), bps: 91 },
-      { recipient: getAddress("0x0000000000000000000000000000000000001005"), bps: 16 },
+      { recipient: getAddress("0x0000000000000000000000000000000000001007"), bps: 413 },
+      { recipient: getAddress("0x0000000000000000000000000000000000001006"), bps: 73 },
+      { recipient: getAddress("0x0000000000000000000000000000000000001005"), bps: 12 },
       { recipient: getAddress("0x0000000000000000000000000000000000001000"), bps: 1500 },
     ]);
 
@@ -236,12 +232,38 @@ describe("RevenueSplitDAG v2 differential parity suite", () => {
     expect(
       breakdown.entries.map((e) => ({ recipient: e.recipient, amount: e.amountBaseUnits })),
     ).toEqual([
-      { recipient: getAddress("0x0000000000000000000000000000000000001008"), amount: 786n },
-      { recipient: getAddress("0x0000000000000000000000000000000000001007"), amount: 38n },
-      { recipient: getAddress("0x0000000000000000000000000000000000001006"), amount: 8n },
+      { recipient: getAddress("0x0000000000000000000000000000000000001008"), amount: 785n },
+      { recipient: getAddress("0x0000000000000000000000000000000000001007"), amount: 40n },
+      { recipient: getAddress("0x0000000000000000000000000000000000001006"), amount: 7n },
       { recipient: getAddress("0x0000000000000000000000000000000000001005"), amount: 1n },
       { recipient: getAddress("0x0000000000000000000000000000000000001000"), amount: 147n },
       { recipient: CURATOR, amount: 17n },
+    ]);
+  });
+
+  it("HIGH-14: 2-hop root-floor pinning preserves direct parent's share (MIN_DIRECT_PARENT_BPS = 100)", () => {
+    expect(MIN_DIRECT_PARENT_BPS).toBe(100);
+
+    // 2-hop fork attempting upstreamBps == rootFloor (1500) would zero out BOB -> rejected
+    expect(() =>
+      buildFlattenedSplitsFromChain([
+        { projectId: "a", payout: ALICE, upstreamBps: 0, minUpstreamBps: 1500 },
+        { projectId: "b", payout: BOB, upstreamBps: 2000, minUpstreamBps: 1500 },
+        { projectId: "c", payout: CHARLIE, upstreamBps: 1500, minUpstreamBps: 1500 },
+      ]),
+    ).toThrow(/Insufficient upstreamBps/);
+
+    // Registering at rootFloor + MIN_DIRECT_PARENT_BPS (1600) preserves BOB >= 100 bps
+    const res = buildFlattenedSplitsFromChain([
+      { projectId: "a", payout: ALICE, upstreamBps: 0, minUpstreamBps: 1500 },
+      { projectId: "b", payout: BOB, upstreamBps: 2000, minUpstreamBps: 1500 },
+      { projectId: "c", payout: CHARLIE, upstreamBps: 1600, minUpstreamBps: 1500 },
+    ]);
+
+    expect(res.splits.map((s) => ({ recipient: s.recipient, bps: s.bps }))).toEqual([
+      { recipient: CHARLIE, bps: 8400 },
+      { recipient: BOB, bps: 100 },
+      { recipient: ALICE, bps: 1500 },
     ]);
   });
 });

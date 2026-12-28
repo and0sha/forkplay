@@ -1,13 +1,14 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
 import {
   ApiErrorCode,
   HeartbeatPlaytimeRequestSchema,
   StartPlaytimeSessionRequestSchema,
 } from "@forkplay/shared";
 import { evaluateHeartbeat, HEARTBEAT_SPAM_THRESHOLD_SECONDS } from "@forkplay/provenance";
-import { db, playtimeSessions, projects } from "../db/index.js";
+import { env } from "../config/env.js";
+import { db, playtimeSessions, projects, users } from "../db/index.js";
 import { optionalAuth } from "../services/auth/session.js";
 import { recalculateProjectDiscoveryScore } from "../services/discovery.js";
 import { recordServerInteractionBestEffort } from "../services/recommendations.js";
@@ -40,7 +41,31 @@ function getAndUpdateFastHeartbeatCount(
 }
 
 function hashIp(ip: string): string {
-  return createHash("sha256").update(ip).digest("hex");
+  return createHmac("sha256", env.SESSION_SECRET).update(ip).digest("hex");
+}
+
+function assertPublicProjectForTelemetry(project: typeof projects.$inferSelect): void {
+  if (project.discoveryStatus === "FROZEN" || project.discoveryStatus === "BANNED") {
+    throw new AppError(
+      403,
+      ApiErrorCode.PROJECT_FROZEN,
+      `Telemetry blocked: project is ${project.discoveryStatus}`,
+    );
+  }
+  if (project.discoveryStatus === "SUSPECTED_PARASITE") {
+    throw new AppError(
+      403,
+      ApiErrorCode.PARASITE_DETECTED,
+      "Telemetry blocked: project is under provenance review",
+    );
+  }
+  if (project.discoveryStatus !== "PUBLIC") {
+    throw new AppError(
+      403,
+      ApiErrorCode.FORBIDDEN,
+      "Playtime telemetry is only enabled for PUBLIC projects",
+    );
+  }
 }
 
 export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
@@ -48,6 +73,7 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
     const user = await optionalAuth(request);
     const body = StartPlaytimeSessionRequestSchema.parse(request.body);
     const project = await getProjectBySlugOrThrow(body.projectSlug);
+    assertPublicProjectForTelemetry(project);
 
     const now = new Date();
     const sessionToken = randomBytes(24).toString("hex");
@@ -100,6 +126,55 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
         throw new AppError(404, ApiErrorCode.NOT_FOUND, "Playtime session not found");
       }
 
+      const callerUserId = user?.id ?? null;
+      if (session.userId !== callerUserId) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Playtime session does not belong to the authenticated caller",
+        );
+      }
+
+      const [projectRow] = await tx
+        .select()
+        .from(projects)
+        .where(eq(projects.id, session.projectId))
+        .limit(1);
+      if (!projectRow) {
+        throw new AppError(404, ApiErrorCode.NOT_FOUND, "Project not found");
+      }
+      assertPublicProjectForTelemetry(projectRow);
+
+      let accountReputation = 20;
+      if (session.userId !== null) {
+        const [latestForUserProject] = await tx
+          .select({ id: playtimeSessions.id })
+          .from(playtimeSessions)
+          .where(
+            and(
+              eq(playtimeSessions.userId, session.userId),
+              eq(playtimeSessions.projectId, session.projectId),
+            ),
+          )
+          .orderBy(desc(playtimeSessions.startedAt), desc(playtimeSessions.id))
+          .limit(1);
+
+        if (latestForUserProject && latestForUserProject.id !== session.id) {
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            "Max 1 active playtime session per user and project is permitted; session superseded",
+          );
+        }
+
+        const [sessionOwner] = await tx
+          .select({ reputationScore: users.reputationScore })
+          .from(users)
+          .where(eq(users.id, session.userId))
+          .limit(1);
+        accountReputation = sessionOwner?.reputationScore ?? 20;
+      }
+
       const now = new Date();
       const activeWindowCutoff = new Date(now.getTime() - 5 * 60 * 1000);
 
@@ -129,7 +204,7 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
         now,
         sessionDurationSeconds: session.durationSeconds,
         activeSessionCountForIp,
-        accountReputation: user?.reputationScore ?? 100,
+        accountReputation,
         recentFastHeartbeatCount,
       });
 

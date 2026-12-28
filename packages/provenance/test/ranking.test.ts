@@ -165,4 +165,85 @@ describe("Anti-Sybil Heartbeat Filter", () => {
     expect(res.verified).toBe(false);
     expect(res.acceptedDeltaSeconds).toBe(0);
   });
+
+  it("HIGH-21: enforces >=10s minimum interval, <=12h duration cap, and [0, 100] accountReputation clamping", () => {
+    const prev = new Date("2026-01-01T00:00:00.000Z");
+
+    // 5s interval (<10s minimum) is flagged and rejected even with recentFastHeartbeatCount = 0 or NaN
+    const fiveSec = evaluateHeartbeat({
+      previousHeartbeatAt: prev,
+      now: new Date(prev.getTime() + 5_000),
+      sessionDurationSeconds: 100,
+      activeSessionCountForIp: 1,
+      recentFastHeartbeatCount: Number.NaN,
+    });
+    expect(fiveSec.flags).toContain("HEARTBEAT_TOO_FAST");
+    expect(fiveSec.verified).toBe(false);
+    expect(fiveSec.acceptedDeltaSeconds).toBe(0);
+    expect(fiveSec.sybilScore).toBeGreaterThanOrEqual(0.6);
+
+    // Exactly 10s interval is accepted cleanly
+    const tenSec = evaluateHeartbeat({
+      previousHeartbeatAt: prev,
+      now: new Date(prev.getTime() + 10_000),
+      sessionDurationSeconds: 100,
+      activeSessionCountForIp: 1,
+    });
+    expect(tenSec.flags).toEqual([]);
+    expect(tenSec.verified).toBe(true);
+    expect(tenSec.acceptedDeltaSeconds).toBe(10);
+
+    // Session duration near 12h rejects overflow and Infinity
+    const almostFull = evaluateHeartbeat({
+      previousHeartbeatAt: prev,
+      now: new Date(prev.getTime() + 60_000),
+      sessionDurationSeconds: MAX_CONTINUOUS_SESSION_SECONDS - 30,
+      activeSessionCountForIp: 1,
+    });
+    expect(almostFull.flags).toContain("CONTINUOUS_BOT_RUN");
+    expect(almostFull.verified).toBe(false);
+    expect(almostFull.acceptedDeltaSeconds).toBe(0);
+
+    const infDuration = evaluateHeartbeat({
+      previousHeartbeatAt: prev,
+      now: new Date(prev.getTime() + 30_000),
+      sessionDurationSeconds: Number.POSITIVE_INFINITY,
+      activeSessionCountForIp: 1,
+    });
+    expect(infDuration.flags).toContain("CONTINUOUS_BOT_RUN");
+    expect(infDuration.verified).toBe(false);
+    expect(infDuration.acceptedDeltaSeconds).toBe(0);
+
+    // Account reputation clamping: negative, NaN -> clamped to 0 (LOW_REPUTATION, +0.35); >100 -> 100
+    const negRep = evaluateHeartbeat({
+      previousHeartbeatAt: prev,
+      now: new Date(prev.getTime() + 30_000),
+      sessionDurationSeconds: 60,
+      activeSessionCountForIp: 1,
+      accountReputation: -50,
+    });
+    expect(negRep.flags).toContain("LOW_REPUTATION");
+    expect(negRep.sybilScore).toBe(0.35);
+
+    const nanRep = evaluateHeartbeat({
+      previousHeartbeatAt: prev,
+      now: new Date(prev.getTime() + 30_000),
+      sessionDurationSeconds: 60,
+      activeSessionCountForIp: 1,
+      accountReputation: Number.NaN,
+    });
+    expect(nanRep.flags).toContain("LOW_REPUTATION");
+    expect(nanRep.sybilScore).toBe(0.35);
+
+    const highRep = evaluateHeartbeat({
+      previousHeartbeatAt: prev,
+      now: new Date(prev.getTime() + 30_000),
+      sessionDurationSeconds: 60,
+      activeSessionCountForIp: 1,
+      accountReputation: 250,
+    });
+    expect(highRep.flags).toEqual([]);
+    expect(highRep.sybilScore).toBe(0);
+    expect(highRep.verified).toBe(true);
+  });
 });

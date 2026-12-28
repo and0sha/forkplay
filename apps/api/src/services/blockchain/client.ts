@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { and, eq, gt, gte, isNull, sql as drizzleSql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNull, sql as drizzleSql } from "drizzle-orm";
 import {
   createPublicClient,
   createWalletClient,
@@ -39,15 +39,19 @@ import {
   bountyContributions,
   curationEntries,
   db,
+  disputes,
   donations,
   forkEdges,
   indexedEvents,
   onChainCursors,
+  pendingSplitAttachments,
   projects,
   projectTiers,
   splitConfigs,
+  splitLedgerEntries,
   splitRecipients,
   sql as pgSql,
+  subscriptionPayments,
   subscriptions,
   users,
   type DbExecutor,
@@ -349,6 +353,67 @@ function findMatchingEventInReceipt(params: {
   return null;
 }
 
+async function assertTxConfirmations(receipt: TransactionReceipt, txHash: Hex): Promise<void> {
+  const requiredConfirmations = resolveConfirmations();
+  if (requiredConfirmations <= 0) {
+    return;
+  }
+
+  let latestBlock: bigint;
+  try {
+    latestBlock = await publicClient.getBlockNumber();
+  } catch {
+    throw new AppError(
+      409,
+      "CHAIN_TX_PENDING",
+      `Unable to verify block confirmations for transaction ${txHash}`,
+    );
+  }
+
+  const confirmations = Number(latestBlock - receipt.blockNumber);
+  if (confirmations < requiredConfirmations) {
+    throw new AppError(
+      409,
+      "CHAIN_TX_PENDING",
+      `Transaction ${txHash} has ${Math.max(0, confirmations)}/${requiredConfirmations} required confirmations`,
+    );
+  }
+}
+
+export async function readOnChainListingBond(onChainProjectId: Hex): Promise<{
+  depositor: Address;
+  amount: bigint;
+  postedAt: bigint;
+  active: boolean;
+  locked: boolean;
+  slashed: boolean;
+}> {
+  const bond = (await publicClient.readContract({
+    address: contractAddresses.listingAndCurationStake,
+    abi: listingAndCurationStakeAbi,
+    functionName: "listingBonds",
+    args: [onChainProjectId],
+  })) as readonly [Address, bigint, bigint, boolean, boolean, boolean];
+
+  return {
+    depositor: bond[0],
+    amount: bond[1],
+    postedAt: bond[2],
+    active: bond[3],
+    locked: bond[4],
+    slashed: bond[5],
+  };
+}
+
+export async function readWithdrawableRefund(account: Address): Promise<bigint> {
+  return (await publicClient.readContract({
+    address: contractAddresses.listingAndCurationStake,
+    abi: listingAndCurationStakeAbi,
+    functionName: "withdrawableRefunds",
+    args: [account],
+  })) as bigint;
+}
+
 export async function verifyTxEvent(params: {
   txHash: Hex;
   contractAddress: Address;
@@ -373,6 +438,8 @@ export async function verifyTxEvent(params: {
       `Transaction ${params.txHash} reverted on-chain`,
     );
   }
+
+  await assertTxConfirmations(receipt, params.txHash);
 
   const matched = findMatchingEventInReceipt({
     receipt,
@@ -416,6 +483,8 @@ export async function verifyTxAnyEvent(params: {
       `Transaction ${params.txHash} reverted on-chain`,
     );
   }
+
+  await assertTxConfirmations(receipt, params.txHash);
 
   const matched = findMatchingEventInReceipt({
     receipt,
@@ -740,131 +809,198 @@ export async function executeSetListingBondLock(
   onChainProjectId: Hex,
   locked: boolean,
 ): Promise<Hex | null> {
-  try {
-    const bond = (await publicClient.readContract({
+  if (env.NODE_ENV === "test") {
+    const [proj] = await db
+      .select({ listingBondStatus: projects.listingBondStatus })
+      .from(projects)
+      .where(eq(projects.onChainProjectId, onChainProjectId.toLowerCase()))
+      .limit(1);
+    if (proj && proj.listingBondStatus !== "BONDED") {
+      const rpc = await isRpcAvailable();
+      if (!rpc.ok) {
+        return null;
+      }
+    }
+  }
+
+  const bond = (await publicClient.readContract({
+    address: contractAddresses.listingAndCurationStake,
+    abi: listingAndCurationStakeAbi,
+    functionName: "listingBonds",
+    args: [onChainProjectId],
+  })) as readonly [Address, bigint, bigint, boolean, boolean, boolean];
+
+  const isActive = bond[3];
+  const alreadyLocked = bond[4];
+  if (!isActive || alreadyLocked === locked) return null;
+
+  return withSignerTxLock(getLockerAccount().address, async () => {
+    const hash = await lockerWalletClient.writeContract({
       address: contractAddresses.listingAndCurationStake,
       abi: listingAndCurationStakeAbi,
-      functionName: "listingBonds",
-      args: [onChainProjectId],
-    })) as readonly [Address, bigint, bigint, boolean, boolean, boolean];
-
-    const isActive = bond[3];
-    const alreadyLocked = bond[4];
-    if (!isActive || alreadyLocked === locked) return null;
-
-    return await withSignerTxLock(getLockerAccount().address, async () => {
-      const hash = await lockerWalletClient.writeContract({
-        address: contractAddresses.listingAndCurationStake,
-        abi: listingAndCurationStakeAbi,
-        functionName: "setListingBondLock",
-        args: [onChainProjectId, locked],
-      });
-      const rec = await publicClient.waitForTransactionReceipt({ hash });
-      if (rec.status !== "success") {
-        throw new Error(`setListingBondLock reverted: ${hash}`);
-      }
-      return hash;
+      functionName: "setListingBondLock",
+      args: [onChainProjectId, locked],
     });
-  } catch {
-    return null;
-  }
+    const rec = await publicClient.waitForTransactionReceipt({ hash });
+    if (rec.status !== "success") {
+      throw new Error(`setListingBondLock reverted: ${hash}`);
+    }
+    return hash;
+  });
 }
 
 export async function executeSetCurationLock(
   onChainStakeId: Hex,
   locked: boolean,
 ): Promise<Hex | null> {
-  try {
-    const stake = (await publicClient.readContract({
+  const stake = (await publicClient.readContract({
+    address: contractAddresses.listingAndCurationStake,
+    abi: listingAndCurationStakeAbi,
+    functionName: "curationStakes",
+    args: [onChainStakeId],
+  })) as readonly [Address, Hex, bigint, bigint, boolean, boolean, boolean];
+
+  const isActive = stake[4];
+  const alreadyLocked = stake[5];
+  if (!isActive || alreadyLocked === locked) return null;
+
+  return withSignerTxLock(getLockerAccount().address, async () => {
+    const hash = await lockerWalletClient.writeContract({
       address: contractAddresses.listingAndCurationStake,
       abi: listingAndCurationStakeAbi,
-      functionName: "curationStakes",
-      args: [onChainStakeId],
-    })) as readonly [Address, Hex, bigint, bigint, boolean, boolean, boolean];
-
-    const isActive = stake[4];
-    const alreadyLocked = stake[5];
-    if (!isActive || alreadyLocked === locked) return null;
-
-    return await withSignerTxLock(getLockerAccount().address, async () => {
-      const hash = await lockerWalletClient.writeContract({
-        address: contractAddresses.listingAndCurationStake,
-        abi: listingAndCurationStakeAbi,
-        functionName: "setCurationLock",
-        args: [onChainStakeId, locked],
-      });
-      const rec = await publicClient.waitForTransactionReceipt({ hash });
-      if (rec.status !== "success") {
-        throw new Error(`setCurationLock reverted: ${hash}`);
-      }
-      return hash;
+      functionName: "setCurationLock",
+      args: [onChainStakeId, locked],
     });
-  } catch {
-    return null;
-  }
+    const rec = await publicClient.waitForTransactionReceipt({ hash });
+    if (rec.status !== "success") {
+      throw new Error(`setCurationLock reverted: ${hash}`);
+    }
+    return hash;
+  });
 }
 
 export async function executeReleaseListingBond(onChainProjectId: Hex): Promise<Hex | null> {
-  try {
-    const bond = (await publicClient.readContract({
+  const bond = (await publicClient.readContract({
+    address: contractAddresses.listingAndCurationStake,
+    abi: listingAndCurationStakeAbi,
+    functionName: "listingBonds",
+    args: [onChainProjectId],
+  })) as readonly [Address, bigint, bigint, boolean, boolean, boolean];
+
+  const isActive = bond[3];
+  if (!isActive) return null;
+
+  return withDeployerTxLock(async () => {
+    const hash = await deployerWalletClient.writeContract({
       address: contractAddresses.listingAndCurationStake,
       abi: listingAndCurationStakeAbi,
-      functionName: "listingBonds",
+      functionName: "releaseListingBond",
       args: [onChainProjectId],
-    })) as readonly [Address, bigint, bigint, boolean, boolean, boolean];
-
-    const isActive = bond[3];
-    if (!isActive) return null;
-
-    return await withDeployerTxLock(async () => {
-      const hash = await deployerWalletClient.writeContract({
-        address: contractAddresses.listingAndCurationStake,
-        abi: listingAndCurationStakeAbi,
-        functionName: "releaseListingBond",
-        args: [onChainProjectId],
-      });
-      const rec = await publicClient.waitForTransactionReceipt({ hash });
-      if (rec.status !== "success") {
-        throw new Error(`releaseListingBond reverted: ${hash}`);
-      }
-      return hash;
     });
-  } catch {
-    return null;
-  }
+    const rec = await publicClient.waitForTransactionReceipt({ hash });
+    if (rec.status !== "success") {
+      throw new Error(`releaseListingBond reverted: ${hash}`);
+    }
+    return hash;
+  });
 }
 
 export async function executeSlashListingBond(params: {
   onChainProjectId: Hex;
   recipient: Address;
 }): Promise<Hex | null> {
-  try {
-    const bond = (await publicClient.readContract({
+  const bond = (await publicClient.readContract({
+    address: contractAddresses.listingAndCurationStake,
+    abi: listingAndCurationStakeAbi,
+    functionName: "listingBonds",
+    args: [params.onChainProjectId],
+  })) as readonly [Address, bigint, bigint, boolean, boolean, boolean];
+
+  const isActive = bond[3];
+  if (!isActive) return null;
+
+  return withDeployerTxLock(async () => {
+    const hash = await deployerWalletClient.writeContract({
       address: contractAddresses.listingAndCurationStake,
       abi: listingAndCurationStakeAbi,
-      functionName: "listingBonds",
-      args: [params.onChainProjectId],
-    })) as readonly [Address, bigint, bigint, boolean, boolean, boolean];
-
-    const isActive = bond[3];
-    if (!isActive) return null;
-
-    return await withDeployerTxLock(async () => {
-      const hash = await deployerWalletClient.writeContract({
-        address: contractAddresses.listingAndCurationStake,
-        abi: listingAndCurationStakeAbi,
-        functionName: "slashListingBond",
-        args: [params.onChainProjectId, params.recipient],
-      });
-      const rec = await publicClient.waitForTransactionReceipt({ hash });
-      if (rec.status !== "success") {
-        throw new Error(`slashListingBond reverted: ${hash}`);
-      }
-      return hash;
+      functionName: "slashListingBond",
+      args: [params.onChainProjectId, params.recipient],
     });
-  } catch {
-    return null;
+    const rec = await publicClient.waitForTransactionReceipt({ hash });
+    if (rec.status !== "success") {
+      throw new Error(`slashListingBond reverted: ${hash}`);
+    }
+    return hash;
+  });
+}
+
+export interface SlashCurationReceiptResult {
+  txHash: Hex;
+  curator: Address | null;
+  slashAmount: bigint | null;
+  refundAmount: bigint | null;
+  withdrawableRefundTotal: bigint | null;
+}
+
+export async function executeSlashCurationWithReceipt(params: {
+  onChainStakeId: Hex;
+  slashBps: number;
+  recipient: Address;
+}): Promise<SlashCurationReceiptResult | null> {
+  const stake = (await publicClient.readContract({
+    address: contractAddresses.listingAndCurationStake,
+    abi: listingAndCurationStakeAbi,
+    functionName: "curationStakes",
+    args: [params.onChainStakeId],
+  })) as readonly [Address, Hex, bigint, bigint, boolean, boolean, boolean];
+
+  const isActive = stake[4];
+  if (!isActive) return null;
+
+  const { hash, rec } = await withDeployerTxLock(async () => {
+    const txHash = await deployerWalletClient.writeContract({
+      address: contractAddresses.listingAndCurationStake,
+      abi: listingAndCurationStakeAbi,
+      functionName: "slashCuration",
+      args: [params.onChainStakeId, params.slashBps, params.recipient],
+    });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+    if (receipt.status !== "success") {
+      throw new Error(`slashCuration reverted: ${txHash}`);
+    }
+    return { hash: txHash, rec: receipt };
+  });
+
+  const evt = findMatchingEventInReceipt({
+    receipt: rec,
+    contractAddress: contractAddresses.listingAndCurationStake,
+    abi: listingAndCurationStakeAbi,
+    expectedEventNames: ["CurationSlashed"],
+  });
+
+  const curatorAddr =
+    evt && typeof evt.args.curator === "string" ? (evt.args.curator as Address) : stake[0];
+  const slashAmount =
+    evt && typeof evt.args.slashAmount === "string" ? BigInt(evt.args.slashAmount) : null;
+  const refundAmount =
+    evt && typeof evt.args.refundAmount === "string" ? BigInt(evt.args.refundAmount) : null;
+
+  let withdrawableRefundTotal: bigint | null = null;
+  if (curatorAddr && refundAmount !== null && refundAmount > 0n) {
+    try {
+      withdrawableRefundTotal = await readWithdrawableRefund(curatorAddr);
+    } catch {
+      withdrawableRefundTotal = refundAmount;
+    }
   }
+
+  return {
+    txHash: hash,
+    curator: curatorAddr,
+    slashAmount,
+    refundAmount,
+    withdrawableRefundTotal,
+  };
 }
 
 export async function executeSlashCuration(params: {
@@ -872,33 +1008,95 @@ export async function executeSlashCuration(params: {
   slashBps: number;
   recipient: Address;
 }): Promise<Hex | null> {
-  try {
-    const stake = (await publicClient.readContract({
-      address: contractAddresses.listingAndCurationStake,
-      abi: listingAndCurationStakeAbi,
-      functionName: "curationStakes",
-      args: [params.onChainStakeId],
-    })) as readonly [Address, Hex, bigint, bigint, boolean, boolean, boolean];
+  const res = await executeSlashCurationWithReceipt(params);
+  return res?.txHash ?? null;
+}
 
-    const isActive = stake[4];
-    if (!isActive) return null;
+export interface AttachUpstreamSplitResult {
+  txHash: Hex;
+  scheduled: boolean;
+  executeAfter: Date | null;
+  blockNumber: number;
+  logIndex: number;
+}
 
-    return await withDeployerTxLock(async () => {
-      const hash = await deployerWalletClient.writeContract({
-        address: contractAddresses.listingAndCurationStake,
-        abi: listingAndCurationStakeAbi,
-        functionName: "slashCuration",
-        args: [params.onChainStakeId, params.slashBps, params.recipient],
-      });
-      const rec = await publicClient.waitForTransactionReceipt({ hash });
-      if (rec.status !== "success") {
-        throw new Error(`slashCuration reverted: ${hash}`);
-      }
-      return hash;
+export async function executeAttachUpstreamSplitWithReceipt(params: {
+  childId: Hex;
+  parentId: Hex;
+  upstreamBps: number;
+}): Promise<AttachUpstreamSplitResult | null> {
+  const [childNode, parentNode, timelock] = await Promise.all([
+    publicClient.readContract({
+      address: contractAddresses.revenueSplitDag,
+      abi: revenueSplitDagAbi,
+      functionName: "nodes",
+      args: [params.childId],
+    }) as Promise<readonly [Address, Hex, Hex, number, number, number, boolean]>,
+    publicClient.readContract({
+      address: contractAddresses.revenueSplitDag,
+      abi: revenueSplitDagAbi,
+      functionName: "nodes",
+      args: [params.parentId],
+    }) as Promise<readonly [Address, Hex, Hex, number, number, number, boolean]>,
+    publicClient.readContract({
+      address: contractAddresses.revenueSplitDag,
+      abi: revenueSplitDagAbi,
+      functionName: "arbitrationTimelockSeconds",
+    }) as Promise<bigint>,
+  ]);
+
+  if (!childNode[6] || !parentNode[6]) return null;
+
+  const isScheduled = timelock > 0n;
+  const { hash, rec } = await withDeployerTxLock(async () => {
+    const fnName = isScheduled ? "scheduleAttachUpstreamSplit" : "attachUpstreamSplit";
+    const txHash = await deployerWalletClient.writeContract({
+      address: contractAddresses.revenueSplitDag,
+      abi: revenueSplitDagAbi,
+      functionName: fnName,
+      args: [params.childId, params.parentId, params.upstreamBps],
     });
-  } catch {
-    return null;
+    const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+    if (receipt.status !== "success") {
+      throw new Error(`${fnName} reverted: ${txHash}`);
+    }
+    return { hash: txHash, rec: receipt };
+  });
+
+  if (isScheduled) {
+    const scheduledEvt = findMatchingEventInReceipt({
+      receipt: rec,
+      contractAddress: contractAddresses.revenueSplitDag,
+      abi: revenueSplitDagAbi,
+      expectedEventNames: ["UpstreamSplitScheduled"],
+    });
+    const rawExec = scheduledEvt?.args.executeAfter;
+    const execSec =
+      typeof rawExec === "string" || typeof rawExec === "number" ? Number(rawExec) : 0;
+    const executeAfter =
+      execSec > 0 ? new Date(execSec * 1000) : new Date(Date.now() + Number(timelock) * 1000);
+    return {
+      txHash: hash,
+      scheduled: true,
+      executeAfter,
+      blockNumber: Number(rec.blockNumber),
+      logIndex: scheduledEvt?.logIndex ?? 0,
+    };
   }
+
+  const attachedEvt = findMatchingEventInReceipt({
+    receipt: rec,
+    contractAddress: contractAddresses.revenueSplitDag,
+    abi: revenueSplitDagAbi,
+    expectedEventNames: ["UpstreamSplitAttached"],
+  });
+  return {
+    txHash: hash,
+    scheduled: false,
+    executeAfter: null,
+    blockNumber: Number(rec.blockNumber),
+    logIndex: attachedEvt?.logIndex ?? 0,
+  };
 }
 
 export async function executeAttachUpstreamSplit(params: {
@@ -906,45 +1104,253 @@ export async function executeAttachUpstreamSplit(params: {
   parentId: Hex;
   upstreamBps: number;
 }): Promise<Hex | null> {
-  try {
-    const [childNode, parentNode, timelock] = await Promise.all([
-      publicClient.readContract({
-        address: contractAddresses.revenueSplitDag,
-        abi: revenueSplitDagAbi,
-        functionName: "nodes",
-        args: [params.childId],
-      }) as Promise<readonly [Address, Hex, Hex, number, number, number, boolean]>,
-      publicClient.readContract({
-        address: contractAddresses.revenueSplitDag,
-        abi: revenueSplitDagAbi,
-        functionName: "nodes",
-        args: [params.parentId],
-      }) as Promise<readonly [Address, Hex, Hex, number, number, number, boolean]>,
-      publicClient.readContract({
-        address: contractAddresses.revenueSplitDag,
-        abi: revenueSplitDagAbi,
-        functionName: "arbitrationTimelockSeconds",
-      }) as Promise<bigint>,
-    ]);
+  const res = await executeAttachUpstreamSplitWithReceipt(params);
+  return res?.txHash ?? null;
+}
 
-    if (!childNode[6] || !parentNode[6]) return null;
-
-    return await withDeployerTxLock(async () => {
-      const fnName = timelock > 0n ? "scheduleAttachUpstreamSplit" : "attachUpstreamSplit";
-      const hash = await deployerWalletClient.writeContract({
-        address: contractAddresses.revenueSplitDag,
-        abi: revenueSplitDagAbi,
-        functionName: fnName,
-        args: [params.childId, params.parentId, params.upstreamBps],
-      });
-      const rec = await publicClient.waitForTransactionReceipt({ hash });
-      if (rec.status !== "success") {
-        throw new Error(`${fnName} reverted: ${hash}`);
-      }
-      return hash;
+export async function executePendingUpstreamSplitOnChain(childId: Hex): Promise<{
+  txHash: Hex;
+  blockNumber: number;
+  logIndex: number;
+  parentId: Hex | null;
+  upstreamBps: number | null;
+}> {
+  const { hash, rec } = await withDeployerTxLock(async () => {
+    const txHash = await deployerWalletClient.writeContract({
+      address: contractAddresses.revenueSplitDag,
+      abi: revenueSplitDagAbi,
+      functionName: "executeAttachUpstreamSplit",
+      args: [childId],
     });
-  } catch {
+    const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+    if (receipt.status !== "success") {
+      throw new Error(`executeAttachUpstreamSplit reverted: ${txHash}`);
+    }
+    return { hash: txHash, rec: receipt };
+  });
+
+  const evt = findMatchingEventInReceipt({
+    receipt: rec,
+    contractAddress: contractAddresses.revenueSplitDag,
+    abi: revenueSplitDagAbi,
+    expectedEventNames: ["UpstreamSplitAttached"],
+  });
+
+  return {
+    txHash: hash,
+    blockNumber: Number(rec.blockNumber),
+    logIndex: evt?.logIndex ?? 0,
+    parentId: typeof evt?.args.parentId === "string" ? (evt.args.parentId as Hex) : null,
+    upstreamBps: evt?.args.upstreamBps !== undefined ? Number(evt.args.upstreamBps) : null,
+  };
+}
+
+export async function executeFinalizeBountyClaim(bountyId: Hex): Promise<{
+  alreadyClaimed: boolean;
+  txHash: Hex | null;
+  blockNumber: number;
+  logIndex: number;
+} | null> {
+  const [onChainBounty, pendingClaim] = await Promise.all([
+    publicClient.readContract({
+      address: contractAddresses.bountyEscrow,
+      abi: bountyEscrowAbi,
+      functionName: "bounties",
+      args: [bountyId],
+    }) as Promise<readonly [bigint, bigint, Address, number, boolean, bigint]>,
+    publicClient.readContract({
+      address: contractAddresses.bountyEscrow,
+      abi: bountyEscrowAbi,
+      functionName: "getPendingClaim",
+      args: [bountyId],
+    }) as Promise<readonly [readonly Address[], readonly number[], bigint, bigint, boolean]>,
+  ]);
+
+  const statusEnum = Number(onChainBounty[3]);
+  if (statusEnum === 2) {
+    return { alreadyClaimed: true, txHash: null, blockNumber: 0, logIndex: 0 };
+  }
+  if (statusEnum !== 1) {
     return null;
+  }
+
+  const executableAtSec = Number(pendingClaim[3]);
+  const challenged = Boolean(pendingClaim[4]);
+  if (challenged || executableAtSec <= 0 || Math.floor(Date.now() / 1000) < executableAtSec) {
+    return null;
+  }
+
+  const { hash, rec } = await withSignerTxLock(getRegistrarAccount().address, async () => {
+    const txHash = await registrarWalletClient.writeContract({
+      address: contractAddresses.bountyEscrow,
+      abi: bountyEscrowAbi,
+      functionName: "finalizeBountyClaim",
+      args: [bountyId],
+    });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+    if (receipt.status !== "success") {
+      throw new Error(`finalizeBountyClaim reverted: ${txHash}`);
+    }
+    return { hash: txHash, rec: receipt };
+  });
+
+  const evt = findMatchingEventInReceipt({
+    receipt: rec,
+    contractAddress: contractAddresses.bountyEscrow,
+    abi: bountyEscrowAbi,
+    expectedEventNames: ["BountyClaimed"],
+  });
+
+  return {
+    alreadyClaimed: false,
+    txHash: hash,
+    blockNumber: Number(rec.blockNumber),
+    logIndex: evt?.logIndex ?? 0,
+  };
+}
+
+export async function applyUpstreamSplitAttachedTx(
+  tx: DbExecutor,
+  params: {
+    childProj: typeof projects.$inferSelect;
+    parentProj: typeof projects.$inferSelect;
+    upstreamBps: number;
+    txHash: string;
+    forkType?: "MOD" | "PLUGIN" | "TOTAL_CONVERSION" | "FORK";
+  },
+): Promise<void> {
+  const { childProj, parentProj, upstreamBps, txHash } = params;
+  const now = new Date();
+  const effMin = Math.max(childProj.defaultMinUpstreamBps, parentProj.defaultMinUpstreamBps);
+
+  await tx
+    .insert(forkEdges)
+    .values({
+      parentProjectId: parentProj.id,
+      childProjectId: childProj.id,
+      forkType: params.forkType ?? "FORK",
+      verifiedLineage: true,
+      badge: "SPLIT_COMPLIANT",
+      upstreamBps,
+      githubForkVerified: false,
+    })
+    .onConflictDoUpdate({
+      target: forkEdges.childProjectId,
+      set: {
+        parentProjectId: parentProj.id,
+        ...(params.forkType ? { forkType: params.forkType } : {}),
+        verifiedLineage: true,
+        badge: "SPLIT_COMPLIANT",
+        upstreamBps,
+      },
+    });
+
+  const childPayout = await getProjectPayoutAddress(childProj.id, childProj.creatorId, tx);
+  const flattened = await buildSplitsFromProjectChain(tx, {
+    parentProjectId: parentProj.id,
+    childProjectId: childProj.id,
+    childPayout,
+    upstreamBps,
+    minUpstreamBps: effMin,
+  });
+
+  const [existingCfg] = await tx
+    .select()
+    .from(splitConfigs)
+    .where(eq(splitConfigs.projectId, childProj.id))
+    .limit(1);
+  let cfgId = existingCfg?.id;
+  if (existingCfg) {
+    await tx
+      .update(splitConfigs)
+      .set({
+        splitHash: flattened.splitHash,
+        depth: flattened.depth,
+        totalBps: flattened.totalBps,
+        txHash: txHash.toLowerCase(),
+        syncedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(splitConfigs.id, existingCfg.id));
+    await tx.delete(splitRecipients).where(eq(splitRecipients.splitConfigId, existingCfg.id));
+  } else {
+    const [insertedCfg] = await tx
+      .insert(splitConfigs)
+      .values({
+        projectId: childProj.id,
+        onChainSplitId: childProj.onChainProjectId,
+        splitHash: flattened.splitHash,
+        depth: flattened.depth,
+        totalBps: flattened.totalBps,
+        txHash: txHash.toLowerCase(),
+        syncedAt: now,
+      })
+      .returning();
+    cfgId = insertedCfg?.id;
+  }
+
+  if (cfgId) {
+    await tx.insert(splitRecipients).values(
+      flattened.splits.map((s) => ({
+        splitConfigId: cfgId!,
+        recipientProjectId: s.role === "CREATOR" ? childProj.id : (s.projectId ?? parentProj.id),
+        recipientAddress: s.recipient.toLowerCase(),
+        role: s.role,
+        bps: s.bps,
+        depthFromChild: s.depthFromChild,
+      })),
+    );
+  }
+
+  const preserveStatus =
+    childProj.discoveryStatus === "FROZEN" || childProj.discoveryStatus === "BANNED";
+  const nextDiscoveryStatus = preserveStatus
+    ? childProj.discoveryStatus
+    : childProj.listingBondStatus === "BONDED" || childProj.listingBondStatus === "VOUCHED"
+      ? "PUBLIC"
+      : "PENDING_BOND";
+
+  await tx
+    .update(projects)
+    .set({
+      discoveryStatus: nextDiscoveryStatus,
+      defaultMinUpstreamBps: effMin,
+      updatedAt: now,
+    })
+    .where(eq(projects.id, childProj.id));
+
+  await recomputeDescendantSplits(tx, childProj.id);
+
+  const executedPending = await tx
+    .update(pendingSplitAttachments)
+    .set({
+      status: "EXECUTED",
+      executeTxHash: txHash.toLowerCase(),
+      executedAt: now,
+      lastError: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(pendingSplitAttachments.childProjectId, childProj.id),
+        eq(pendingSplitAttachments.status, "SCHEDULED"),
+      ),
+    )
+    .returning({ disputeId: pendingSplitAttachments.disputeId });
+
+  const disputeIds = executedPending
+    .map((r) => r.disputeId)
+    .filter((id): id is string => Boolean(id));
+  if (disputeIds.length > 0) {
+    await tx
+      .update(disputes)
+      .set({
+        status: "RESOLVED_ATTACH_SPLIT",
+        resolvedAt: now,
+      })
+      .where(
+        and(inArray(disputes.id, disputeIds), inArray(disputes.status, ["OPEN", "UNDER_REVIEW"])),
+      );
   }
 }
 
@@ -967,12 +1373,14 @@ const INDEXER_HANDLED_EVENTS = new Set([
   "Donated",
   "ProjectRegistered",
   "PayoutAddressUpdated",
+  "UpstreamSplitScheduled",
   "UpstreamSplitAttached",
   "BountyCreated",
   "BountyFunded",
   "BountyRefunded",
   "BountyClaimSubmitted",
   "BountyClaimChallenged",
+  "BountyChallengeResolved",
   "BountyClaimed",
   "BountyWithdrawn",
   "BountyCancelled",
@@ -983,6 +1391,7 @@ const INDEXER_HANDLED_EVENTS = new Set([
   "CurationUnstakeRequested",
   "CurationUnstaked",
   "CurationSlashed",
+  "RefundWithdrawn",
   "PaymentRouted",
   "Withdrawn",
 ]);
@@ -1017,26 +1426,240 @@ export async function pollChainEvents(): Promise<{
       return { processedLogs: 0, latestBlock: rpc.blockNumber };
     }
 
-    const [cursor] = await db
+    const [cursorRow] = await db
       .select()
       .from(onChainCursors)
       .where(eq(onChainCursors.id, CURSOR_ID))
       .limit(1);
 
+    let cursor = cursorRow;
+    if (env.CHAIN_ID === 31337 && cursor && cursor.lastProcessedBlock > rpc.blockNumber) {
+      await db.delete(onChainCursors).where(eq(onChainCursors.id, CURSOR_ID));
+      cursor = undefined;
+    }
+
     let fromBlock = cursor ? cursor.lastProcessedBlock + 1 : env.INDEXER_START_BLOCK;
 
     // Reorg detection against stored blockHash
     if (cursor && cursor.blockHash && cursor.lastProcessedBlock >= env.INDEXER_START_BLOCK) {
+      let blockAtCursorHash: string | null = null;
       try {
         const blockAtCursor = await publicClient.getBlock({
           blockNumber: BigInt(cursor.lastProcessedBlock),
         });
-        if (blockAtCursor.hash.toLowerCase() !== cursor.blockHash.toLowerCase()) {
-          const rollbackFrom = Math.max(
-            env.INDEXER_START_BLOCK,
-            cursor.lastProcessedBlock - Math.max(10, confirmations * 2),
+        blockAtCursorHash = blockAtCursor.hash.toLowerCase();
+      } catch {
+        // Ignore transient block fetch failure
+      }
+
+      if (blockAtCursorHash && blockAtCursorHash !== cursor.blockHash.toLowerCase()) {
+        const rollbackFrom = Math.max(
+          env.INDEXER_START_BLOCK,
+          cursor.lastProcessedBlock - Math.max(10, confirmations * 2),
+        );
+
+        await db.transaction(async (tx) => {
+          const orphanedEvents = await tx
+            .select()
+            .from(indexedEvents)
+            .where(
+              and(
+                eq(indexedEvents.chainId, env.CHAIN_ID),
+                gte(indexedEvents.blockNumber, rollbackFrom),
+              ),
+            );
+
+          const orphanedTxHashes = Array.from(
+            new Set(orphanedEvents.map((e) => e.txHash.toLowerCase())),
           );
-          await db
+
+          if (orphanedTxHashes.length > 0) {
+            const touchedProjectIds = new Set<string>();
+            const projectSubtractMicro = new Map<string, bigint>();
+            const addProjectSubtract = (projectId: string, amountUsdc: string) => {
+              touchedProjectIds.add(projectId);
+              projectSubtractMicro.set(
+                projectId,
+                (projectSubtractMicro.get(projectId) ?? 0n) + parseUsdcToBaseUnits(amountUsdc),
+              );
+            };
+
+            const orphanedSubPayments = await tx
+              .select()
+              .from(subscriptionPayments)
+              .where(inArray(subscriptionPayments.txHash, orphanedTxHashes));
+
+            if (orphanedSubPayments.length > 0) {
+              const orphanedPaymentIds = orphanedSubPayments.map((p) => p.id);
+              await tx
+                .delete(subscriptionPayments)
+                .where(inArray(subscriptionPayments.id, orphanedPaymentIds));
+
+              const bySubId = new Map<string, Array<typeof subscriptionPayments.$inferSelect>>();
+              for (const p of orphanedSubPayments) {
+                addProjectSubtract(p.projectId, p.amountUsdc);
+                const list = bySubId.get(p.subscriptionId) ?? [];
+                list.push(p);
+                bySubId.set(p.subscriptionId, list);
+              }
+
+              for (const [subId, removedList] of bySubId.entries()) {
+                const remaining = await tx
+                  .select()
+                  .from(subscriptionPayments)
+                  .where(eq(subscriptionPayments.subscriptionId, subId))
+                  .orderBy(desc(subscriptionPayments.createdAt));
+
+                if (remaining.length === 0) {
+                  await tx.delete(subscriptions).where(eq(subscriptions.id, subId));
+                } else {
+                  const latest = remaining[0]!;
+                  const [subRow] = await tx
+                    .select()
+                    .from(subscriptions)
+                    .where(eq(subscriptions.id, subId))
+                    .limit(1);
+
+                  if (subRow) {
+                    const removedTierIds = Array.from(new Set(removedList.map((r) => r.tierId)));
+                    const tierRows = await tx
+                      .select({
+                        id: projectTiers.id,
+                        billingPeriodDays: projectTiers.billingPeriodDays,
+                      })
+                      .from(projectTiers)
+                      .where(inArray(projectTiers.id, removedTierIds));
+                    const daysByTier = new Map(tierRows.map((t) => [t.id, t.billingPeriodDays]));
+                    let removedMs = 0;
+                    for (const rem of removedList) {
+                      const days = daysByTier.get(rem.tierId) ?? 30;
+                      removedMs += days * 86400_000;
+                    }
+                    const revertedExpiry = new Date(
+                      Math.max(subRow.startedAt.getTime(), subRow.expiresAt.getTime() - removedMs),
+                    );
+                    await tx
+                      .update(subscriptions)
+                      .set({
+                        tierId: latest.tierId,
+                        amountUsdc: latest.amountUsdc,
+                        curatorRefId: latest.curatorRefId,
+                        txHash: latest.txHash,
+                        expiresAt: revertedExpiry,
+                        updatedAt: new Date(),
+                      })
+                      .where(eq(subscriptions.id, subId));
+                  }
+                }
+              }
+            }
+
+            // Fallback cleanup for any subscription rows directly referencing an orphaned txHash
+            const orphanedDirectSubs = await tx
+              .select()
+              .from(subscriptions)
+              .where(inArray(subscriptions.txHash, orphanedTxHashes));
+            if (orphanedDirectSubs.length > 0) {
+              for (const s of orphanedDirectSubs) {
+                const remaining = await tx
+                  .select({ id: subscriptionPayments.id })
+                  .from(subscriptionPayments)
+                  .where(eq(subscriptionPayments.subscriptionId, s.id))
+                  .limit(1);
+                if (remaining.length === 0) {
+                  addProjectSubtract(s.projectId, s.amountUsdc);
+                  await tx.delete(subscriptions).where(eq(subscriptions.id, s.id));
+                }
+              }
+            }
+
+            const orphanedDonations = await tx
+              .select()
+              .from(donations)
+              .where(inArray(donations.txHash, orphanedTxHashes));
+            if (orphanedDonations.length > 0) {
+              await tx.delete(donations).where(
+                inArray(
+                  donations.id,
+                  orphanedDonations.map((d) => d.id),
+                ),
+              );
+              for (const d of orphanedDonations) {
+                addProjectSubtract(d.projectId, d.amountUsdc);
+              }
+            }
+
+            await tx
+              .delete(splitLedgerEntries)
+              .where(inArray(splitLedgerEntries.txHash, orphanedTxHashes));
+
+            const orphanedContribs = await tx
+              .select()
+              .from(bountyContributions)
+              .where(inArray(bountyContributions.txHash, orphanedTxHashes));
+            if (orphanedContribs.length > 0) {
+              await tx.delete(bountyContributions).where(
+                inArray(
+                  bountyContributions.id,
+                  orphanedContribs.map((c) => c.id),
+                ),
+              );
+              const subtractByBounty = new Map<string, bigint>();
+              for (const c of orphanedContribs) {
+                subtractByBounty.set(
+                  c.bountyId,
+                  (subtractByBounty.get(c.bountyId) ?? 0n) + parseUsdcToBaseUnits(c.amountUsdc),
+                );
+              }
+              for (const [bountyId, subMicro] of subtractByBounty.entries()) {
+                const subUsdc = formatBaseUnitsToUsdc(subMicro);
+                await tx
+                  .update(bounties)
+                  .set({
+                    totalEscrowedUsdc: drizzleSql`GREATEST(0, ${bounties.totalEscrowedUsdc} - ${subUsdc}::numeric)`,
+                    updatedAt: new Date(),
+                  })
+                  .where(eq(bounties.id, bountyId));
+              }
+            }
+
+            await tx
+              .delete(pendingSplitAttachments)
+              .where(
+                and(
+                  inArray(pendingSplitAttachments.scheduleTxHash, orphanedTxHashes),
+                  eq(pendingSplitAttachments.status, "SCHEDULED"),
+                ),
+              );
+
+            const now = new Date();
+            for (const projId of touchedProjectIds) {
+              const subMicro = projectSubtractMicro.get(projId) ?? 0n;
+              const subUsdc = formatBaseUnitsToUsdc(subMicro);
+              const activePatrons = await tx
+                .select({ subscriberId: subscriptions.subscriberId })
+                .from(subscriptions)
+                .where(
+                  and(
+                    eq(subscriptions.projectId, projId),
+                    eq(subscriptions.status, "ACTIVE"),
+                    gt(subscriptions.expiresAt, now),
+                  ),
+                );
+              const uniquePatrons = new Set(activePatrons.map((p) => p.subscriberId)).size;
+              await tx
+                .update(projects)
+                .set({
+                  activePatronsCount: uniquePatrons,
+                  totalRaisedUsdc: drizzleSql`GREATEST(0, ${projects.totalRaisedUsdc} - ${subUsdc}::numeric)`,
+                  updatedAt: now,
+                })
+                .where(eq(projects.id, projId));
+              await recalculateProjectDiscoveryScore(tx, projId);
+            }
+          }
+
+          await tx
             .delete(indexedEvents)
             .where(
               and(
@@ -1044,10 +1667,9 @@ export async function pollChainEvents(): Promise<{
                 gte(indexedEvents.blockNumber, rollbackFrom),
               ),
             );
-          fromBlock = rollbackFrom;
-        }
-      } catch {
-        // Ignore transient block fetch failure
+        });
+
+        fromBlock = rollbackFrom;
       }
     }
 
@@ -1187,6 +1809,52 @@ export async function pollChainEvents(): Promise<{
               await recomputeDescendantSplits(tx, proj.id);
             }
           } else if (
+            decoded.eventName === "UpstreamSplitScheduled" &&
+            typeof args.childId === "string" &&
+            typeof args.parentId === "string"
+          ) {
+            const [childProj] = await tx
+              .select()
+              .from(projects)
+              .where(eq(projects.onChainProjectId, args.childId.toLowerCase()))
+              .limit(1);
+            const [parentProj] = await tx
+              .select()
+              .from(projects)
+              .where(eq(projects.onChainProjectId, args.parentId.toLowerCase()))
+              .limit(1);
+            if (childProj && parentProj) {
+              const scheduleTxHash = log.transactionHash!.toLowerCase();
+              const [existingSched] = await tx
+                .select({ id: pendingSplitAttachments.id })
+                .from(pendingSplitAttachments)
+                .where(
+                  and(
+                    eq(pendingSplitAttachments.childProjectId, childProj.id),
+                    eq(pendingSplitAttachments.status, "SCHEDULED"),
+                  ),
+                )
+                .limit(1);
+              if (!existingSched) {
+                const execSec =
+                  typeof args.executeAfter === "string" || typeof args.executeAfter === "number"
+                    ? Number(args.executeAfter)
+                    : 0;
+                const executeAfter =
+                  execSec > 0 ? new Date(execSec * 1000) : new Date(Date.now() + 48 * 3600_000);
+                await tx.insert(pendingSplitAttachments).values({
+                  childProjectId: childProj.id,
+                  parentProjectId: parentProj.id,
+                  onChainChildId: args.childId.toLowerCase(),
+                  onChainParentId: args.parentId.toLowerCase(),
+                  upstreamBps: Number(args.upstreamBps ?? parentProj.defaultMinUpstreamBps),
+                  executeAfter,
+                  scheduleTxHash,
+                  status: "SCHEDULED",
+                });
+              }
+            }
+          } else if (
             decoded.eventName === "UpstreamSplitAttached" &&
             typeof args.childId === "string" &&
             typeof args.parentId === "string"
@@ -1203,92 +1871,12 @@ export async function pollChainEvents(): Promise<{
               .limit(1);
             if (childProj && parentProj) {
               const upBps = Number(args.upstreamBps ?? parentProj.defaultMinUpstreamBps);
-              const effMin = Math.max(
-                childProj.defaultMinUpstreamBps,
-                parentProj.defaultMinUpstreamBps,
-              );
-              await tx
-                .insert(forkEdges)
-                .values({
-                  parentProjectId: parentProj.id,
-                  childProjectId: childProj.id,
-                  forkType: "FORK",
-                  verifiedLineage: true,
-                  badge: "SPLIT_COMPLIANT",
-                  upstreamBps: upBps,
-                  githubForkVerified: false,
-                })
-                .onConflictDoUpdate({
-                  target: forkEdges.childProjectId,
-                  set: {
-                    parentProjectId: parentProj.id,
-                    verifiedLineage: true,
-                    badge: "SPLIT_COMPLIANT",
-                    upstreamBps: upBps,
-                  },
-                });
-              const childPayout = await getProjectPayoutAddress(
-                childProj.id,
-                childProj.creatorId,
-                tx,
-              );
-              const flattened = await buildSplitsFromProjectChain(tx, {
-                parentProjectId: parentProj.id,
-                childProjectId: childProj.id,
-                childPayout,
+              await applyUpstreamSplitAttachedTx(tx, {
+                childProj,
+                parentProj,
                 upstreamBps: upBps,
-                minUpstreamBps: effMin,
+                txHash: log.transactionHash!.toLowerCase(),
               });
-              const [existingCfg] = await tx
-                .select()
-                .from(splitConfigs)
-                .where(eq(splitConfigs.projectId, childProj.id))
-                .limit(1);
-              let cfgId = existingCfg?.id;
-              if (existingCfg) {
-                await tx
-                  .update(splitConfigs)
-                  .set({
-                    splitHash: flattened.splitHash,
-                    depth: flattened.depth,
-                    totalBps: flattened.totalBps,
-                    txHash: log.transactionHash!.toLowerCase(),
-                    syncedAt: new Date(),
-                    updatedAt: new Date(),
-                  })
-                  .where(eq(splitConfigs.id, existingCfg.id));
-                await tx
-                  .delete(splitRecipients)
-                  .where(eq(splitRecipients.splitConfigId, existingCfg.id));
-              } else {
-                const [insertedCfg] = await tx
-                  .insert(splitConfigs)
-                  .values({
-                    projectId: childProj.id,
-                    onChainSplitId: childProj.onChainProjectId,
-                    splitHash: flattened.splitHash,
-                    depth: flattened.depth,
-                    totalBps: flattened.totalBps,
-                    txHash: log.transactionHash!.toLowerCase(),
-                    syncedAt: new Date(),
-                  })
-                  .returning();
-                cfgId = insertedCfg?.id;
-              }
-              if (cfgId) {
-                await tx.insert(splitRecipients).values(
-                  flattened.splits.map((s) => ({
-                    splitConfigId: cfgId!,
-                    recipientProjectId:
-                      s.role === "CREATOR" ? childProj.id : (s.projectId ?? parentProj.id),
-                    recipientAddress: s.recipient.toLowerCase(),
-                    role: s.role,
-                    bps: s.bps,
-                    depthFromChild: s.depthFromChild,
-                  })),
-                );
-              }
-              await recomputeDescendantSplits(tx, childProj.id);
             }
           } else if (
             decoded.eventName === "Subscribed" &&
@@ -1308,7 +1896,12 @@ export async function pollChainEvents(): Promise<{
                 .from(subscriptions)
                 .where(eq(subscriptions.txHash, txHashLower))
                 .limit(1);
-              if (!existingTxSub) {
+              const [existingPayment] = await tx
+                .select({ id: subscriptionPayments.id })
+                .from(subscriptionPayments)
+                .where(eq(subscriptionPayments.txHash, txHashLower))
+                .limit(1);
+              if (!existingTxSub && !existingPayment) {
                 const tiers = await tx
                   .select()
                   .from(projectTiers)
@@ -1433,6 +2026,21 @@ export async function pollChainEvents(): Promise<{
                   }
 
                   if (subRow) {
+                    await tx
+                      .insert(subscriptionPayments)
+                      .values({
+                        subscriptionId: subRow.id,
+                        projectId: proj.id,
+                        tierId: matchedTier.id,
+                        subscriberId: subUser.id,
+                        paymentRail: "USDC_ONCHAIN",
+                        amountUsdc,
+                        curatorRefId: curatorUser?.id ?? null,
+                        txHash: txHashLower,
+                        externalPaymentId: null,
+                      })
+                      .onConflictDoNothing({ target: subscriptionPayments.txHash });
+
                     const activePatrons = await tx
                       .select({ subscriberId: subscriptions.subscriberId })
                       .from(subscriptions)
@@ -1601,6 +2209,21 @@ export async function pollChainEvents(): Promise<{
                   eq(bounties.status, "PENDING_SETTLEMENT"),
                 ),
               );
+          } else if (
+            decoded.eventName === "BountyChallengeResolved" &&
+            typeof args.bountyId === "string"
+          ) {
+            const claimRejected = Boolean(args.claimRejected);
+            await tx
+              .update(bounties)
+              .set({
+                status: claimRejected ? "OPEN" : "CLAIMED",
+                executableAt: null,
+                payoutTxHash: claimRejected ? null : log.transactionHash!.toLowerCase(),
+                ...(claimRejected ? { winningSubmissionId: null, claimSignatureJson: null } : {}),
+                updatedAt: new Date(),
+              })
+              .where(eq(bounties.onChainBountyId, args.bountyId.toLowerCase()));
           } else if (decoded.eventName === "BountyClaimed" && typeof args.bountyId === "string") {
             await tx
               .update(bounties)

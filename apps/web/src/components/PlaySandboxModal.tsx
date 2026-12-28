@@ -6,6 +6,7 @@ import {
   CreateGhostReplayRequestSchema,
   CreateRoomRequestSchema,
   JoinRoomRequestSchema,
+  RoomCodeSchema,
   SandboxPostMessageSchema,
   SlotKeySchema,
   UpsertCloudSaveRequestSchema,
@@ -46,13 +47,64 @@ export interface PlaySandboxModalProps {
 
 const MAX_PENDING_SDK_RPCS = 32;
 
+const SANDBOX_MP_LABELS: Record<
+  Locale,
+  {
+    room: string;
+    allow: string;
+    deny: string;
+    p2pOn: string;
+    p2pOff: string;
+    p2pToggleAria: string;
+    consentAria: string;
+  }
+> = {
+  en: {
+    room: "ROOM",
+    allow: "ALLOW",
+    deny: "DENY",
+    p2pOn: "P2P ON",
+    p2pOff: "P2P OFF",
+    p2pToggleAria: "Toggle P2P WebRTC transport (shares IP with peers when enabled)",
+    consentAria: "Multiplayer connection confirmation",
+  },
+  ru: {
+    room: "КОМНАТА",
+    allow: "ПУСТИТЬ",
+    deny: "ОТМЕНА",
+    p2pOn: "P2P ВКЛ",
+    p2pOff: "P2P ВЫКЛ",
+    p2pToggleAria: "Включить P2P WebRTC (при включении раскрывает IP пирам)",
+    consentAria: "Подтверждение подключения к комнате",
+  },
+  ja: {
+    room: "ルーム",
+    allow: "許可",
+    deny: "拒否",
+    p2pOn: "P2P オン",
+    p2pOff: "P2P オフ",
+    p2pToggleAria: "P2P WebRTC 通信を切り替え（有効時はピアにIPを共有）",
+    consentAria: "マルチプレイ接続の確認",
+  },
+};
+
+interface PendingMultiplayerConsent {
+  action: "create" | "join";
+  roomCode: string;
+  roomName: string;
+  mode: MultiplayerRoomMode;
+  resolve: (allowed: boolean) => void;
+}
+
 interface HostMultiplayerState {
   roomCode: string;
   peerId: string;
   displayName: string;
   joinToken: string;
   mode: MultiplayerRoomMode;
+  serverMode: MultiplayerRoomMode;
   iceServers: IceServerConfig[];
+  serverIceServers: IceServerConfig[];
   ws: WebSocket | null;
   peers: MultiplayerPeerSummary[];
   rtcPeers: Map<string, RTCPeerConnection>;
@@ -192,6 +244,7 @@ export function PlaySandboxModal({
   onMultiplayerUpdated,
 }: PlaySandboxModalProps) {
   const t = getDictionary(locale);
+  const mpLabels = SANDBOX_MP_LABELS[locale] ?? SANDBOX_MP_LABELS.en;
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -200,6 +253,8 @@ export function PlaySandboxModal({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [verifiedSeconds, setVerifiedSeconds] = useState(0);
   const [sdkNotice, setSdkNotice] = useState<string | null>(null);
+  const [useP2pWebRtc, setUseP2pWebRtc] = useState(false);
+  const [pendingConsent, setPendingConsent] = useState<PendingMultiplayerConsent | null>(null);
   const [activeRoomBanner, setActiveRoomBanner] = useState<{
     roomCode: string;
     peerCount: number;
@@ -208,14 +263,24 @@ export function PlaySandboxModal({
 
   const sessionTokenRef = useRef<string | null>(null);
   const lastHeartbeatAtRef = useRef<number>(0);
+  const elapsedSecondsRef = useRef<number>(0);
   const pendingRpcCountRef = useRef<number>(0);
   const mpStateRef = useRef<HostMultiplayerState | null>(null);
+  const useP2pWebRtcRef = useRef<boolean>(false);
+  const pendingConsentRef = useRef<PendingMultiplayerConsent | null>(null);
+  const hostInitiatedRoomsRef = useRef<Set<string>>(new Set());
+  const iframeBootedRef = useRef<boolean>(false);
+  const iframeEpochRef = useRef<number>(0);
 
   const onPlaytimeRecordedRef = useRef(onPlaytimeRecorded);
   const onScoreSubmittedRef = useRef(onScoreSubmitted);
   const onAchievementUnlockedRef = useRef(onAchievementUnlocked);
   const onCloudSaveUpdatedRef = useRef(onCloudSaveUpdated);
   const onMultiplayerUpdatedRef = useRef(onMultiplayerUpdated);
+
+  useEffect(() => {
+    elapsedSecondsRef.current = elapsedSeconds;
+  }, [elapsedSeconds]);
 
   useEffect(() => {
     onPlaytimeRecordedRef.current = onPlaytimeRecorded;
@@ -232,6 +297,31 @@ export function PlaySandboxModal({
   useEffect(() => {
     onMultiplayerUpdatedRef.current = onMultiplayerUpdated;
   }, [onMultiplayerUpdated]);
+
+  const resolvePendingConsent = useCallback((allowed: boolean) => {
+    const current = pendingConsentRef.current;
+    if (!current) return;
+    pendingConsentRef.current = null;
+    setPendingConsent(null);
+    current.resolve(allowed);
+  }, []);
+
+  const requestMultiplayerConsent = useCallback(
+    (req: Omit<PendingMultiplayerConsent, "resolve">): Promise<boolean> => {
+      if (pendingConsentRef.current) {
+        return Promise.resolve(false);
+      }
+      return new Promise<boolean>((resolve) => {
+        const entry: PendingMultiplayerConsent = {
+          ...req,
+          resolve,
+        };
+        pendingConsentRef.current = entry;
+        setPendingConsent(entry);
+      });
+    },
+    [],
+  );
 
   const postToIframe = useCallback((payload: unknown) => {
     const win = iframeRef.current?.contentWindow;
@@ -292,7 +382,11 @@ export function PlaySandboxModal({
       remotePeerId: string,
       createChannel: boolean,
     ): RTCPeerConnection | null => {
-      if (typeof RTCPeerConnection === "undefined" || mp.mode === "WS_RELAY") {
+      if (
+        typeof RTCPeerConnection === "undefined" ||
+        mp.mode === "WS_RELAY" ||
+        !useP2pWebRtcRef.current
+      ) {
         return null;
       }
 
@@ -374,13 +468,20 @@ export function PlaySandboxModal({
     async (res: CreateOrJoinRoomResponse) => {
       await teardownMultiplayerSession(false);
 
+      const effectiveMode: MultiplayerRoomMode = useP2pWebRtcRef.current
+        ? res.room.mode
+        : "WS_RELAY";
+      const effectiveIceServers = effectiveMode === "WS_RELAY" ? [] : res.iceServers;
+
       const mp: HostMultiplayerState = {
         roomCode: res.room.roomCode,
         peerId: res.peerId,
         displayName: res.displayName,
         joinToken: res.joinToken,
-        mode: res.room.mode,
-        iceServers: res.iceServers,
+        mode: effectiveMode,
+        serverMode: res.room.mode,
+        iceServers: effectiveIceServers,
+        serverIceServers: res.iceServers,
         ws: null,
         peers: res.peers,
         rtcPeers: new Map(),
@@ -390,14 +491,25 @@ export function PlaySandboxModal({
       setActiveRoomBanner({
         roomCode: res.room.roomCode,
         peerCount: res.peers.length,
-        mode: res.room.mode,
+        mode: effectiveMode,
       });
 
-      const ws = new WebSocket(`${res.wsUrl}?token=${encodeURIComponent(res.joinToken)}`);
+      const ws = new WebSocket(res.wsUrl);
       mp.ws = ws;
 
+      ws.onopen = () => {
+        if (mpStateRef.current !== mp) return;
+        try {
+          ws.send(JSON.stringify({ type: "AUTH", token: res.joinToken }));
+        } catch {
+          // Ignore send failure if socket closed immediately
+        }
+      };
+
       const initiateRtcOfferIfNeeded = async (remotePeerId: string) => {
-        if (mp.mode === "WS_RELAY" || mp.peerId >= remotePeerId) return;
+        if (mp.mode === "WS_RELAY" || !useP2pWebRtcRef.current || mp.peerId >= remotePeerId) {
+          return;
+        }
         const pc = getOrCreatePeerConnection(mp, remotePeerId, true);
         if (!pc) return;
         try {
@@ -521,6 +633,7 @@ export function PlaySandboxModal({
 
         const fromPeerId = typeof msg.fromPeerId === "string" ? msg.fromPeerId : "";
         if (msgType === "RTC_OFFER" && fromPeerId && msg.payload) {
+          if (mp.mode === "WS_RELAY" || !useP2pWebRtcRef.current) return;
           const pc = getOrCreatePeerConnection(mp, fromPeerId, false);
           if (!pc) return;
           void (async () => {
@@ -545,6 +658,7 @@ export function PlaySandboxModal({
         }
 
         if (msgType === "RTC_ANSWER" && fromPeerId && msg.payload) {
+          if (mp.mode === "WS_RELAY" || !useP2pWebRtcRef.current) return;
           const pc = mp.rtcPeers.get(fromPeerId);
           if (!pc) return;
           void pc.setRemoteDescription(msg.payload as RTCSessionDescriptionInit).catch(() => {});
@@ -552,6 +666,7 @@ export function PlaySandboxModal({
         }
 
         if (msgType === "RTC_ICE_CANDIDATE" && fromPeerId && msg.payload) {
+          if (mp.mode === "WS_RELAY" || !useP2pWebRtcRef.current) return;
           const pc = mp.rtcPeers.get(fromPeerId);
           if (!pc) return;
           void pc.addIceCandidate(msg.payload as RTCIceCandidateInit).catch(() => {});
@@ -585,6 +700,7 @@ export function PlaySandboxModal({
 
   useEffect(() => {
     if (open && initialRoomSession) {
+      hostInitiatedRoomsRef.current.add(initialRoomSession.room.roomCode.toUpperCase());
       void connectMultiplayerSession(initialRoomSession);
     }
   }, [open, initialRoomSession, connectMultiplayerSession]);
@@ -625,6 +741,12 @@ export function PlaySandboxModal({
       setElapsedSeconds(0);
       setVerifiedSeconds(0);
       setSdkNotice(null);
+      setUseP2pWebRtc(false);
+      useP2pWebRtcRef.current = false;
+      iframeBootedRef.current = false;
+      iframeEpochRef.current += 1;
+      hostInitiatedRoomsRef.current.clear();
+      resolvePendingConsent(false);
       pendingRpcCountRef.current = 0;
       void teardownMultiplayerSession(true);
       return;
@@ -687,9 +809,13 @@ export function PlaySandboxModal({
         void sendHeartbeat(true);
       }
       sessionTokenRef.current = null;
+      iframeBootedRef.current = false;
+      iframeEpochRef.current += 1;
+      hostInitiatedRoomsRef.current.clear();
+      resolvePendingConsent(false);
       void teardownMultiplayerSession(true);
     };
-  }, [open, projectSlug, sendHeartbeat, teardownMultiplayerSession]);
+  }, [open, projectSlug, sendHeartbeat, teardownMultiplayerSession, resolvePendingConsent]);
 
   // Strict postMessage bridge listener (v1.0 events + v2.0 Promise RPCs)
   useEffect(() => {
@@ -698,6 +824,7 @@ export function PlaySandboxModal({
     async function executeSdkRpc(
       method: string,
       rawParams: Record<string, unknown>,
+      epoch: number,
     ): Promise<unknown> {
       switch (method) {
         case "saveState": {
@@ -706,7 +833,7 @@ export function PlaySandboxModal({
             state: rawParams.state,
             expectedRevision: rawParams.expectedRevision,
             schemaVersion: rawParams.schemaVersion,
-            playtimeSeconds: rawParams.playtimeSeconds ?? elapsedSeconds,
+            playtimeSeconds: rawParams.playtimeSeconds ?? elapsedSecondsRef.current,
           });
           const res = await api.upsertCloudSave(projectSlug, slotKey, body);
           setSdkNotice(`Saved: ${slotKey} (r${res.save.revision})`);
@@ -791,7 +918,22 @@ export function PlaySandboxModal({
 
         case "lobby.createRoom": {
           const body = CreateRoomRequestSchema.parse(rawParams);
+          const allowed = await requestMultiplayerConsent({
+            action: "create",
+            roomCode: body.name,
+            roomName: body.name,
+            mode: body.mode,
+          });
+          if (!allowed || epoch !== iframeEpochRef.current) {
+            throw new Error("Multiplayer room creation denied by user");
+          }
           const created = await api.createMultiplayerRoom(projectSlug, body);
+          if (epoch !== iframeEpochRef.current) {
+            void api
+              .leaveMultiplayerRoom(created.room.roomCode, { joinToken: created.joinToken })
+              .catch(() => {});
+            throw new Error("Sandbox navigated before room connection completed");
+          }
           await connectMultiplayerSession(created);
           setSdkNotice(`Room: ${created.room.roomCode}`);
           onMultiplayerUpdatedRef.current?.();
@@ -799,14 +941,35 @@ export function PlaySandboxModal({
         }
 
         case "lobby.joinRoom": {
-          const roomCode = String(rawParams.roomCode ?? "")
-            .trim()
-            .toUpperCase();
+          const roomCode = RoomCodeSchema.parse(rawParams.roomCode ?? "");
           const body = JoinRoomRequestSchema.parse({
             password: rawParams.password,
             peerDisplayName: rawParams.peerDisplayName,
           });
+          const hostInitiated = hostInitiatedRoomsRef.current.has(roomCode);
+          if (!hostInitiated) {
+            const lineageRooms = await api.listMultiplayerRooms(projectSlug, true);
+            const matchedRoom = lineageRooms.find((r) => r.roomCode.toUpperCase() === roomCode);
+            if (!matchedRoom) {
+              throw new Error("Room does not belong to this project or its verified lineage");
+            }
+            const allowed = await requestMultiplayerConsent({
+              action: "join",
+              roomCode,
+              roomName: matchedRoom.name,
+              mode: matchedRoom.mode,
+            });
+            if (!allowed || epoch !== iframeEpochRef.current) {
+              throw new Error("Multiplayer room connection denied by user");
+            }
+          }
           const joined = await api.joinMultiplayerRoom(roomCode, body);
+          if (epoch !== iframeEpochRef.current) {
+            void api
+              .leaveMultiplayerRoom(joined.room.roomCode, { joinToken: joined.joinToken })
+              .catch(() => {});
+            throw new Error("Sandbox navigated before room connection completed");
+          }
           await connectMultiplayerSession(joined);
           setSdkNotice(`Joined: ${joined.room.roomCode}`);
           onMultiplayerUpdatedRef.current?.();
@@ -883,7 +1046,7 @@ export function PlaySandboxModal({
     }
 
     function handleMessage(event: MessageEvent) {
-      if (event.source !== iframeRef.current?.contentWindow) {
+      if (event.origin !== "null" || event.source !== iframeRef.current?.contentWindow) {
         return;
       }
 
@@ -969,9 +1132,11 @@ export function PlaySandboxModal({
           return;
         }
 
+        const requestEpoch = iframeEpochRef.current;
         pendingRpcCountRef.current += 1;
-        void executeSdkRpc(method, params)
+        void executeSdkRpc(method, params, requestEpoch)
           .then((result) => {
+            if (requestEpoch !== iframeEpochRef.current) return;
             postToIframe({
               source: "forkplay-host",
               type: "SDK_RPC_RESPONSE",
@@ -981,6 +1146,7 @@ export function PlaySandboxModal({
             });
           })
           .catch((err) => {
+            if (requestEpoch !== iframeEpochRef.current) return;
             postToIframe({
               source: "forkplay-host",
               type: "SDK_RPC_RESPONSE",
@@ -990,6 +1156,7 @@ export function PlaySandboxModal({
             });
           })
           .finally(() => {
+            if (requestEpoch !== iframeEpochRef.current) return;
             pendingRpcCountRef.current = Math.max(0, pendingRpcCountRef.current - 1);
           });
       }
@@ -1003,11 +1170,66 @@ export function PlaySandboxModal({
     open,
     projectSlug,
     user,
-    elapsedSeconds,
     postToIframe,
     connectMultiplayerSession,
     teardownMultiplayerSession,
+    requestMultiplayerConsent,
   ]);
+
+  function handleToggleP2pWebRtc() {
+    playKeyClick();
+    setUseP2pWebRtc((prev) => {
+      const next = !prev;
+      useP2pWebRtcRef.current = next;
+      const mp = mpStateRef.current;
+      if (mp) {
+        if (!next) {
+          for (const dc of mp.dataChannels.values()) {
+            try {
+              dc.close();
+            } catch {
+              // Ignore
+            }
+          }
+          mp.dataChannels.clear();
+          for (const pc of mp.rtcPeers.values()) {
+            try {
+              pc.close();
+            } catch {
+              // Ignore
+            }
+          }
+          mp.rtcPeers.clear();
+          mp.mode = "WS_RELAY";
+          mp.iceServers = [];
+        } else {
+          mp.mode = mp.serverMode;
+          mp.iceServers = mp.serverIceServers;
+        }
+        setActiveRoomBanner({
+          roomCode: mp.roomCode,
+          peerCount: mp.peers.length,
+          mode: mp.mode,
+        });
+      }
+      return next;
+    });
+  }
+
+  function handleIframeLoad() {
+    if (!open) return;
+    if (!iframeBootedRef.current) {
+      iframeBootedRef.current = true;
+      return;
+    }
+    iframeEpochRef.current += 1;
+    pendingRpcCountRef.current = 0;
+    hostInitiatedRoomsRef.current.clear();
+    resolvePendingConsent(false);
+    setGameReady(false);
+    setSdkNotice(null);
+    void teardownMultiplayerSession(true);
+  }
 
   function handleFullscreen() {
     playKeyClick();
@@ -1019,6 +1241,10 @@ export function PlaySandboxModal({
 
   function handleReload() {
     playKeyClick();
+    iframeBootedRef.current = false;
+    iframeEpochRef.current += 1;
+    hostInitiatedRoomsRef.current.clear();
+    resolvePendingConsent(false);
     setGameReady(false);
     pendingRpcCountRef.current = 0;
     void teardownMultiplayerSession(true);
@@ -1030,6 +1256,10 @@ export function PlaySandboxModal({
   const iframeSrc = open
     ? `${resolvedLaunchUrl}${resolvedLaunchUrl.includes("?") ? "&" : "?"}v=${reloadNonce}`
     : "about:blank";
+
+  useEffect(() => {
+    iframeBootedRef.current = false;
+  }, [open, resolvedLaunchUrl, reloadNonce]);
 
   return (
     <DialogModal
@@ -1086,6 +1316,28 @@ export function PlaySandboxModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              role="switch"
+              aria-checked={useP2pWebRtc}
+              aria-label={mpLabels.p2pToggleAria}
+              onClick={handleToggleP2pWebRtc}
+              className={cn(
+                "inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[10px] font-bold uppercase transition",
+                useP2pWebRtc
+                  ? "border-[#c93b00] bg-[#fff3ec] text-[#b83600]"
+                  : "border-[#bdbdb4] bg-[#f4f4f0] text-[#3a3e44]",
+              )}
+            >
+              <span
+                className={cn(
+                  "inline-block h-2 w-2 rounded-full",
+                  useP2pWebRtc ? "bg-[#c93b00] shadow-[0_0_5px_#ff5500]" : "bg-[#9c9c92]",
+                )}
+                aria-hidden="true"
+              />
+              <span>{useP2pWebRtc ? mpLabels.p2pOn : mpLabels.p2pOff}</span>
+            </button>
+            <button
+              type="button"
               onClick={handleReload}
               className="hw-btn-pill inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold uppercase"
             >
@@ -1103,6 +1355,50 @@ export function PlaySandboxModal({
           </div>
         </div>
 
+        {pendingConsent ? (
+          <div
+            role="region"
+            aria-live="polite"
+            aria-label={mpLabels.consentAria}
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-[#c93b00] bg-[#fff3ec] px-3 py-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.8)]"
+          >
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs font-bold text-[#181a1d]">
+              <Radio className="h-3.5 w-3.5 text-[#c93b00]" aria-hidden="true" />
+              <span>
+                {mpLabels.room}: {pendingConsent.roomCode}
+              </span>
+              {pendingConsent.action === "join" && pendingConsent.roomName ? (
+                <span className="font-normal text-[#45494f]">({pendingConsent.roomName})</span>
+              ) : null}
+              <span className="rounded bg-[#25282c] px-1.5 py-0.5 text-[10px] text-[#ffd400]">
+                {useP2pWebRtc ? pendingConsent.mode : "WS_RELAY"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  playKeyClick();
+                  resolvePendingConsent(true);
+                }}
+                className="hw-btn-orange min-h-8 rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase"
+              >
+                {mpLabels.allow}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playKeyClick();
+                  resolvePendingConsent(false);
+                }}
+                className="hw-btn-pill min-h-8 rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase text-[#841426]"
+              >
+                {mpLabels.deny}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {/* Sandboxed Game Viewport (strictly omits allow-same-origin) */}
         <div
           ref={containerRef}
@@ -1114,6 +1410,7 @@ export function PlaySandboxModal({
               src={iframeSrc}
               sandbox={sandboxAttr}
               allow="fullscreen"
+              onLoad={handleIframeLoad}
               title={`${projectTitle} Playable Sandbox`}
               className="h-full w-full border-0"
             />

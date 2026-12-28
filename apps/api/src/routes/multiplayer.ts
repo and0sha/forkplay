@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
+  ApiErrorCode,
   CreateRoomRequestSchema,
   JoinRoomRequestSchema,
   LeaveRoomRequestSchema,
@@ -16,6 +17,7 @@ import {
   validateWsUpgradeRequest,
   type JoinTokenClaims,
 } from "../services/multiplayer-relay.js";
+import { AppError } from "../utils/errors.js";
 import { getProjectBySlugOrThrow } from "./helpers.js";
 
 const ListRoomsQuerySchema = z.object({
@@ -30,14 +32,28 @@ const ListRoomsQuerySchema = z.object({
     }),
 });
 
-const WsUpgradeQuerySchema = z.object({
-  token: z.string().min(1).max(2048).optional(),
-});
-
 const validatedWsRequests = new WeakMap<
   FastifyRequest,
-  { claims: JoinTokenClaims; room: Awaited<ReturnType<typeof validateWsUpgradeRequest>>["room"] }
+  {
+    claims: JoinTokenClaims | null;
+    room: Awaited<ReturnType<typeof validateWsUpgradeRequest>>["room"];
+  }
 >();
+
+function extractSubprotocolToken(header: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  if (!raw) return undefined;
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith("forkplay-token.")) {
+      return trimmed.slice("forkplay-token.".length).trim() || undefined;
+    }
+    if (trimmed.startsWith("token.")) {
+      return trimmed.slice("token.".length).trim() || undefined;
+    }
+  }
+  return undefined;
+}
 
 function extractJoinTokenFromHeaders(request: FastifyRequest): string | null {
   const headerToken = request.headers["x-join-token"];
@@ -108,10 +124,18 @@ export async function multiplayerRoutes(app: FastifyInstance): Promise<void> {
       preValidation: async (request) => {
         const { roomCode: rawRoomCode } = request.params as { roomCode: string };
         const roomCode = RoomCodeSchema.parse(rawRoomCode);
-        const query = WsUpgradeQuerySchema.parse(request.query ?? {});
+        const rawQuery = (request.query ?? {}) as Record<string, unknown>;
+        if (rawQuery.token !== undefined) {
+          throw new AppError(
+            401,
+            ApiErrorCode.INVALID_SIGNATURE,
+            "Query-string ?token= authentication is disabled; send first-frame AUTH or Sec-WebSocket-Protocol",
+          );
+        }
+        const subprotocolToken = extractSubprotocolToken(request.headers["sec-websocket-protocol"]);
         const validated = await validateWsUpgradeRequest({
           roomCode,
-          token: query.token,
+          subprotocolToken,
           originHeader: request.headers.origin,
         });
         validatedWsRequests.set(request, validated);

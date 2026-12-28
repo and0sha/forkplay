@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { desc, eq, ilike, or, sql } from "drizzle-orm";
+import { verifyMessage } from "viem";
 import { z } from "zod";
 import { ApiErrorCode, CreatorProfileUpdateRequestSchema } from "@forkplay/shared";
 import {
@@ -16,6 +17,17 @@ import { optionalAuth, requireAuth, toUserSummary } from "../services/auth/sessi
 import { AppError } from "../utils/errors.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const CreatorProfileUpdateWithSignatureSchema = CreatorProfileUpdateRequestSchema.extend({
+  payoutSignature: z
+    .string()
+    .regex(/^0x[a-fA-F0-9]+$/, "Invalid EIP-191 signature format")
+    .optional(),
+});
+
+export function buildCreatorPayoutSigningMessage(userId: string, payoutAddress: string): string {
+  return `ForkPlayCreatorPayout:${userId}:${payoutAddress.toLowerCase()}`;
+}
 
 export async function creatorRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/creators/:handleOrId", async (request) => {
@@ -80,7 +92,38 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
 
   app.put("/api/creators/me", async (request) => {
     const user = await requireAuth(request);
-    const body = CreatorProfileUpdateRequestSchema.parse(request.body);
+    const body = CreatorProfileUpdateWithSignatureSchema.parse(request.body);
+    const normalizedPayout = body.payoutAddress.toLowerCase() as `0x${string}`;
+    const matchesUserWallet =
+      Boolean(user.walletAddress) && user.walletAddress!.toLowerCase() === normalizedPayout;
+
+    if (!matchesUserWallet) {
+      if (!body.payoutSignature) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "payoutSignature is required when payoutAddress differs from your verified walletAddress",
+        );
+      }
+      const message = buildCreatorPayoutSigningMessage(user.id, normalizedPayout);
+      let signatureValid = false;
+      try {
+        signatureValid = await verifyMessage({
+          address: normalizedPayout,
+          message,
+          signature: body.payoutSignature as `0x${string}`,
+        });
+      } catch {
+        signatureValid = false;
+      }
+      if (!signatureValid) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Invalid payoutSignature: signature does not prove ownership of payoutAddress",
+        );
+      }
+    }
 
     const [profile] = await db
       .insert(creatorProfiles)
@@ -89,7 +132,7 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
         bio: body.bio,
         websiteUrl: body.websiteUrl ?? null,
         githubOrg: body.githubOrg ?? null,
-        payoutAddress: body.payoutAddress.toLowerCase(),
+        payoutAddress: normalizedPayout,
         bannerUrl: body.bannerUrl ?? null,
         tributeUrl: body.tributeUrl ?? null,
         tributeDonateUrl: body.tributeDonateUrl ?? null,

@@ -22,6 +22,7 @@ import {
   type UserSummary,
 } from "@forkplay/shared";
 import { api, type RuntimeFeatures } from "@/lib/api";
+import { syncDesktopAuth } from "@/lib/desktop-bridge";
 import { I18nProvider } from "@/components/I18nProvider";
 import { TelegramWalletProvider } from "@/components/TelegramWalletProvider";
 import {
@@ -239,6 +240,12 @@ function AuthAndChainProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void refreshUser();
   }, [refreshUser]);
+
+  const userId = user?.id ?? null;
+  useEffect(() => {
+    if (loadingUser) return;
+    void syncDesktopAuth(Boolean(userId));
+  }, [loadingUser, userId]);
 
   const claimableBaseUnits = (claimableRaw as bigint | undefined) ?? 0n;
   const bountyClaimableBaseUnits = (bountyClaimableRaw as bigint | undefined) ?? 0n;

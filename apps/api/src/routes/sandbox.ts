@@ -11,8 +11,9 @@ import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import {
   buildSandboxCspHeader,
   createSandboxPreviewToken,
-  extractZipEntriesSafe,
+  extractZipEntriesSafeAsync,
   getBuiltinShowcaseSandboxBuild,
+  getCachedSandboxZipEntries,
   injectForkPlayBridge,
   normalizeSandboxAssetPath,
   readSandboxBundleBuffer,
@@ -231,9 +232,12 @@ export async function sandboxRoutes(app: FastifyInstance): Promise<void> {
       }
 
       if (!rawHtml && build.bundleStorageKey) {
-        const zipBuf = await readSandboxBundleBuffer(build.bundleStorageKey);
-        if (zipBuf) {
-          const entries = extractZipEntriesSafe(zipBuf);
+        const entries = await getCachedSandboxZipEntries({
+          projectId: build.projectId,
+          updatedAt: build.updatedAt,
+          bundleStorageKey: build.bundleStorageKey,
+        });
+        if (entries) {
           const entryBuf = entries.get(entryKey) ?? entries.get("index.html");
           if (entryBuf) {
             rawHtml = entryBuf.toString("utf8");
@@ -282,9 +286,12 @@ export async function sandboxRoutes(app: FastifyInstance): Promise<void> {
       }
 
       if (assetPayload === null && build.bundleStorageKey) {
-        const zipBuf = await readSandboxBundleBuffer(build.bundleStorageKey);
-        if (zipBuf) {
-          const entries = extractZipEntriesSafe(zipBuf);
+        const entries = await getCachedSandboxZipEntries({
+          projectId: build.projectId,
+          updatedAt: build.updatedAt,
+          bundleStorageKey: build.bundleStorageKey,
+        });
+        if (entries) {
           assetPayload = entries.get(assetPath) ?? null;
         }
       }
@@ -399,7 +406,7 @@ export async function sandboxRoutes(app: FastifyInstance): Promise<void> {
           "Sandbox bundle bytes could not be read from storage",
         );
       }
-      const entries = extractZipEntriesSafe(zipBuf);
+      const entries = await extractZipEntriesSafeAsync(zipBuf);
       if (!entries.has(entryFile) && !entries.has("index.html") && !body.inlineHtml) {
         throw new AppError(
           400,

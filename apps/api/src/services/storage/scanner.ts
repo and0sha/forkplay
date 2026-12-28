@@ -112,11 +112,11 @@ function decodeSvgEntities(input: string): string {
 
   const decodePass = (str: string) =>
     str
-      .replace(/&#x([0-9a-fA-F]{1,6});?/gi, (_m, hex: string) => {
+      .replace(/&#x0*([0-9a-fA-F]{1,8});?/gi, (_m, hex: string) => {
         const cp = Number.parseInt(hex, 16);
         return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
       })
-      .replace(/&#(\d{1,7});?/g, (_m, dec: string) => {
+      .replace(/&#0*(\d{1,8});?/g, (_m, dec: string) => {
         const cp = Number.parseInt(dec, 10);
         return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
       })
@@ -124,15 +124,15 @@ function decodeSvgEntities(input: string): string {
         return namedMap[name.toLowerCase()] ?? m;
       });
 
-  // Two passes catch double-encoded entities (e.g. &amp;#x6a;)
-  return decodePass(decodePass(input));
+  // Three passes catch multi-encoded entities (e.g. &amp;#0000106;)
+  return decodePass(decodePass(decodePass(input)));
 }
 
 function validateMediaMagic(bytes: Buffer, mimeType: string, filename: string): string | null {
   const lowerMime = mimeType.toLowerCase();
   const lowerName = filename.toLowerCase();
 
-  // SVG check (scan full buffer up to maxUploadBytes; block scripts, entities, foreign frames)
+  // SVG check (scan full buffer up to maxUploadBytes; block scripts, entities, doctype, SMIL, <use>, foreign frames)
   if (lowerMime.includes("svg") || lowerName.endsWith(".svg")) {
     const text = bytes.toString("utf8");
     if (!/<svg[\s>]/i.test(text)) {
@@ -140,18 +140,21 @@ function validateMediaMagic(bytes: Buffer, mimeType: string, filename: string): 
     }
 
     const decoded = decodeSvgEntities(text);
-    const unsafeTagOrAttrRegex =
-      /<script\b|<foreignObject\b|<iframe\b|<embed\b|<object\b|\bsrcdoc\s*=|\bon[a-z]+\s*=/i;
+    const unsafeDirectiveOrTagRegex =
+      /<!(?:ENTITY|DOCTYPE)\b|<(?:[a-zA-Z0-9_-]+:)?(?:script|foreignObject|iframe|embed|object|use|animate|set|image)\b|\bsrcdoc\s*=|\bon[a-z]+\s*=/i;
 
-    if (unsafeTagOrAttrRegex.test(text) || unsafeTagOrAttrRegex.test(decoded)) {
-      return "Unsafe active script or embedded frame content detected in SVG";
+    if (unsafeDirectiveOrTagRegex.test(text) || unsafeDirectiveOrTagRegex.test(decoded)) {
+      return "Unsafe active script, entity/doctype, or embedded element detected in SVG";
     }
 
     // Strip ASCII control characters and whitespace so obfuscated URIs (e.g. java\tscript:) are caught
     // eslint-disable-next-line no-control-regex
+    const compactRaw = text.replace(/[\u0000-\u0020]+/g, "");
+    // eslint-disable-next-line no-control-regex
     const compactDecoded = decoded.replace(/[\u0000-\u0020]+/g, "");
-    if (/(?:javascript|vbscript):|data:text\/html/i.test(compactDecoded)) {
-      return "Unsafe script URI scheme detected in SVG";
+    const unsafeUriRegex = /(?:javascript|vbscript):|data:(?:text\/html|image\/svg\+xml)/i;
+    if (unsafeUriRegex.test(compactRaw) || unsafeUriRegex.test(compactDecoded)) {
+      return "Unsafe script or SVG data URI scheme detected in SVG";
     }
 
     return null;
@@ -219,7 +222,24 @@ interface ZipEntryInspection {
   compressedSize: number;
   uncompressedSize: number;
   compressionMethod: number;
+  externalAttr: number;
   localHeaderOffset: number;
+}
+
+function findZipEocdOffset(bytes: Buffer): number {
+  if (bytes.length < 22) return -1;
+  const minStart = Math.max(0, bytes.length - 65_557);
+  for (let i = bytes.length - 22; i >= minStart; i -= 1) {
+    if (
+      bytes[i] === 0x50 &&
+      bytes[i + 1] === 0x4b &&
+      bytes[i + 2] === 0x05 &&
+      bytes[i + 3] === 0x06
+    ) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function isZipBuffer(bytes: Buffer, filename: string, mimeType: string): boolean {
@@ -231,6 +251,9 @@ function isZipBuffer(bytes: Buffer, filename: string, mimeType: string): boolean
   ) {
     return true;
   }
+  if (findZipEocdOffset(bytes) !== -1) {
+    return true;
+  }
   const lower = filename.toLowerCase();
   return lower.endsWith(".zip") || mimeType.toLowerCase().includes("zip");
 }
@@ -240,19 +263,7 @@ function parseZipEntries(bytes: Buffer): {
   malformedReason?: string;
 } {
   // Locate End of Central Directory (EOCD: 0x06054b50) scanning backwards within last 66KB
-  const minStart = Math.max(0, bytes.length - 65_557);
-  let eocdOffset = -1;
-  for (let i = bytes.length - 22; i >= minStart; i -= 1) {
-    if (
-      bytes[i] === 0x50 &&
-      bytes[i + 1] === 0x4b &&
-      bytes[i + 2] === 0x05 &&
-      bytes[i + 3] === 0x06
-    ) {
-      eocdOffset = i;
-      break;
-    }
-  }
+  const eocdOffset = findZipEocdOffset(bytes);
 
   const entries: ZipEntryInspection[] = [];
 
@@ -261,11 +272,16 @@ function parseZipEntries(bytes: Buffer): {
     const cdSize = bytes.readUInt32LE(eocdOffset + 12);
     const cdOffset = bytes.readUInt32LE(eocdOffset + 16);
 
-    if (cdOffset + cdSize > bytes.length) {
+    if (cdOffset + cdSize > eocdOffset) {
       return { entries, malformedReason: "Corrupt ZIP central directory bounds" };
     }
 
+    if (totalEntries === 0 && (cdOffset !== 0 || cdSize !== 0)) {
+      return { entries, malformedReason: "Unexpected preamble bytes before empty ZIP archive" };
+    }
+
     let cursor = cdOffset;
+    let minLocalOffset = Number.POSITIVE_INFINITY;
     for (let idx = 0; idx < totalEntries && cursor + 46 <= cdOffset + cdSize; idx += 1) {
       if (bytes.readUInt32LE(cursor) !== 0x02014b50) {
         return { entries, malformedReason: "Invalid ZIP central directory header" };
@@ -276,12 +292,17 @@ function parseZipEntries(bytes: Buffer): {
       const nameLen = bytes.readUInt16LE(cursor + 28);
       const extraLen = bytes.readUInt16LE(cursor + 30);
       const commentLen = bytes.readUInt16LE(cursor + 32);
+      const externalAttr = bytes.readUInt32LE(cursor + 38);
       const localHeaderOffset = bytes.readUInt32LE(cursor + 42);
 
       const nameStart = cursor + 46;
       const nameEnd = nameStart + nameLen;
-      if (nameEnd > bytes.length) {
+      if (nameEnd > cdOffset + cdSize) {
         return { entries, malformedReason: "Truncated ZIP filename entry" };
+      }
+
+      if (localHeaderOffset < minLocalOffset) {
+        minLocalOffset = localHeaderOffset;
       }
 
       const name = bytes.toString("utf8", nameStart, nameEnd);
@@ -290,16 +311,25 @@ function parseZipEntries(bytes: Buffer): {
         compressedSize,
         uncompressedSize,
         compressionMethod,
+        externalAttr,
         localHeaderOffset,
       });
 
       cursor = nameEnd + extraLen + commentLen;
     }
 
+    if (entries.length !== totalEntries) {
+      return { entries, malformedReason: "Truncated ZIP central directory entries" };
+    }
+
+    if (entries.length > 0 && minLocalOffset !== 0) {
+      return { entries, malformedReason: "Unexpected preamble bytes before ZIP local file header" };
+    }
+
     return { entries };
   }
 
-  // Fallback: scan local file headers (0x04034b50)
+  // Fallback: scan local file headers (0x04034b50) starting strictly at offset 0
   let offset = 0;
   while (offset + 30 <= bytes.length) {
     if (bytes.readUInt32LE(offset) !== 0x04034b50) break;
@@ -319,6 +349,7 @@ function parseZipEntries(bytes: Buffer): {
       compressedSize,
       uncompressedSize,
       compressionMethod,
+      externalAttr: 0,
       localHeaderOffset: offset,
     });
     offset = nameEnd + extraLen + compressedSize;
@@ -366,6 +397,13 @@ function inspectZipArchive(
   const maxTotalUncompressed = maxBytes * 4;
 
   for (const entry of entries) {
+    // Reject POSIX symlinks (S_IFLNK = 0o120000)
+    const unixMode = (entry.externalAttr >>> 16) & 0o170000;
+    if (unixMode === 0o120000) {
+      issues.push(`Symlink entry forbidden in ZIP archive: ${entry.name}`);
+      continue;
+    }
+
     if (hasZipSlipPath(entry.name)) {
       issues.push(`Zip-slip path traversal entry detected: ${entry.name}`);
       continue;
@@ -436,13 +474,11 @@ function inspectZipArchive(
         }
         break;
       }
-    } else if (effectiveCompressedSize > 0) {
-      totalUncompressed += Math.max(entry.uncompressedSize, effectiveCompressedSize);
-      if (totalUncompressed > maxTotalUncompressed) {
-        issues.push("ZIP archive uncompressed size exceeds zip-bomb safety ceiling");
-        break;
-      }
-      continue;
+    } else {
+      issues.push(
+        `Unsupported ZIP compression method (${entry.compressionMethod}) in entry: ${entry.name}`,
+      );
+      break;
     }
 
     if (entryBytes) {
@@ -652,6 +688,17 @@ export class MalwareScanner {
           details,
         };
       }
+      if (!clamRes.ok) {
+        reasons.push(`ClamAV scan failed (fail-closed): ${clamRes.detail}`);
+        return {
+          status: "FAILED",
+          sha256,
+          sizeBytes,
+          engine: engines.join("+"),
+          reasons,
+          details,
+        };
+      }
     }
 
     const vtKey = (input.virusTotalApiKey ?? env.VIRUSTOTAL_API_KEY).trim();
@@ -663,6 +710,17 @@ export class MalwareScanner {
         reasons.push(vtRes.detail);
         return {
           status: "INFECTED",
+          sha256,
+          sizeBytes,
+          engine: engines.join("+"),
+          reasons,
+          details,
+        };
+      }
+      if (!vtRes.checked) {
+        reasons.push(`VirusTotal scan failed (fail-closed): ${vtRes.detail}`);
+        return {
+          status: "FAILED",
           sha256,
           sizeBytes,
           engine: engines.join("+"),

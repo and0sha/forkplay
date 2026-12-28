@@ -27,6 +27,7 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     uint8 public constant MAX_DEPTH = 8;
     uint16 public constant MAX_CURATOR_BPS = 200;
     uint16 public constant MAX_UPSTREAM_BPS = 5_000;
+    uint16 public constant MIN_DIRECT_PARENT_BPS = 100;
     uint256 public constant MAX_ARBITRATION_TIMELOCK = 14 days;
 
     bytes32 public constant REGISTER_TYPEHASH =
@@ -62,8 +63,8 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     }
 
     mapping(bytes32 => ProjectNode) public nodes;
-    mapping(bytes32 => InternalSplit[]) private _internalSplits;
-    mapping(bytes32 => bytes32[]) internal _children;
+    mapping(bytes32 => uint8) public subtreeDepth;
+    mapping(bytes32 => mapping(uint8 => uint256)) private _childSubtreeDepthCounts;
     mapping(address => mapping(address => uint256)) public claimable;
     mapping(address => uint256) public accountedBalances;
 
@@ -456,11 +457,76 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
     function getInternalSplits(bytes32 projectId) external view returns (InternalSplit[] memory) {
         if (!nodes[projectId].registered) revert ProjectNotFound(projectId);
-        return _internalSplits[projectId];
+        return _computeDynamicInternalSplits(projectId);
+    }
+
+    function getPayout(bytes32 projectId) external view returns (address) {
+        return nodes[projectId].payout;
+    }
+
+    function getEffectiveNode(
+        bytes32 projectId
+    ) public view returns (bytes32 rootId, uint16 minUpstreamBps, uint8 depth) {
+        if (!nodes[projectId].registered) revert ProjectNotFound(projectId);
+
+        bytes32 curr = projectId;
+        uint16 maxMin = 0;
+        uint8 hops = 0;
+        while (curr != bytes32(0)) {
+            ProjectNode storage n = nodes[curr];
+            if (n.minUpstreamBps > maxMin) {
+                maxMin = n.minUpstreamBps;
+            }
+            rootId = curr;
+            curr = n.parentId;
+            if (curr != bytes32(0)) {
+                ++hops;
+            }
+        }
+        return (rootId, maxMin, hops);
     }
 
     function domainSeparator() external view returns (bytes32) {
         return _domainSeparatorV4();
+    }
+
+    function _requiredUpstreamBps(
+        uint8 depth,
+        uint16 parentEffectiveMin,
+        uint16 rootFloor
+    ) internal pure returns (uint16 required) {
+        required = parentEffectiveMin;
+        if (depth >= 2 && rootFloor > 0) {
+            uint256 sum = uint256(rootFloor) + uint256(MIN_DIRECT_PARENT_BPS);
+            uint16 rootPlusDirect = sum > MAX_UPSTREAM_BPS ? MAX_UPSTREAM_BPS : uint16(sum);
+            if (rootPlusDirect > required) {
+                required = rootPlusDirect;
+            }
+        }
+    }
+
+    function _recomputeSubtreeDepthUpward(bytes32 startNode) internal {
+        bytes32 curr = startNode;
+        while (curr != bytes32(0)) {
+            uint8 oldDepth = subtreeDepth[curr];
+            uint8 newDepth = 0;
+            for (uint8 h = MAX_DEPTH; h >= 1; --h) {
+                if (_childSubtreeDepthCounts[curr][h] > 0) {
+                    newDepth = h;
+                    break;
+                }
+            }
+            if (newDepth == oldDepth) {
+                break;
+            }
+            subtreeDepth[curr] = newDepth;
+            bytes32 p = nodes[curr].parentId;
+            if (p != bytes32(0)) {
+                _childSubtreeDepthCounts[p][oldDepth + 1] -= 1;
+                _childSubtreeDepthCounts[p][newDepth + 1] += 1;
+            }
+            curr = p;
+        }
     }
 
     function _registerProject(
@@ -488,25 +554,26 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
                 depth: 0,
                 registered: true
             });
-            _internalSplits[projectId].push(InternalSplit({projectId: projectId, bps: TOTAL_BPS}));
+            subtreeDepth[projectId] = 0;
 
             emit ProjectRegistered(projectId, payout, bytes32(0), 0, minUpstreamBps, 0);
             return;
         }
 
-        ProjectNode storage parentNode = nodes[parentId];
-        if (!parentNode.registered) revert ParentNotFound(parentId);
+        if (!nodes[parentId].registered) revert ParentNotFound(parentId);
 
-        uint8 depth = parentNode.depth + 1;
+        (bytes32 rootId, uint16 parentEffectiveMin, uint8 parentDepth) = getEffectiveNode(parentId);
+        uint8 depth = parentDepth + 1;
         if (depth > MAX_DEPTH) revert MaxDepthExceeded(depth);
-        if (minUpstreamBps < parentNode.minUpstreamBps) {
-            revert InsufficientMinUpstreamBps(minUpstreamBps, parentNode.minUpstreamBps);
+        if (minUpstreamBps < parentEffectiveMin) {
+            revert InsufficientMinUpstreamBps(minUpstreamBps, parentEffectiveMin);
         }
-        if (upstreamBps < parentNode.minUpstreamBps) {
-            revert InsufficientUpstreamBps(upstreamBps, parentNode.minUpstreamBps);
+        uint16 rootFloor = nodes[rootId].minUpstreamBps;
+        uint16 requiredUpstream = _requiredUpstreamBps(depth, parentEffectiveMin, rootFloor);
+        if (upstreamBps < requiredUpstream) {
+            revert InsufficientUpstreamBps(upstreamBps, requiredUpstream);
         }
 
-        bytes32 rootId = parentNode.rootId;
         nodes[projectId] = ProjectNode({
             payout: payout,
             parentId: parentId,
@@ -516,129 +583,149 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             depth: depth,
             registered: true
         });
-        _children[parentId].push(projectId);
-
-        _computeInternalSplits(projectId, parentId, rootId, upstreamBps);
+        subtreeDepth[projectId] = 0;
+        _childSubtreeDepthCounts[parentId][1] += 1;
+        _recomputeSubtreeDepthUpward(parentId);
 
         emit ProjectRegistered(projectId, payout, parentId, upstreamBps, minUpstreamBps, depth);
     }
 
-    function _validateAttach(bytes32 childId, bytes32 parentId, uint16 upstreamBps) internal view {
+    function _validateAttach(
+        bytes32 childId,
+        bytes32 parentId,
+        uint16 upstreamBps
+    ) internal view returns (bytes32 rootId, uint16 parentEffectiveMin, uint8 newDepth) {
         if (!nodes[childId].registered) revert ProjectNotFound(childId);
         if (!nodes[parentId].registered) revert ParentNotFound(parentId);
         if (childId == parentId) revert CycleDetected();
 
         bytes32 curr = parentId;
+        uint8 parentDepth = 0;
         while (curr != bytes32(0)) {
             if (curr == childId) revert CycleDetected();
-            curr = nodes[curr].parentId;
+            ProjectNode storage anc = nodes[curr];
+            if (anc.minUpstreamBps > parentEffectiveMin) {
+                parentEffectiveMin = anc.minUpstreamBps;
+            }
+            rootId = curr;
+            curr = anc.parentId;
+            if (curr != bytes32(0)) {
+                ++parentDepth;
+            }
         }
 
-        ProjectNode storage parentNode = nodes[parentId];
-        uint8 newDepth = parentNode.depth + 1;
+        newDepth = parentDepth + 1;
         if (newDepth > MAX_DEPTH) revert MaxDepthExceeded(newDepth);
-        uint8 maxDescDepth = newDepth + _maxSubtreeDepthOffset(childId);
+        uint8 maxDescDepth = newDepth + subtreeDepth[childId];
         if (maxDescDepth > MAX_DEPTH) revert MaxDepthExceeded(maxDescDepth);
         if (upstreamBps > MAX_UPSTREAM_BPS) revert InvalidBps(upstreamBps);
-        if (upstreamBps < parentNode.minUpstreamBps) {
-            revert InsufficientUpstreamBps(upstreamBps, parentNode.minUpstreamBps);
-        }
-    }
 
-    function _maxSubtreeDepthOffset(bytes32 nodeId) internal view returns (uint8 maxOffset) {
-        bytes32[] storage kids = _children[nodeId];
-        uint256 len = kids.length;
-        for (uint256 i = 0; i < len; ++i) {
-            uint8 childOffset = 1 + _maxSubtreeDepthOffset(kids[i]);
-            if (childOffset > maxOffset) {
-                maxOffset = childOffset;
-            }
+        uint16 rootFloor = nodes[rootId].minUpstreamBps;
+        uint16 requiredUpstream = _requiredUpstreamBps(newDepth, parentEffectiveMin, rootFloor);
+        if (upstreamBps < requiredUpstream) {
+            revert InsufficientUpstreamBps(upstreamBps, requiredUpstream);
         }
     }
 
     function _executeAttach(bytes32 childId, bytes32 parentId, uint16 upstreamBps) internal {
-        _validateAttach(childId, parentId, upstreamBps);
+        (bytes32 rootId, uint16 parentEffectiveMin, uint8 newDepth) = _validateAttach(
+            childId,
+            parentId,
+            upstreamBps
+        );
+        delete pendingAttachments[childId];
 
         ProjectNode storage childNode = nodes[childId];
-        ProjectNode storage parentNode = nodes[parentId];
-        bytes32 rootId = parentNode.rootId;
         bytes32 oldParentId = childNode.parentId;
+        uint8 childSub = subtreeDepth[childId];
 
         if (oldParentId != parentId) {
             if (oldParentId != bytes32(0)) {
-                bytes32[] storage oldKids = _children[oldParentId];
-                uint256 oldLen = oldKids.length;
-                for (uint256 i = 0; i < oldLen; ++i) {
-                    if (oldKids[i] == childId) {
-                        oldKids[i] = oldKids[oldLen - 1];
-                        oldKids.pop();
-                        break;
-                    }
-                }
+                _childSubtreeDepthCounts[oldParentId][childSub + 1] -= 1;
+                _recomputeSubtreeDepthUpward(oldParentId);
             }
-            _children[parentId].push(childId);
+            childNode.parentId = parentId;
+            _childSubtreeDepthCounts[parentId][childSub + 1] += 1;
+            _recomputeSubtreeDepthUpward(parentId);
         }
 
-        childNode.parentId = parentId;
         childNode.rootId = rootId;
         childNode.upstreamBps = upstreamBps;
-        childNode.depth = parentNode.depth + 1;
-        if (parentNode.minUpstreamBps > childNode.minUpstreamBps) {
-            childNode.minUpstreamBps = parentNode.minUpstreamBps;
+        childNode.depth = newDepth;
+        if (parentEffectiveMin > childNode.minUpstreamBps) {
+            childNode.minUpstreamBps = parentEffectiveMin;
         }
 
-        _computeInternalSplits(childId, parentId, rootId, upstreamBps);
-        _propagateDescendants(childId);
         emit UpstreamSplitAttached(childId, parentId, upstreamBps);
     }
 
-    function _propagateDescendants(bytes32 currParentId) internal {
-        bytes32[] storage kids = _children[currParentId];
-        uint256 len = kids.length;
-        if (len == 0) return;
+    function _computeDynamicInternalSplits(
+        bytes32 projectId
+    ) internal view returns (InternalSplit[] memory currentSplits) {
+        bytes32[9] memory revChain;
+        uint256 count = 0;
+        bytes32 curr = projectId;
+        while (curr != bytes32(0)) {
+            revChain[count] = curr;
+            ++count;
+            curr = nodes[curr].parentId;
+        }
 
-        ProjectNode storage currParent = nodes[currParentId];
-        bytes32 rootId = currParent.rootId;
-        uint8 childDepth = currParent.depth + 1;
-        uint16 parentMin = currParent.minUpstreamBps;
+        bytes32 rootId = revChain[count - 1];
+        uint16 rootFloor = nodes[rootId].minUpstreamBps;
+        uint16 parentEffectiveMin = rootFloor;
 
-        for (uint256 i = 0; i < len; ++i) {
-            bytes32 descId = kids[i];
-            if (childDepth > MAX_DEPTH) revert MaxDepthExceeded(childDepth);
+        currentSplits = new InternalSplit[](1);
+        currentSplits[0] = InternalSplit({projectId: rootId, bps: TOTAL_BPS});
 
-            ProjectNode storage desc = nodes[descId];
-            desc.rootId = rootId;
-            desc.depth = childDepth;
-            if (parentMin > desc.minUpstreamBps) {
-                desc.minUpstreamBps = parentMin;
+        for (uint256 step = 1; step < count; ++step) {
+            bytes32 childId = revChain[count - 1 - step];
+            bytes32 parentId = revChain[count - step];
+            ProjectNode storage childNode = nodes[childId];
+
+            uint16 requiredUpstream = _requiredUpstreamBps(
+                uint8(step),
+                parentEffectiveMin,
+                rootFloor
+            );
+            uint16 upBps = childNode.upstreamBps < requiredUpstream
+                ? requiredUpstream
+                : childNode.upstreamBps;
+            if (upBps > MAX_UPSTREAM_BPS) {
+                upBps = MAX_UPSTREAM_BPS;
             }
-            if (desc.upstreamBps < parentMin) {
-                desc.upstreamBps = parentMin;
-            }
 
-            _computeInternalSplits(descId, currParentId, rootId, desc.upstreamBps);
-            _propagateDescendants(descId);
+            currentSplits = _stepInternalSplits(
+                currentSplits,
+                childId,
+                parentId,
+                rootId,
+                upBps,
+                rootFloor
+            );
+
+            if (childNode.minUpstreamBps > parentEffectiveMin) {
+                parentEffectiveMin = childNode.minUpstreamBps;
+            }
         }
     }
 
-    function _computeInternalSplits(
+    function _stepInternalSplits(
+        InternalSplit[] memory parentSplits,
         bytes32 childId,
         bytes32 parentId,
         bytes32 rootId,
-        uint16 upstreamBps
-    ) internal {
-        delete _internalSplits[childId];
-        InternalSplit[] storage childSplits = _internalSplits[childId];
-        uint16 childBps = TOTAL_BPS - upstreamBps;
-        childSplits.push(InternalSplit({projectId: childId, bps: childBps}));
-
+        uint16 upstreamBps,
+        uint16 rootFloor
+    ) internal pure returns (InternalSplit[] memory) {
         if (upstreamBps == 0) {
-            return;
+            InternalSplit[] memory single = new InternalSplit[](1);
+            single[0] = InternalSplit({projectId: childId, bps: TOTAL_BPS});
+            return single;
         }
 
-        InternalSplit[] storage parentSplits = _internalSplits[parentId];
+        uint16 childBps = TOTAL_BPS - upstreamBps;
         uint256 parentLen = parentSplits.length;
-        uint16 rootFloor = nodes[rootId].minUpstreamBps;
 
         uint16 rootParentBps = 0;
         bool hasRoot = false;
@@ -655,11 +742,22 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             : 0;
         bool pinRoot = hasRoot && rootFloor > 0 && rawRootScaled < rootFloor;
 
+        InternalSplit[] memory temp = new InternalSplit[](parentLen + 1);
+        temp[0] = InternalSplit({projectId: childId, bps: childBps});
+        uint256 outCount = 1;
         uint16 allocated = childBps;
 
         if (pinRoot) {
             uint16 pinnedRoot = rootFloor <= upstreamBps ? rootFloor : upstreamBps;
             uint16 remainingUpstream = upstreamBps - pinnedRoot;
+            uint16 directParentFloor = (parentId != rootId)
+                ? (
+                    remainingUpstream < MIN_DIRECT_PARENT_BPS
+                        ? remainingUpstream
+                        : MIN_DIRECT_PARENT_BPS
+                )
+                : 0;
+            uint16 distributableNonRoot = remainingUpstream - directParentFloor;
             uint256 nonRootParentSum = TOTAL_BPS - rootParentBps;
 
             for (uint256 i = 0; i < parentLen; ++i) {
@@ -667,14 +765,20 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
                 uint16 scaled;
                 if (pEntry.projectId == rootId) {
                     scaled = pinnedRoot;
+                } else if (pEntry.projectId == parentId) {
+                    uint16 extra = nonRootParentSum > 0
+                        ? uint16((uint256(pEntry.bps) * distributableNonRoot) / nonRootParentSum)
+                        : 0;
+                    scaled = directParentFloor + extra;
                 } else {
                     scaled = nonRootParentSum > 0
-                        ? uint16((uint256(pEntry.bps) * remainingUpstream) / nonRootParentSum)
+                        ? uint16((uint256(pEntry.bps) * distributableNonRoot) / nonRootParentSum)
                         : 0;
                 }
                 if (scaled > 0) {
                     allocated += scaled;
-                    childSplits.push(InternalSplit({projectId: pEntry.projectId, bps: scaled}));
+                    temp[outCount] = InternalSplit({projectId: pEntry.projectId, bps: scaled});
+                    ++outCount;
                 }
             }
         } else {
@@ -683,19 +787,29 @@ contract RevenueSplitDAG is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
                 uint16 scaled = uint16((uint256(pEntry.bps) * upstreamBps) / TOTAL_BPS);
                 if (scaled > 0) {
                     allocated += scaled;
-                    childSplits.push(InternalSplit({projectId: pEntry.projectId, bps: scaled}));
+                    temp[outCount] = InternalSplit({projectId: pEntry.projectId, bps: scaled});
+                    ++outCount;
                 }
             }
         }
 
         uint16 rem = TOTAL_BPS - allocated;
         if (rem > 0) {
-            childSplits[0].bps += rem;
+            temp[0].bps += rem;
         }
+
+        if (outCount == temp.length) {
+            return temp;
+        }
+        InternalSplit[] memory result = new InternalSplit[](outCount);
+        for (uint256 i = 0; i < outCount; ++i) {
+            result[i] = temp[i];
+        }
+        return result;
     }
 
     function _coalesceSplits(bytes32 projectId) internal view returns (SplitEntry[] memory) {
-        InternalSplit[] storage raw = _internalSplits[projectId];
+        InternalSplit[] memory raw = _computeDynamicInternalSplits(projectId);
         uint256 len = raw.length;
         SplitEntry[] memory temp = new SplitEntry[](len);
         uint256 uniqueCount = 1;

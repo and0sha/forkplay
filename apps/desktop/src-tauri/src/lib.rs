@@ -17,7 +17,8 @@ use crate::installer::{
     verify_installed_game_integrity, InstallGameRequest,
 };
 use crate::launcher::{
-    launch_native_game as run_launch, stop_native_game as run_stop, LaunchOptions,
+    launch_native_game as run_launch, stop_native_game as run_stop, validate_launch_extra_args,
+    LaunchOptions,
 };
 use crate::state::{
     ActiveSessionInfo, DesktopConfig, DesktopState, DesktopStatus, GameExitedEvent, InstallReceipt,
@@ -220,6 +221,15 @@ pub async fn install_native_game_with_guard(
     )
     .await?;
 
+    let slug_lock = state.slug_lock(&request.slug).await;
+    let _slug_guard = slug_lock.lock().await;
+    {
+        let running = state.running_games.lock().await;
+        if running.contains_key(&request.slug) {
+            return Err(DesktopError::AlreadyRunning(request.slug.clone()));
+        }
+    }
+
     run_install(request, &api_base_url, &install_root, auth_token.as_deref()).await
 }
 
@@ -240,7 +250,7 @@ pub async fn launch_native_game_with_guard(
     let clean_slug = slug.trim().to_string();
     validate_slug(&clean_slug)?;
     let clean_extra = extra_args.unwrap_or_default();
-    let _ = validate_cli_args(&clean_extra)?;
+    let _ = validate_launch_extra_args(&clean_extra, 0)?;
 
     require_user_confirmation(
         confirm_prompt,
@@ -342,23 +352,8 @@ async fn get_desktop_status(
     })
 }
 
-#[tauri::command]
-async fn set_desktop_auth(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    token: Option<String>,
-    api_base_url: Option<String>,
-) -> Result<bool, DesktopError> {
+pub async fn update_desktop_auth_token(state: &DesktopState, token: Option<String>) -> bool {
     let mut cfg = state.config.write().await;
-    if let Some(api_url) = api_base_url.filter(|s| !s.trim().is_empty()) {
-        let parsed = Url::parse(api_url.trim())
-            .map_err(|e| DesktopError::UnsafeUrl(format!("Invalid apiBaseUrl: {e}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(DesktopError::UnsafeUrl(
-                "apiBaseUrl must use http or https".to_string(),
-            ));
-        }
-        cfg.api_base_url = parsed.to_string().trim_end_matches('/').to_string();
-    }
     cfg.auth_token = token.and_then(|t| {
         let trimmed = t.trim().to_string();
         if trimmed.is_empty() {
@@ -367,7 +362,15 @@ async fn set_desktop_auth(
             Some(trimmed)
         }
     });
-    Ok(cfg.auth_token.is_some())
+    cfg.auth_token.is_some()
+}
+
+#[tauri::command]
+async fn set_desktop_auth(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    token: Option<String>,
+) -> Result<bool, DesktopError> {
+    Ok(update_desktop_auth_token(state.inner(), token).await)
 }
 
 #[tauri::command]
@@ -722,5 +725,30 @@ mod tests {
         .expect_err("denied confirmation must abort launch");
         assert_eq!(launch_denied.code(), "PROJECT_BLOCKED");
         assert_eq!(deny_prompt.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn set_desktop_auth_updates_token_without_mutating_api_base_url() {
+        let tmp = tempdir().expect("tempdir");
+        let state = DesktopState::new(DesktopConfig {
+            web_base_url: "https://forkplay.example".to_string(),
+            api_base_url: "https://api.forkplay.example".to_string(),
+            install_root: tmp.path().join("games"),
+            auth_token: None,
+        });
+
+        assert!(update_desktop_auth_token(&state, Some("  tok-abc  ".to_string())).await);
+        {
+            let cfg = state.config.read().await;
+            assert_eq!(cfg.auth_token.as_deref(), Some("tok-abc"));
+            assert_eq!(cfg.api_base_url, "https://api.forkplay.example");
+        }
+
+        assert!(!update_desktop_auth_token(&state, Some("   ".to_string())).await);
+        {
+            let cfg = state.config.read().await;
+            assert!(cfg.auth_token.is_none());
+            assert_eq!(cfg.api_base_url, "https://api.forkplay.example");
+        }
     }
 }

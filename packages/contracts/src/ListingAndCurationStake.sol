@@ -8,6 +8,10 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
+interface IRevenueSplitDAGMinimal {
+    function getPayout(bytes32 projectId) external view returns (address);
+}
+
 /**
  * @title ListingAndCurationStake
  * @notice Manages refundable project listing bonds and skin-in-the-game curator stakes with
@@ -40,6 +44,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     }
 
     IERC20 public immutable usdc;
+    IRevenueSplitDAGMinimal public splitDag;
     uint256 public minListingBondUsdc = 10e6;
     uint256 public minCurationStakeUsdc = 5e6;
     address public protocolTreasury;
@@ -48,6 +53,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     mapping(bytes32 => ListingBond) public listingBonds;
     mapping(bytes32 => CurationStake) public curationStakes;
     mapping(bytes32 => mapping(address => uint256)) public activeCuratorProjectStakeCount;
+    mapping(address => uint256) public withdrawableRefunds;
 
     error ZeroAddress();
     error InvalidProjectId();
@@ -69,11 +75,14 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     error UnbondingPeriodActive();
     error Unauthorized();
     error InvalidSlashBps(uint16 slashBps);
+    error NothingToWithdraw();
 
     event MinListingBondUpdated(uint256 oldMinBond, uint256 newMinBond);
     event MinCurationStakeUpdated(uint256 oldMinStake, uint256 newMinStake);
     event ProtocolTreasuryUpdated(address indexed oldTreasury, address indexed newTreasury);
     event AuthorizedLockerUpdated(address indexed locker, bool allowed);
+    event SplitDagUpdated(address indexed oldDag, address indexed newDag);
+    event RefundWithdrawn(address indexed curator, uint256 amount);
 
     event ListingBondPosted(bytes32 indexed projectId, address indexed depositor, uint256 amount);
     event ListingBondLockUpdated(bytes32 indexed projectId, bool locked);
@@ -141,6 +150,12 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         emit AuthorizedLockerUpdated(locker, allowed);
     }
 
+    function setSplitDag(address newSplitDag) external onlyOwner {
+        address old = address(splitDag);
+        splitDag = IRevenueSplitDAGMinimal(newSplitDag);
+        emit SplitDagUpdated(old, newSplitDag);
+    }
+
     function pause() external onlyOwner {
         _pause();
     }
@@ -153,6 +168,15 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         if (projectId == bytes32(0)) revert InvalidProjectId();
         if (amount == 0) revert ZeroAmount();
         if (amount < minListingBondUsdc) revert InsufficientListingBond(amount, minListingBondUsdc);
+        if (address(splitDag) != address(0)) {
+            if (
+                msg.sender != owner() &&
+                !authorizedLockers[msg.sender] &&
+                splitDag.getPayout(projectId) != msg.sender
+            ) {
+                revert Unauthorized();
+            }
+        }
 
         ListingBond storage bond = listingBonds[projectId];
         if (bond.active) revert BondAlreadyActive();
@@ -286,6 +310,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
 
         uint64 endsAt = uint64(block.timestamp + UNBONDING_PERIOD);
         stake.unbondingEndsAt = endsAt;
+        activeCuratorProjectStakeCount[stake.projectId][msg.sender] -= 1;
         emit CurationUnstakeRequested(stakeId, endsAt);
     }
 
@@ -302,7 +327,6 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         stake.active = false;
         stake.amount = 0;
         stake.unbondingEndsAt = 0;
-        activeCuratorProjectStakeCount[projectId][msg.sender] -= 1;
 
         usdc.safeTransfer(msg.sender, amount);
         emit CurationUnstaked(stakeId, projectId, msg.sender, amount);
@@ -323,13 +347,16 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         bytes32 projectId = stake.projectId;
         address curator = stake.curator;
         uint256 totalAmount = stake.amount;
+        bool wasUnbonding = stake.unbondingEndsAt != 0;
 
         stake.active = false;
         stake.locked = false;
         stake.slashed = true;
         stake.amount = 0;
         stake.unbondingEndsAt = 0;
-        activeCuratorProjectStakeCount[projectId][curator] -= 1;
+        if (!wasUnbonding) {
+            activeCuratorProjectStakeCount[projectId][curator] -= 1;
+        }
 
         uint256 slashAmount = (totalAmount * slashBps) / TOTAL_BPS;
         uint256 refundAmount = totalAmount - slashAmount;
@@ -338,9 +365,17 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
             usdc.safeTransfer(target, slashAmount);
         }
         if (refundAmount > 0) {
-            usdc.safeTransfer(curator, refundAmount);
+            withdrawableRefunds[curator] += refundAmount;
         }
 
         emit CurationSlashed(stakeId, projectId, curator, slashAmount, refundAmount, target);
+    }
+
+    function withdrawRefund() external nonReentrant {
+        uint256 amount = withdrawableRefunds[msg.sender];
+        if (amount == 0) revert NothingToWithdraw();
+        withdrawableRefunds[msg.sender] = 0;
+        usdc.safeTransfer(msg.sender, amount);
+        emit RefundWithdrawn(msg.sender, amount);
     }
 }

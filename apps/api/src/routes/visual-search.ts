@@ -9,7 +9,11 @@ import {
 } from "@forkplay/shared";
 import { db, projectMedia } from "../db/index.js";
 import { requireAuth } from "../services/auth/session.js";
-import { upsertProjectVisualEmbedding, visualSearchProjects } from "../services/visual-search.js";
+import {
+  MAX_VISUAL_IMAGE_BYTES,
+  upsertProjectVisualEmbedding,
+  visualSearchProjects,
+} from "../services/visual-search.js";
 import { AppError } from "../utils/errors.js";
 import { getProjectBySlugOrThrow } from "./helpers.js";
 
@@ -17,11 +21,42 @@ const SlugParamSchema = z.object({
   slug: SlugSchema,
 });
 
+const MultipartVisualFieldsSchema = VisualSearchRequestSchema.sourceType();
+
 const VisualIndexRequestSchema = z.object({
   mediaId: z.string().uuid().optional(),
   imageUrl: SafeHttpOrLocalUploadUrlSchema.optional(),
   imageDataUrl: z.string().trim().min(1).max(6_000_000).optional(),
 });
+
+const MAX_MULTIPART_FIELDS = 16;
+
+async function readMultipartPartBounded(
+  stream: NodeJS.ReadableStream,
+  maxBytes: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      if (
+        "destroy" in stream &&
+        typeof (stream as { destroy?: () => void }).destroy === "function"
+      ) {
+        (stream as { destroy: () => void }).destroy();
+      }
+      throw new AppError(
+        413,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Uploaded image exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`,
+      );
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
+}
 
 export async function visualSearchRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/search/visual", async (request) => {
@@ -29,42 +64,67 @@ export async function visualSearchRoutes(app: FastifyInstance): Promise<void> {
       let imageBytes: Buffer | undefined;
       let imageMimeType = "image/png";
       const fields: Record<string, string> = {};
+      let fieldCount = 0;
 
       for await (const part of request.parts()) {
         if (part.type === "file") {
           if (imageBytes) {
-            await part.toBuffer();
+            part.file.resume();
             throw new AppError(
               400,
               ApiErrorCode.VALIDATION_ERROR,
               "Only one image file per visual search request is allowed",
             );
           }
-          imageBytes = await part.toBuffer();
+          imageBytes = await readMultipartPartBounded(part.file, MAX_VISUAL_IMAGE_BYTES);
+          if (part.file.truncated) {
+            throw new AppError(
+              413,
+              ApiErrorCode.VALIDATION_ERROR,
+              `Uploaded image exceeds ${Math.round(MAX_VISUAL_IMAGE_BYTES / (1024 * 1024))} MB limit`,
+            );
+          }
           imageMimeType = part.mimetype || "image/png";
         } else {
+          fieldCount += 1;
+          if (fieldCount > MAX_MULTIPART_FIELDS) {
+            throw new AppError(
+              400,
+              ApiErrorCode.VALIDATION_ERROR,
+              "Too many multipart fields in visual search request",
+            );
+          }
           fields[part.fieldname] = String(part.value ?? "");
         }
       }
 
-      const limit = fields.limit ? Math.max(1, Math.min(24, Number(fields.limit) || 12)) : 12;
-      const query = fields.query?.trim() || undefined;
+      const rawFields = {
+        imageDataUrl: fields.imageDataUrl === "" ? undefined : fields.imageDataUrl,
+        imageUrl: fields.imageUrl === "" ? undefined : fields.imageUrl,
+        query: fields.query === "" ? undefined : fields.query,
+        limit: fields.limit === "" ? undefined : fields.limit,
+      };
 
-      if (!imageBytes && !fields.imageDataUrl && !fields.imageUrl) {
+      const hasFileBytes = Boolean(imageBytes && imageBytes.length > 0);
+      if (imageBytes && imageBytes.length === 0 && !rawFields.imageDataUrl && !rawFields.imageUrl) {
         throw new AppError(
           400,
           ApiErrorCode.VALIDATION_ERROR,
-          "Provide a multipart image file, imageDataUrl, or imageUrl",
+          "Uploaded image file cannot be empty",
         );
       }
 
+      const parsedFields = hasFileBytes
+        ? MultipartVisualFieldsSchema.parse(rawFields)
+        : VisualSearchRequestSchema.parse(rawFields);
+
       return visualSearchProjects({
-        imageBytes,
+        imageBytes: hasFileBytes ? imageBytes : undefined,
         imageMimeType,
-        imageDataUrl: fields.imageDataUrl,
-        imageUrl: fields.imageUrl,
-        query,
-        limit,
+        imageDataUrl: parsedFields.imageDataUrl,
+        imageUrl: parsedFields.imageUrl,
+        query: parsedFields.query || undefined,
+        limit: parsedFields.limit,
       });
     }
 

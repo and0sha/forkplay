@@ -2,6 +2,8 @@ import { inflateSync } from "node:zlib";
 
 export const VISUAL_EMBEDDING_DIM = 64;
 export const VISUAL_EMBEDDING_MODEL = "forkplay-visual-grid-v1";
+export const MAX_PNG_PIXELS = 4_194_304;
+export const MAX_PNG_DIMENSION = 4096;
 
 export interface VisualEmbeddingOutput {
   vector: number[];
@@ -252,7 +254,9 @@ function paethPredictor(a: number, b: number, c: number): number {
   return c;
 }
 
-function tryDecodePng(bytes: Buffer): { rgba: Uint8Array; width: number; height: number } | null {
+export function tryDecodePng(
+  bytes: Buffer,
+): { rgba: Uint8Array; width: number; height: number } | null {
   if (
     bytes.length < 33 ||
     bytes[0] !== 0x89 ||
@@ -299,8 +303,9 @@ function tryDecodePng(bytes: Buffer): { rgba: Uint8Array; width: number; height:
   if (
     width <= 0 ||
     height <= 0 ||
-    width > 8192 ||
-    height > 8192 ||
+    width > MAX_PNG_DIMENSION ||
+    height > MAX_PNG_DIMENSION ||
+    width * height > MAX_PNG_PIXELS ||
     bitDepth !== 8 ||
     interlace !== 0 ||
     idatChunks.length === 0
@@ -322,9 +327,14 @@ function tryDecodePng(bytes: Buffer): { rgba: Uint8Array; width: number; height:
               : 0;
   if (channels === 0) return null;
 
+  const bytesPerPixel = Math.ceil((channels * bitDepth) / 8);
+  const maxExpectedDecompressedBytes = height * (1 + width * bytesPerPixel);
+
   let inflated: Buffer;
   try {
-    inflated = inflateSync(Buffer.concat(idatChunks));
+    inflated = inflateSync(Buffer.concat(idatChunks), {
+      maxOutputLength: maxExpectedDecompressedBytes + 1024,
+    });
   } catch {
     return null;
   }

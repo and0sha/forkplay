@@ -1,4 +1,5 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import { and, eq, gt, inArray, lte, sql } from "drizzle-orm";
 import type { WebSocket } from "ws";
 import { z } from "zod";
@@ -30,10 +31,15 @@ type ProjectRow = typeof projects.$inferSelect;
 type UserRow = typeof users.$inferSelect;
 type RoomRow = typeof multiplayerRooms.$inferSelect;
 
+const scryptAsync = promisify(scrypt);
+
 const JOIN_TOKEN_PURPOSE = "forkplay-mp-join-v1";
 const JOIN_TOKEN_TTL_SECONDS = 4 * 60 * 60; // 4h
 const ROOM_TTL_MS = 4 * 60 * 60 * 1000; // 4h
-const ROOM_CLEANUP_INTERVAL_MS = 30_000; // 30s
+const ROOM_CLEANUP_INTERVAL_MS = 10_000; // 10s
+const UNATTACHED_PEER_TTL_MS = 20_000; // 20s
+const WS_AUTH_TIMEOUT_MS = 5_000; // 5s
+const WS_HEARTBEAT_INTERVAL_MS = 30_000; // 30s
 const MAX_OPEN_ROOMS_PER_CREATOR = 3;
 const MAX_OPEN_ROOMS_PER_PROJECT = 20;
 const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars
@@ -70,6 +76,7 @@ interface ActiveRoomState {
   maxPlayers: number;
   expiresAtMs: number;
   peers: Map<string, ActivePeerState>;
+  revokedPeerIds: Set<string>;
 }
 
 const activeRooms = new Map<string, ActiveRoomState>();
@@ -88,19 +95,19 @@ function generatePeerId(): string {
   return `peer_${randomBytes(6).toString("hex")}`;
 }
 
-export function hashRoomPassword(password: string): string {
+export async function hashRoomPassword(password: string): Promise<string> {
   const salt = randomBytes(16).toString("hex");
-  const derived = scryptSync(password, salt, 32).toString("hex");
-  return `${salt}:${derived}`;
+  const derived = (await scryptAsync(password, salt, 32)) as Buffer;
+  return `${salt}:${derived.toString("hex")}`;
 }
 
-export function verifyRoomPassword(password: string, storedHash: string): boolean {
+export async function verifyRoomPassword(password: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.split(":");
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
   try {
-    const actual = scryptSync(password, salt, 32);
+    const actual = (await scryptAsync(password, salt, 32)) as Buffer;
     const expected = Buffer.from(expectedHex, "hex");
     return actual.length === expected.length && timingSafeEqual(actual, expected);
   } catch {
@@ -218,15 +225,16 @@ export function getAllowedWsOrigins(): Set<string> {
 /**
  * CSWSH protection for WebSocket upgrades:
  * - If an Origin header is present, it MUST match CORS_ORIGIN / WEB_PUBLIC_URL (never "null" or foreign origin).
- * - If Origin is omitted (non-browser CLI/test clients), allow ONLY when a valid joinToken is provided.
+ * - If Origin is omitted (non-browser CLI/test clients), allow upgrade; authentication happens via
+ *   Sec-WebSocket-Protocol or mandatory first-frame AUTH within 5 seconds.
  */
 export function isAllowedWsOrigin(
   originHeader: string | string[] | undefined,
-  hasValidJoinToken: boolean,
+  allowOmittedOrigin = true,
 ): boolean {
   const rawOrigin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
   if (rawOrigin === undefined) {
-    return hasValidJoinToken;
+    return allowOmittedOrigin;
   }
   const trimmed = rawOrigin.trim().toLowerCase();
   if (!trimmed || trimmed === "null") {
@@ -295,19 +303,25 @@ function ensureActiveRoomState(row: RoomRow): ActiveRoomState {
       maxPlayers: row.maxPlayers,
       expiresAtMs: row.expiresAt.getTime(),
       peers: new Map(),
+      revokedPeerIds: new Set(),
     };
     activeRooms.set(code, state);
   }
   return state;
 }
 
-function sendJsonSafe(socket: WebSocket | null, payload: unknown): void {
+function sendSerializedSafe(socket: WebSocket | null, serialized: string): void {
   if (!socket || socket.readyState !== 1) return;
   try {
-    socket.send(JSON.stringify(payload));
+    socket.send(serialized);
   } catch {
     // Non-fatal send failure on closing socket
   }
+}
+
+function sendJsonSafe(socket: WebSocket | null, payload: unknown): void {
+  if (!socket || socket.readyState !== 1) return;
+  sendSerializedSafe(socket, JSON.stringify(payload));
 }
 
 function broadcastRoomEvent(
@@ -315,14 +329,32 @@ function broadcastRoomEvent(
   payload: unknown,
   excludePeerId?: string,
 ): void {
+  const serialized = JSON.stringify(payload);
   for (const peer of state.peers.values()) {
     if (excludePeerId && peer.peerId === excludePeerId) continue;
-    sendJsonSafe(peer.socket, payload);
+    sendSerializedSafe(peer.socket, serialized);
   }
+}
+
+export function reapUnattachedPeers(nowMs = Date.now()): number {
+  let reaped = 0;
+  for (const state of activeRooms.values()) {
+    for (const [peerId, peer] of state.peers.entries()) {
+      if (peer.socket === null && nowMs - peer.joinedAtMs >= UNATTACHED_PEER_TTL_MS) {
+        state.peers.delete(peerId);
+        state.revokedPeerIds.add(peerId);
+        reaped += 1;
+      }
+    }
+  }
+  return reaped;
 }
 
 export async function reconcileExpiredRooms(): Promise<number> {
   const now = new Date();
+  const nowMs = now.getTime();
+  reapUnattachedPeers(nowMs);
+
   const closedRows = await db
     .update(multiplayerRooms)
     .set({ status: "CLOSED" })
@@ -334,7 +366,6 @@ export async function reconcileExpiredRooms(): Promise<number> {
     )
     .returning({ roomCode: multiplayerRooms.roomCode });
 
-  const nowMs = now.getTime();
   for (const row of closedRows) {
     const state = activeRooms.get(row.roomCode.toUpperCase());
     if (state) {
@@ -502,7 +533,7 @@ export async function createMultiplayerRoom(params: {
 
   const hostPeerId = generatePeerId();
   const displayName = (body.peerDisplayName || user?.displayName || "Host Player").slice(0, 64);
-  const passwordHash = body.password ? hashRoomPassword(body.password) : null;
+  const passwordHash = body.password ? await hashRoomPassword(body.password) : null;
   const expiresAt = new Date(now.getTime() + ROOM_TTL_MS);
 
   let inserted: RoomRow | undefined;
@@ -553,6 +584,7 @@ export async function createMultiplayerRoom(params: {
     mode: inserted.mode,
     maxPlayers: inserted.maxPlayers,
     expiresAtMs: inserted.expiresAt.getTime(),
+    revokedPeerIds: new Set(),
     peers: new Map([
       [
         hostPeerId,
@@ -623,7 +655,10 @@ export async function joinMultiplayerRoom(params: {
   assertProjectNotBlockedForSdk(project);
 
   if (row.passwordHash) {
-    if (!params.body.password || !verifyRoomPassword(params.body.password, row.passwordHash)) {
+    if (
+      !params.body.password ||
+      !(await verifyRoomPassword(params.body.password, row.passwordHash))
+    ) {
       throw new AppError(403, ApiErrorCode.FORBIDDEN, "Invalid room password");
     }
   }
@@ -712,6 +747,7 @@ export async function leaveMultiplayerRoom(params: {
   let hostLeft = isAuthenticatedHost || targetPeerId === row.hostPeerId;
 
   if (state) {
+    state.revokedPeerIds.add(targetPeerId);
     const targetPeer = state.peers.get(targetPeerId);
     if (targetPeer) {
       if (targetPeer.isHost) hostLeft = true;
@@ -752,20 +788,28 @@ export async function leaveMultiplayerRoom(params: {
   };
 }
 
+const WsAuthFrameSchema = z.object({
+  type: z.literal("AUTH"),
+  token: z.string().min(1).max(2048),
+});
+
 export async function validateWsUpgradeRequest(params: {
   roomCode: string;
-  token?: string;
+  subprotocolToken?: string;
   originHeader: string | string[] | undefined;
-}): Promise<{ claims: JoinTokenClaims; room: RoomRow }> {
+}): Promise<{ claims: JoinTokenClaims | null; room: RoomRow }> {
   const code = params.roomCode.toUpperCase();
-  const claims = params.token ? verifyJoinToken(params.token) : null;
 
-  if (!isAllowedWsOrigin(params.originHeader, Boolean(claims))) {
+  if (!isAllowedWsOrigin(params.originHeader, true)) {
     throw new AppError(403, ApiErrorCode.FORBIDDEN, "WebSocket origin rejected (CSWSH guard)");
   }
 
-  if (!claims || claims.roomCode.toUpperCase() !== code) {
-    throw new AppError(401, ApiErrorCode.INVALID_SIGNATURE, "Invalid or expired room joinToken");
+  let claims: JoinTokenClaims | null = null;
+  if (params.subprotocolToken) {
+    claims = verifyJoinToken(params.subprotocolToken);
+    if (!claims || claims.roomCode.toUpperCase() !== code) {
+      throw new AppError(401, ApiErrorCode.INVALID_SIGNATURE, "Invalid or expired room joinToken");
+    }
   }
 
   const now = new Date();
@@ -775,8 +819,20 @@ export async function validateWsUpgradeRequest(params: {
     .where(eq(multiplayerRooms.roomCode, code))
     .limit(1);
 
-  if (!room || room.id !== claims.roomId || room.status === "CLOSED" || room.expiresAt <= now) {
+  if (
+    !room ||
+    (claims && room.id !== claims.roomId) ||
+    room.status === "CLOSED" ||
+    room.expiresAt <= now
+  ) {
     throw new AppError(404, ApiErrorCode.NOT_FOUND, `Room "${code}" is closed or expired`);
+  }
+
+  if (claims) {
+    const existingState = activeRooms.get(code);
+    if (existingState?.revokedPeerIds.has(claims.peerId)) {
+      throw new AppError(401, ApiErrorCode.INVALID_SIGNATURE, "Peer session has been revoked");
+    }
   }
 
   const [project] = await db
@@ -794,58 +850,179 @@ export async function validateWsUpgradeRequest(params: {
 
 export function attachPeerWebSocket(params: {
   socket: WebSocket;
-  claims: JoinTokenClaims;
+  claims: JoinTokenClaims | null;
   room: RoomRow;
 }): void {
-  const { socket, claims, room } = params;
+  const { socket, room } = params;
   const code = room.roomCode.toUpperCase();
   const state = ensureActiveRoomState(room);
 
-  const existingPeer = state.peers.get(claims.peerId);
-  if (!existingPeer && state.peers.size >= room.maxPlayers) {
-    socket.close(1008, "Room capacity exceeded");
-    return;
+  let activePeer: ActivePeerState | null = null;
+  let authTimer: ReturnType<typeof setTimeout> | null = null;
+  let isAlive = true;
+
+  const heartbeatInterval = setInterval(() => {
+    if (!isAlive) {
+      socket.terminate();
+      return;
+    }
+    isAlive = false;
+    try {
+      if (socket.readyState === 1) {
+        socket.ping();
+      }
+    } catch {
+      socket.terminate();
+    }
+  }, WS_HEARTBEAT_INTERVAL_MS);
+  if (typeof heartbeatInterval.unref === "function") {
+    heartbeatInterval.unref();
   }
 
-  if (existingPeer?.socket && existingPeer.socket.readyState === 1) {
-    existingPeer.socket.close(1000, "Replaced by new connection");
-  }
-
-  const peer: ActivePeerState = {
-    peerId: claims.peerId,
-    displayName: claims.displayName,
-    isHost: claims.isHost,
-    userId: claims.userId,
-    socket,
-    msgTimestamps: [],
-    joinedAtMs: existingPeer?.joinedAtMs ?? Date.now(),
+  const cleanupSocketResources = () => {
+    if (authTimer) {
+      clearTimeout(authTimer);
+      authTimer = null;
+    }
+    clearInterval(heartbeatInterval);
   };
-  state.peers.set(claims.peerId, peer);
 
-  // Send initial ROOM_STATE snapshot to newly connected peer
-  sendJsonSafe(socket, {
-    type: "ROOM_STATE",
-    roomCode: code,
-    peerId: peer.peerId,
-    hostPeerId: state.hostPeerId,
-    mode: state.mode,
-    peers: listActivePeerSummaries(code),
+  const cleanupPeerOnDisconnect = () => {
+    cleanupSocketResources();
+    if (!activePeer) return;
+    const current = state.peers.get(activePeer.peerId);
+    if (current && current.socket === socket) {
+      state.peers.delete(activePeer.peerId);
+      state.revokedPeerIds.add(activePeer.peerId);
+      broadcastRoomEvent(state, {
+        type: "PEER_LEFT",
+        peerId: activePeer.peerId,
+        peers: listActivePeerSummaries(code),
+      });
+
+      if (state.peers.size === 0 && activePeer.isHost) {
+        activeRooms.delete(code);
+        void db
+          .update(multiplayerRooms)
+          .set({ status: "CLOSED" })
+          .where(eq(multiplayerRooms.id, room.id))
+          .catch(() => {});
+      }
+    }
+  };
+
+  socket.on("pong", () => {
+    isAlive = true;
   });
 
-  // Notify other peers that this peer connected
-  broadcastRoomEvent(
-    state,
-    {
-      type: "PEER_JOINED",
-      peer: {
-        peerId: peer.peerId,
-        displayName: peer.displayName,
-        isHost: peer.isHost,
-      },
+  socket.on("error", () => {
+    cleanupPeerOnDisconnect();
+    try {
+      socket.terminate();
+    } catch {
+      // Ignore terminate errors
+    }
+  });
+
+  socket.on("close", () => {
+    cleanupPeerOnDisconnect();
+  });
+
+  const activatePeer = (claims: JoinTokenClaims): boolean => {
+    if (claims.roomCode.toUpperCase() !== code || claims.roomId !== room.id) {
+      sendJsonSafe(socket, {
+        type: "ERROR",
+        code: "INVALID_SIGNATURE",
+        message: "Join token does not match this room",
+      });
+      socket.close(1008, "Invalid room token");
+      return false;
+    }
+
+    if (state.expiresAtMs <= Date.now()) {
+      socket.close(1001, "Room expired");
+      return false;
+    }
+
+    if (state.revokedPeerIds.has(claims.peerId)) {
+      sendJsonSafe(socket, {
+        type: "ERROR",
+        code: "UNAUTHORIZED",
+        message: "Peer session has been revoked",
+      });
+      socket.close(1008, "Peer session revoked");
+      return false;
+    }
+
+    const existingPeer = state.peers.get(claims.peerId);
+    if (!existingPeer && state.peers.size >= room.maxPlayers) {
+      socket.close(1008, "Room capacity exceeded");
+      return false;
+    }
+
+    if (existingPeer?.socket && existingPeer.socket.readyState === 1) {
+      existingPeer.socket.close(1000, "Replaced by new connection");
+    }
+
+    const peer: ActivePeerState = {
+      peerId: claims.peerId,
+      displayName: claims.displayName,
+      isHost: claims.isHost,
+      userId: claims.userId,
+      socket,
+      msgTimestamps: [],
+      joinedAtMs: existingPeer?.joinedAtMs ?? Date.now(),
+    };
+    state.peers.set(claims.peerId, peer);
+    activePeer = peer;
+
+    // Send initial ROOM_STATE snapshot to newly connected peer
+    sendJsonSafe(socket, {
+      type: "ROOM_STATE",
+      roomCode: code,
+      peerId: peer.peerId,
+      hostPeerId: state.hostPeerId,
+      mode: state.mode,
       peers: listActivePeerSummaries(code),
-    },
-    peer.peerId,
-  );
+    });
+
+    // Notify other peers that this peer connected
+    broadcastRoomEvent(
+      state,
+      {
+        type: "PEER_JOINED",
+        peer: {
+          peerId: peer.peerId,
+          displayName: peer.displayName,
+          isHost: peer.isHost,
+        },
+        peers: listActivePeerSummaries(code),
+      },
+      peer.peerId,
+    );
+
+    return true;
+  };
+
+  if (params.claims) {
+    if (!activatePeer(params.claims)) {
+      return;
+    }
+  } else {
+    authTimer = setTimeout(() => {
+      if (!activePeer) {
+        sendJsonSafe(socket, {
+          type: "ERROR",
+          code: "UNAUTHORIZED",
+          message: "WebSocket authentication timeout",
+        });
+        socket.close(1008, "Authentication timeout");
+      }
+    }, WS_AUTH_TIMEOUT_MS);
+    if (typeof authTimer.unref === "function") {
+      authTimer.unref();
+    }
+  }
 
   socket.on("message", (rawData) => {
     const rawBuf = Buffer.isBuffer(rawData)
@@ -864,6 +1041,54 @@ export function attachPeerWebSocket(params: {
       return;
     }
 
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawBuf.toString("utf8"));
+    } catch {
+      if (!activePeer) {
+        socket.close(1008, "Malformed AUTH frame");
+        return;
+      }
+      sendJsonSafe(socket, {
+        type: "ERROR",
+        code: "VALIDATION_ERROR",
+        message: "Malformed JSON WebSocket payload",
+      });
+      return;
+    }
+
+    if (!activePeer) {
+      const authMsg = WsAuthFrameSchema.safeParse(parsedJson);
+      if (!authMsg.success) {
+        sendJsonSafe(socket, {
+          type: "ERROR",
+          code: "UNAUTHORIZED",
+          message: "First WebSocket frame must be { type: 'AUTH', token }",
+        });
+        socket.close(1008, "First frame must be AUTH");
+        return;
+      }
+
+      const verified = verifyJoinToken(authMsg.data.token);
+      if (!verified) {
+        sendJsonSafe(socket, {
+          type: "ERROR",
+          code: "INVALID_SIGNATURE",
+          message: "Invalid or expired room joinToken",
+        });
+        socket.close(1008, "Invalid or expired joinToken");
+        return;
+      }
+
+      if (authTimer) {
+        clearTimeout(authTimer);
+        authTimer = null;
+      }
+      activatePeer(verified);
+      return;
+    }
+
+    const peer = activePeer;
     const nowMs = Date.now();
     const cutoff = nowMs - 1000;
     while (peer.msgTimestamps.length > 0 && peer.msgTimestamps[0]! < cutoff) {
@@ -879,18 +1104,6 @@ export function attachPeerWebSocket(params: {
       return;
     }
     peer.msgTimestamps.push(nowMs);
-
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(rawBuf.toString("utf8"));
-    } catch {
-      sendJsonSafe(socket, {
-        type: "ERROR",
-        code: "VALIDATION_ERROR",
-        message: "Malformed JSON WebSocket payload",
-      });
-      return;
-    }
 
     const validated = WsSignalMessageSchema.safeParse(parsedJson);
     if (!validated.success) {
@@ -921,28 +1134,6 @@ export function attachPeerWebSocket(params: {
     }
 
     broadcastRoomEvent(state, forwardedEnvelope, peer.peerId);
-  });
-
-  socket.on("close", () => {
-    const current = state.peers.get(peer.peerId);
-    // Only remove if this socket is still the active socket for this peer
-    if (current && current.socket === socket) {
-      state.peers.delete(peer.peerId);
-      broadcastRoomEvent(state, {
-        type: "PEER_LEFT",
-        peerId: peer.peerId,
-        peers: listActivePeerSummaries(code),
-      });
-
-      if (state.peers.size === 0 && peer.isHost) {
-        activeRooms.delete(code);
-        void db
-          .update(multiplayerRooms)
-          .set({ status: "CLOSED" })
-          .where(eq(multiplayerRooms.id, room.id))
-          .catch(() => {});
-      }
-    }
   });
 }
 

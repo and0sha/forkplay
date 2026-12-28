@@ -19,6 +19,7 @@ import {
 import { useAccount, useConnect, useDisconnect, useSignMessage, useWriteContract } from "wagmi";
 import { mockUsdcAbi } from "@forkplay/shared";
 import { api } from "@/lib/api";
+import { syncDesktopAuth } from "@/lib/desktop-bridge";
 import { DEV_ACCOUNT_PRESETS } from "@/lib/wagmi";
 import { cn, formatUsdc, shortenAddress, shortenTonAddress } from "@/lib/utils";
 import { isSfxEnabled, playKeyClick, playSwitchFlip, setSfxEnabled } from "@/lib/sfx";
@@ -229,6 +230,7 @@ export function Navbar({ appName }: NavbarProps) {
     setErrorMessage(null);
     try {
       await api.logout();
+      await syncDesktopAuth(false);
       if (isConnected) disconnect();
       await refreshUser();
       setStatusMessage("Signed out.");

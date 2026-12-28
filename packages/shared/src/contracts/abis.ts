@@ -678,6 +678,19 @@ export const revenueSplitDagAbi = [
   },
   {
     "type": "function",
+    "name": "MIN_DIRECT_PARENT_BPS",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint16",
+        "internalType": "uint16"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "REGISTER_TYPEHASH",
     "inputs": [],
     "outputs": [
@@ -994,6 +1007,35 @@ export const revenueSplitDagAbi = [
   },
   {
     "type": "function",
+    "name": "getEffectiveNode",
+    "inputs": [
+      {
+        "name": "projectId",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "rootId",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      },
+      {
+        "name": "minUpstreamBps",
+        "type": "uint16",
+        "internalType": "uint16"
+      },
+      {
+        "name": "depth",
+        "type": "uint8",
+        "internalType": "uint8"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "getFlattenedSplits",
     "inputs": [
       {
@@ -1050,6 +1092,25 @@ export const revenueSplitDagAbi = [
             "internalType": "uint16"
           }
         ]
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "getPayout",
+    "inputs": [
+      {
+        "name": "projectId",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
       }
     ],
     "stateMutability": "view"
@@ -1520,6 +1581,25 @@ export const revenueSplitDagAbi = [
         "name": "",
         "type": "address",
         "internalType": "contract IListingAndCurationStake"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "subtreeDepth",
+    "inputs": [
+      {
+        "name": "",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint8",
+        "internalType": "uint8"
       }
     ],
     "stateMutability": "view"
@@ -3465,6 +3545,19 @@ export const bountyEscrowAbi = [
   },
   {
     "type": "function",
+    "name": "MIN_CONTRIBUTION_USDC",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "TOTAL_BPS",
     "inputs": [],
     "outputs": [
@@ -3542,6 +3635,19 @@ export const bountyEscrowAbi = [
   },
   {
     "type": "function",
+    "name": "challengeBondUsdc",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "challengeBountyClaim",
     "inputs": [
       {
@@ -3562,6 +3668,44 @@ export const bountyEscrowAbi = [
         "name": "",
         "type": "uint256",
         "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "claimChallengeBond",
+    "inputs": [
+      {
+        "name": "",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "claimChallenger",
+    "inputs": [
+      {
+        "name": "",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
       }
     ],
     "stateMutability": "view"
@@ -3806,6 +3950,19 @@ export const bountyEscrowAbi = [
   },
   {
     "type": "function",
+    "name": "ownerCancelPendingClaim",
+    "inputs": [
+      {
+        "name": "bountyId",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "pause",
     "inputs": [],
     "outputs": [],
@@ -3870,6 +4027,19 @@ export const bountyEscrowAbi = [
         "name": "rejectClaim",
         "type": "bool",
         "internalType": "bool"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "setChallengeBondUsdc",
+    "inputs": [
+      {
+        "name": "newBond",
+        "type": "uint256",
+        "internalType": "uint256"
       }
     ],
     "outputs": [],
@@ -4285,6 +4455,75 @@ export const bountyEscrowAbi = [
   },
   {
     "type": "event",
+    "name": "ChallengeBondForfeited",
+    "inputs": [
+      {
+        "name": "bountyId",
+        "type": "bytes32",
+        "indexed": true,
+        "internalType": "bytes32"
+      },
+      {
+        "name": "challenger",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "amount",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "ChallengeBondRefunded",
+    "inputs": [
+      {
+        "name": "bountyId",
+        "type": "bytes32",
+        "indexed": true,
+        "internalType": "bytes32"
+      },
+      {
+        "name": "challenger",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "amount",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "ChallengeBondUpdated",
+    "inputs": [
+      {
+        "name": "oldBond",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "newBond",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "ChallengeWindowUpdated",
     "inputs": [
       {
@@ -4380,6 +4619,25 @@ export const bountyEscrowAbi = [
   },
   {
     "type": "event",
+    "name": "PendingClaimCancelled",
+    "inputs": [
+      {
+        "name": "bountyId",
+        "type": "bytes32",
+        "indexed": true,
+        "internalType": "bytes32"
+      },
+      {
+        "name": "caller",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "PrSubmittedLockUpdated",
     "inputs": [
       {
@@ -4457,6 +4715,22 @@ export const bountyEscrowAbi = [
   },
   {
     "type": "error",
+    "name": "ContributionBelowMinimum",
+    "inputs": [
+      {
+        "name": "amount",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "minimum",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ]
+  },
+  {
+    "type": "error",
     "name": "ECDSAInvalidSignature",
     "inputs": []
   },
@@ -4501,6 +4775,22 @@ export const bountyEscrowAbi = [
     "type": "error",
     "name": "ExternalContributorsPresent",
     "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "InsufficientChallengeStake",
+    "inputs": [
+      {
+        "name": "contribution",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "required",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ]
   },
   {
     "type": "error",
@@ -5155,6 +5445,19 @@ export const listingAndCurationStakeAbi = [
   },
   {
     "type": "function",
+    "name": "setSplitDag",
+    "inputs": [
+      {
+        "name": "newSplitDag",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "slashCuration",
     "inputs": [
       {
@@ -5193,6 +5496,19 @@ export const listingAndCurationStakeAbi = [
     ],
     "outputs": [],
     "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "splitDag",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "contract IRevenueSplitDAGMinimal"
+      }
+    ],
+    "stateMutability": "view"
   },
   {
     "type": "function",
@@ -5252,6 +5568,32 @@ export const listingAndCurationStakeAbi = [
         "name": "",
         "type": "address",
         "internalType": "contract IERC20"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "withdrawRefund",
+    "inputs": [],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "withdrawableRefunds",
+    "inputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
       }
     ],
     "stateMutability": "view"
@@ -5628,6 +5970,25 @@ export const listingAndCurationStakeAbi = [
   },
   {
     "type": "event",
+    "name": "RefundWithdrawn",
+    "inputs": [
+      {
+        "name": "curator",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "amount",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "SlashedBondCleared",
     "inputs": [
       {
@@ -5635,6 +5996,25 @@ export const listingAndCurationStakeAbi = [
         "type": "bytes32",
         "indexed": true,
         "internalType": "bytes32"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "SplitDagUpdated",
+    "inputs": [
+      {
+        "name": "oldDag",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "newDag",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
       }
     ],
     "anonymous": false
@@ -5739,6 +6119,11 @@ export const listingAndCurationStakeAbi = [
         "internalType": "uint16"
       }
     ]
+  },
+  {
+    "type": "error",
+    "name": "NothingToWithdraw",
+    "inputs": []
   },
   {
     "type": "error",

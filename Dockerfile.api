@@ -21,34 +21,71 @@ RUN apk add --no-cache python3 make g++
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json tsconfig.base.json ./
 COPY apps/web/package.json ./apps/web/package.json
 COPY e2e/package.json ./e2e/package.json
-COPY packages ./packages
+COPY packages/contracts/package.json ./packages/contracts/package.json
+COPY packages/mcp/package.json ./packages/mcp/package.json
+COPY packages/provenance ./packages/provenance
+COPY packages/shared ./packages/shared
 COPY apps/api ./apps/api
 
-# Remove any host-copied build outputs or node_modules before clean Linux install
-RUN find packages apps -maxdepth 4 \( -name "node_modules" -o -name "dist" -o -name ".turbo" \) -exec rm -rf {} +
+# Remove any host-copied build outputs, uploads, caches, or node_modules
+RUN find packages apps -maxdepth 4 \( -name "node_modules" -o -name "dist" -o -name ".turbo" -o -name ".forkplay-uploads" -o -name "__pycache__" \) -exec rm -rf {} + \
+  && find packages apps -type f \( -name "*.pyc" -o -name "*.tsbuildinfo" \) -delete
 
 RUN pnpm install --frozen-lockfile --filter @forkplay/api...
 RUN pnpm --filter @forkplay/api... build
 
+# Produce a pruned production bundle without devDependencies or host artifacts
+RUN pnpm --filter @forkplay/api deploy --prod --legacy /prod/api \
+  && rm -rf /prod/api/src /prod/api/test /prod/api/.turbo /prod/api/.forkplay-uploads \
+     /prod/api/vitest.config.ts /prod/api/tsconfig*.json /prod/api/drizzle.config.ts \
+     /prod/api/node_modules/@forkplay/shared/src /prod/api/node_modules/@forkplay/shared/test \
+     /prod/api/node_modules/@forkplay/provenance/src /prod/api/node_modules/@forkplay/provenance/test \
+  && find /prod/api -type f \( -name "*.tsbuildinfo" -o -name "*.pyc" \) -delete \
+  && find /prod/api -type d -name "__pycache__" -exec rm -rf {} +
+
 # ==============================================================================
-# Stage 3: Production / Runtime image for @forkplay/api (port 3001)
+# Stage 3: Explicit DB migration runner (invoked separately from API replicas)
 # ==============================================================================
-FROM base AS runner
+FROM base AS migrator
 
 ENV NODE_ENV=production
-ENV API_PORT=3001
 
 WORKDIR /app
 
-COPY --from=builder /app/package.json /app/pnpm-workspace.yaml /app/tsconfig.base.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/packages/shared ./packages/shared
-COPY --from=builder /app/packages/provenance ./packages/provenance
-COPY --from=builder /app/apps/api ./apps/api
+COPY --from=builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/apps/api/package.json ./apps/api/package.json
+COPY --from=builder --chown=node:node /app/apps/api/drizzle.config.ts ./apps/api/drizzle.config.ts
+COPY --from=builder --chown=node:node /app/apps/api/drizzle ./apps/api/drizzle
+COPY --from=builder --chown=node:node /app/apps/api/src/db/schema.ts ./apps/api/src/db/schema.ts
+COPY --from=builder --chown=node:node /app/apps/api/node_modules ./apps/api/node_modules
+
+USER node
+
+CMD ["pnpm", "--filter", "@forkplay/api", "exec", "drizzle-kit", "migrate"]
+
+# ==============================================================================
+# Stage 4: Production / Runtime image for @forkplay/api (port 3001)
+# ==============================================================================
+FROM node:22-alpine AS runner
+
+ENV NODE_ENV=production
+ENV API_PORT=3001
+ENV EMBEDDING_PROVIDER=hybrid-local
+ENV VISUAL_EMBEDDING_PROVIDER=local-grid
+ENV LOCAL_UPLOAD_DIR=/app/apps/api/.forkplay-uploads
+ENV RUN_DB_MIGRATIONS=false
+
+WORKDIR /app/apps/api
+
+COPY --from=builder --chown=node:node /prod/api ./
+RUN mkdir -p /app/apps/api/.forkplay-uploads && chown -R node:node /app
+
+USER node
 
 EXPOSE 3001
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=5 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.API_PORT || 3001) + '/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-CMD ["sh", "-c", "pnpm --filter @forkplay/api exec drizzle-kit migrate && exec node apps/api/dist/index.js"]
+CMD ["sh", "-c", "if [ \"${RUN_DB_MIGRATIONS:-false}\" = \"true\" ]; then node --input-type=module -e \"import pg from 'postgres'; import { drizzle } from 'drizzle-orm/postgres-js'; import { migrate } from 'drizzle-orm/postgres-js/migrator'; const sql = pg(process.env.DATABASE_URL, { max: 1 }); try { await sql.unsafe('SELECT pg_advisory_lock(74839201)'); await migrate(drizzle(sql), { migrationsFolder: './drizzle' }); } finally { await sql.unsafe('SELECT pg_advisory_unlock(74839201)').catch(() => {}); await sql.end(); }\"; fi && exec node dist/index.js"]

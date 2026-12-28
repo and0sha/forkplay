@@ -26,6 +26,7 @@ os.environ.setdefault(
 
 import argparse
 import base64
+import binascii
 import io
 import json
 import math
@@ -48,10 +49,21 @@ if hasattr(sys.stdin, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-Image.MAX_IMAGE_PIXELS = 64_000_000
+Image.MAX_IMAGE_PIXELS = 16_000_000
 
+ALLOWED_RASTER_FORMATS = ["PNG", "JPEG", "WEBP", "GIF"]
 MAX_SVG_BYTES = 6 * 1024 * 1024
 MAX_RASTER_BYTES = 12 * 1024 * 1024
+MAX_SVG_DEPTH = 32
+MAX_SVG_ELEMENTS = 2_000
+MAX_SVG_VERTICES = 20_000
+MAX_SVG_STROKE_WIDTH = 64.0
+MIN_SVG_SCALE = 0.01
+MAX_SVG_SCALE = 100.0
+
+MAX_RPC_LINE_BYTES = 16 * 1024 * 1024
+MAX_RPC_BATCH_SIZE = 32
+MAX_IMAGE_BASE64_BYTES = 16 * 1024 * 1024
 
 NAMED_COLORS: dict[str, tuple[int, int, int, int]] = {
     "black": (0, 0, 0, 255),
@@ -116,6 +128,9 @@ def _parse_color(
 ) -> tuple[int, int, int, int] | None:
     if not raw:
         return None
+    if not math.isfinite(opacity):
+        opacity = 1.0
+    opacity = max(0.0, min(1.0, opacity))
     s = raw.strip()
     if not s or s.lower() == "none":
         return None
@@ -131,26 +146,44 @@ def _parse_color(
         return (r, g, b, max(0, min(255, int(a * opacity))))
     if s.startswith("#"):
         h = s[1:]
-        if len(h) == 3:
-            r, g, b = int(h[0] * 2, 16), int(h[1] * 2, 16), int(h[2] * 2, 16)
-            return (r, g, b, max(0, min(255, int(255 * opacity))))
-        if len(h) == 6:
-            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-            return (r, g, b, max(0, min(255, int(255 * opacity))))
-        if len(h) == 8:
-            r, g, b, a = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), int(h[6:8], 16)
-            return (r, g, b, max(0, min(255, int(a * opacity))))
+        try:
+            if len(h) == 3:
+                r, g, b = int(h[0] * 2, 16), int(h[1] * 2, 16), int(h[2] * 2, 16)
+                return (r, g, b, max(0, min(255, int(255 * opacity))))
+            if len(h) == 6:
+                r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+                return (r, g, b, max(0, min(255, int(255 * opacity))))
+            if len(h) == 8:
+                r, g, b, a = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), int(h[6:8], 16)
+                return (r, g, b, max(0, min(255, int(a * opacity))))
+        except ValueError:
+            return None
+        return None
     m_rgb = re.match(
         r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9.]+))?\s*\)",
         low,
     )
     if m_rgb:
-        r = max(0, min(255, int(m_rgb.group(1))))
-        g = max(0, min(255, int(m_rgb.group(2))))
-        b = max(0, min(255, int(m_rgb.group(3))))
-        a_f = float(m_rgb.group(4)) if m_rgb.group(4) is not None else 1.0
+        try:
+            r = max(0, min(255, int(m_rgb.group(1))))
+            g = max(0, min(255, int(m_rgb.group(2))))
+            b = max(0, min(255, int(m_rgb.group(3))))
+            a_f = float(m_rgb.group(4)) if m_rgb.group(4) is not None else 1.0
+        except ValueError:
+            return None
+        if not math.isfinite(a_f):
+            a_f = 1.0
+        a_f = max(0.0, min(1.0, a_f))
         return (r, g, b, max(0, min(255, int(255 * a_f * opacity))))
     return None
+
+
+def _clamp_scale_component(val: float) -> float:
+    if not math.isfinite(val):
+        return 1.0
+    sign = -1.0 if val < 0 else 1.0
+    mag = max(MIN_SVG_SCALE, min(MAX_SVG_SCALE, abs(val)))
+    return sign * mag
 
 
 def _parse_transform(transform_str: str | None) -> tuple[float, float, float, float]:
@@ -158,33 +191,62 @@ def _parse_transform(transform_str: str | None) -> tuple[float, float, float, fl
     if not transform_str:
         return tx, ty, sx, sy
     for m in re.finditer(r"translate\(\s*([^)]+)\)", transform_str):
-        nums = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", m.group(1))]
+        nums: list[float] = []
+        for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", m.group(1)):
+            try:
+                v = float(x)
+                if math.isfinite(v):
+                    nums.append(v)
+            except ValueError:
+                continue
         if len(nums) >= 1:
             tx += nums[0]
         if len(nums) >= 2:
             ty += nums[1]
     for m in re.finditer(r"scale\(\s*([^)]+)\)", transform_str):
-        nums = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", m.group(1))]
+        nums = []
+        for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", m.group(1)):
+            try:
+                v = float(x)
+                if math.isfinite(v):
+                    nums.append(v)
+            except ValueError:
+                continue
         if len(nums) == 1:
-            sx *= nums[0]
-            sy *= nums[0]
+            sx = _clamp_scale_component(sx * nums[0])
+            sy = _clamp_scale_component(sy * nums[0])
         elif len(nums) >= 2:
-            sx *= nums[0]
-            sy *= nums[1]
+            sx = _clamp_scale_component(sx * nums[0])
+            sy = _clamp_scale_component(sy * nums[1])
     return tx, ty, sx, sy
 
 
-def _parse_points(points_str: str | None) -> list[tuple[float, float]]:
+def _parse_points(
+    points_str: str | None,
+    max_vertices: int = MAX_SVG_VERTICES,
+) -> list[tuple[float, float]]:
     if not points_str:
         return []
-    nums = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", points_str)]
+    raw_nums = re.findall(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", points_str)
+    if len(raw_nums) // 2 > max_vertices:
+        raise ValueError(f"SVG vertex count exceeds limit ({MAX_SVG_VERTICES})")
+    nums: list[float] = []
+    for x in raw_nums:
+        try:
+            v = float(x)
+            nums.append(v if math.isfinite(v) else 0.0)
+        except ValueError:
+            nums.append(0.0)
     pts: list[tuple[float, float]] = []
     for i in range(0, len(nums) - 1, 2):
         pts.append((nums[i], nums[i + 1]))
     return pts
 
 
-def _parse_svg_path(d: str) -> list[list[tuple[float, float]]]:
+def _parse_svg_path(
+    d: str,
+    max_vertices: int = MAX_SVG_VERTICES,
+) -> list[list[tuple[float, float]]]:
     tokens = re.findall(r"[A-Za-z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", d)
     subpaths: list[list[tuple[float, float]]] = []
     current: list[tuple[float, float]] = []
@@ -192,12 +254,20 @@ def _parse_svg_path(d: str) -> list[list[tuple[float, float]]]:
     sx, sy = 0.0, 0.0
     cmd = ""
     i = 0
+    vertex_count = 0
+
+    def add_point(px: float, py: float) -> None:
+        nonlocal vertex_count
+        vertex_count += 1
+        if vertex_count > max_vertices:
+            raise ValueError(f"SVG vertex count exceeds limit ({MAX_SVG_VERTICES})")
+        current.append((px, py))
 
     def next_num() -> float:
         nonlocal i
         val = float(tokens[i])
         i += 1
-        return val
+        return val if math.isfinite(val) else 0.0
 
     while i < len(tokens):
         tok = tokens[i]
@@ -206,7 +276,7 @@ def _parse_svg_path(d: str) -> list[list[tuple[float, float]]]:
             i += 1
             if cmd in ("Z", "z"):
                 if current:
-                    current.append((sx, sy))
+                    add_point(sx, sy)
                     subpaths.append(current)
                     current = []
                 cx, cy = sx, sy
@@ -221,7 +291,8 @@ def _parse_svg_path(d: str) -> list[list[tuple[float, float]]]:
                 cx, cy = next_num(), next_num()
                 if current:
                     subpaths.append(current)
-                current = [(cx, cy)]
+                    current = []
+                add_point(cx, cy)
                 sx, sy = cx, cy
                 cmd = "L"
             elif cmd == "m":
@@ -229,70 +300,93 @@ def _parse_svg_path(d: str) -> list[list[tuple[float, float]]]:
                 cy += next_num()
                 if current:
                     subpaths.append(current)
-                current = [(cx, cy)]
+                    current = []
+                add_point(cx, cy)
                 sx, sy = cx, cy
                 cmd = "l"
             elif cmd == "L":
                 cx, cy = next_num(), next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "l":
                 cx += next_num()
                 cy += next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "H":
                 cx = next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "h":
                 cx += next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "V":
                 cy = next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "v":
                 cy += next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "C":
                 _ = next_num(), next_num(), next_num(), next_num()
                 cx, cy = next_num(), next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "c":
                 _ = next_num(), next_num(), next_num(), next_num()
                 cx += next_num()
                 cy += next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd in ("S", "Q"):
                 _ = next_num(), next_num()
                 cx, cy = next_num(), next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd in ("s", "q"):
                 _ = next_num(), next_num()
                 cx += next_num()
                 cy += next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "T":
                 cx, cy = next_num(), next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "t":
                 cx += next_num()
                 cy += next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "A":
                 _ = next_num(), next_num(), next_num(), next_num(), next_num()
                 cx, cy = next_num(), next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             elif cmd == "a":
                 _ = next_num(), next_num(), next_num(), next_num(), next_num()
                 cx += next_num()
                 cy += next_num()
-                current.append((cx, cy))
+                add_point(cx, cy)
             else:
                 i += 1
-        except IndexError:
+        except (IndexError, ValueError):
             break
 
     if current:
         subpaths.append(current)
     return subpaths
+
+
+def _validate_svg_tree(root: ET.Element) -> None:
+    forbidden_tags = {"script", "foreignobject", "iframe", "object", "embed"}
+    stack: list[tuple[ET.Element, int]] = [(root, 0)]
+    elem_count = 0
+    while stack:
+        elem, depth = stack.pop()
+        if depth > MAX_SVG_DEPTH:
+            raise ValueError(f"SVG nesting depth exceeds limit ({MAX_SVG_DEPTH})")
+        elem_count += 1
+        if elem_count > MAX_SVG_ELEMENTS:
+            raise ValueError(f"SVG element count exceeds limit ({MAX_SVG_ELEMENTS})")
+        local_tag = elem.tag.split("}")[-1].lower()
+        if local_tag in forbidden_tags:
+            raise ValueError(f"Unsafe SVG element rejected: {local_tag}")
+        for attr_name, attr_val in elem.attrib.items():
+            local_attr = attr_name.split("}")[-1].lower()
+            if local_attr.startswith("on") or "javascript:" in attr_val.lower():
+                raise ValueError(f"Unsafe SVG attribute rejected: {local_attr}")
+        for child in elem:
+            stack.append((child, depth + 1))
 
 
 def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image:
@@ -325,19 +419,18 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
     if _strip_ns(root.tag).lower() != "svg":
         raise ValueError("Root element is not <svg>")
 
-    forbidden_tags = {"script", "foreignobject", "iframe", "object", "embed"}
-    for elem in root.iter():
-        local_tag = elem.tag.split("}")[-1].lower()
-        if local_tag in forbidden_tags:
-            raise ValueError(f"Unsafe SVG element rejected: {local_tag}")
-        for attr_name, attr_val in elem.attrib.items():
-            local_attr = attr_name.split("}")[-1].lower()
-            if local_attr.startswith("on") or "javascript:" in attr_val.lower():
-                raise ValueError(f"Unsafe SVG attribute rejected: {local_attr}")
+    _validate_svg_tree(root)
 
     vb_raw = root.attrib.get("viewBox")
     if vb_raw:
-        vb_nums = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", vb_raw)]
+        vb_nums: list[float] = []
+        for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", vb_raw):
+            try:
+                v = float(x)
+                if math.isfinite(v):
+                    vb_nums.append(v)
+            except ValueError:
+                continue
         if len(vb_nums) >= 4 and vb_nums[2] > 0 and vb_nums[3] > 0:
             vb_x, vb_y, vb_w, vb_h = vb_nums[0], vb_nums[1], vb_nums[2], vb_nums[3]
         else:
@@ -347,7 +440,7 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
         vb_w = max(1.0, _parse_float(root.attrib.get("width"), 100.0))
         vb_h = max(1.0, _parse_float(root.attrib.get("height"), 100.0))
 
-    scale = min(canvas_size / vb_w, canvas_size / vb_h)
+    scale = max(MIN_SVG_SCALE, min(MAX_SVG_SCALE, min(canvas_size / vb_w, canvas_size / vb_h)))
     pad_x = (canvas_size - vb_w * scale) * 0.5
     pad_y = (canvas_size - vb_h * scale) * 0.5
 
@@ -368,6 +461,13 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
 
     img = Image.new("RGBA", (canvas_size, canvas_size), (24, 26, 29, 255))
     draw = ImageDraw.Draw(img, "RGBA")
+    total_vertices = 0
+
+    def consume_vertices(count: int) -> None:
+        nonlocal total_vertices
+        total_vertices += count
+        if total_vertices > MAX_SVG_VERTICES:
+            raise ValueError(f"SVG vertex count exceeds limit ({MAX_SVG_VERTICES})")
 
     def to_px(x: float, y: float, tx: float, ty: float, sx: float, sy: float) -> tuple[float, float]:
         gx = x * sx + tx
@@ -383,7 +483,11 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
         ty: float,
         sx: float,
         sy: float,
+        depth: int,
     ) -> None:
+        if depth > MAX_SVG_DEPTH:
+            raise ValueError(f"SVG nesting depth exceeds limit ({MAX_SVG_DEPTH})")
+
         tag = _strip_ns(elem.tag).lower()
         if tag in ("defs", "lineargradient", "radialgradient", "clippath", "mask", "title", "desc"):
             return
@@ -392,18 +496,28 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
         local_tx, local_ty, local_sx, local_sy = _parse_transform(elem.attrib.get("transform"))
         ntx = tx + local_tx * sx
         nty = ty + local_ty * sy
-        nsx = sx * local_sx
-        nsy = sy * local_sy
+        nsx = _clamp_scale_component(sx * local_sx)
+        nsy = _clamp_scale_component(sy * local_sy)
 
-        opacity = parent_opacity * _parse_float(elem.attrib.get("opacity") or style.get("opacity"), 1.0)
+        local_op = max(0.0, min(1.0, _parse_float(elem.attrib.get("opacity") or style.get("opacity"), 1.0)))
+        opacity = max(0.0, min(1.0, parent_opacity * local_op))
         fill_attr = elem.attrib.get("fill") or style.get("fill") or parent_fill
         stroke_attr = elem.attrib.get("stroke") or style.get("stroke") or parent_stroke
-        fill_op = _parse_float(elem.attrib.get("fill-opacity") or style.get("fill-opacity"), 1.0)
-        stroke_op = _parse_float(elem.attrib.get("stroke-opacity") or style.get("stroke-opacity"), 1.0)
-        sw = max(1, int(round(_parse_float(elem.attrib.get("stroke-width") or style.get("stroke-width"), 1.0) * scale * min(nsx, nsy))))
+        fill_op = max(0.0, min(1.0, _parse_float(elem.attrib.get("fill-opacity") or style.get("fill-opacity"), 1.0)))
+        stroke_op = max(0.0, min(1.0, _parse_float(elem.attrib.get("stroke-opacity") or style.get("stroke-opacity"), 1.0)))
+
+        raw_sw = max(
+            0.0,
+            min(
+                MAX_SVG_STROKE_WIDTH,
+                _parse_float(elem.attrib.get("stroke-width") or style.get("stroke-width"), 1.0),
+            ),
+        )
+        eff_sw = raw_sw * scale * min(abs(nsx), abs(nsy))
+        sw = 0 if raw_sw <= 0.0 else max(1, min(int(MAX_SVG_STROKE_WIDTH), int(round(eff_sw))))
 
         fill_col = _parse_color(fill_attr, gradients, opacity * fill_op)
-        stroke_col = _parse_color(stroke_attr, gradients, opacity * stroke_op)
+        stroke_col = None if sw == 0 else _parse_color(stroke_attr, gradients, opacity * stroke_op)
 
         if tag == "rect":
             x = _parse_float(elem.attrib.get("x"), 0.0)
@@ -411,9 +525,10 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
             w = _parse_float(elem.attrib.get("width"), 0.0)
             h = _parse_float(elem.attrib.get("height"), 0.0)
             if w > 0 and h > 0:
+                consume_vertices(4)
                 p0 = to_px(x, y, ntx, nty, nsx, nsy)
                 p1 = to_px(x + w, y + h, ntx, nty, nsx, nsy)
-                rx = _parse_float(elem.attrib.get("rx") or elem.attrib.get("ry"), 0.0) * scale
+                rx = max(0.0, _parse_float(elem.attrib.get("rx") or elem.attrib.get("ry"), 0.0) * scale)
                 box = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
                 if rx > 0.5:
                     draw.rounded_rectangle(box, radius=rx, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
@@ -424,38 +539,49 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
             cy = _parse_float(elem.attrib.get("cy"), 0.0)
             r = _parse_float(elem.attrib.get("r"), 0.0)
             if r > 0:
+                consume_vertices(4)
                 p0 = to_px(cx - r, cy - r, ntx, nty, nsx, nsy)
                 p1 = to_px(cx + r, cy + r, ntx, nty, nsx, nsy)
-                draw.ellipse([p0[0], p0[1], p1[0], p1[1]], fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
+                box = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
+                draw.ellipse(box, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
         elif tag == "ellipse":
             cx = _parse_float(elem.attrib.get("cx"), 0.0)
             cy = _parse_float(elem.attrib.get("cy"), 0.0)
             rx = _parse_float(elem.attrib.get("rx"), 0.0)
             ry = _parse_float(elem.attrib.get("ry"), 0.0)
             if rx > 0 and ry > 0:
+                consume_vertices(4)
                 p0 = to_px(cx - rx, cy - ry, ntx, nty, nsx, nsy)
                 p1 = to_px(cx + rx, cy + ry, ntx, nty, nsx, nsy)
-                draw.ellipse([p0[0], p0[1], p1[0], p1[1]], fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
+                box = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
+                draw.ellipse(box, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
         elif tag == "line":
             x1 = _parse_float(elem.attrib.get("x1"), 0.0)
             y1 = _parse_float(elem.attrib.get("y1"), 0.0)
             x2 = _parse_float(elem.attrib.get("x2"), 0.0)
             y2 = _parse_float(elem.attrib.get("y2"), 0.0)
             if stroke_col:
+                consume_vertices(2)
                 p0 = to_px(x1, y1, ntx, nty, nsx, nsy)
                 p1 = to_px(x2, y2, ntx, nty, nsx, nsy)
                 draw.line([p0, p1], fill=stroke_col, width=sw)
         elif tag == "polygon":
-            pts = [to_px(px, py, ntx, nty, nsx, nsy) for px, py in _parse_points(elem.attrib.get("points"))]
+            remaining = MAX_SVG_VERTICES - total_vertices
+            pts = [to_px(px, py, ntx, nty, nsx, nsy) for px, py in _parse_points(elem.attrib.get("points"), max_vertices=remaining)]
+            consume_vertices(len(pts))
             if len(pts) >= 3:
                 draw.polygon(pts, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
         elif tag == "polyline":
-            pts = [to_px(px, py, ntx, nty, nsx, nsy) for px, py in _parse_points(elem.attrib.get("points"))]
+            remaining = MAX_SVG_VERTICES - total_vertices
+            pts = [to_px(px, py, ntx, nty, nsx, nsy) for px, py in _parse_points(elem.attrib.get("points"), max_vertices=remaining)]
+            consume_vertices(len(pts))
             if len(pts) >= 2 and stroke_col:
                 draw.line(pts, fill=stroke_col, width=sw)
         elif tag == "path":
             d = elem.attrib.get("d", "")
-            for sub in _parse_svg_path(d):
+            remaining = MAX_SVG_VERTICES - total_vertices
+            for sub in _parse_svg_path(d, max_vertices=remaining):
+                consume_vertices(len(sub))
                 pts = [to_px(px, py, ntx, nty, nsx, nsy) for px, py in sub]
                 if len(pts) >= 3 and fill_col:
                     draw.polygon(pts, fill=fill_col, outline=stroke_col, width=sw if stroke_col else 0)
@@ -463,10 +589,10 @@ def rasterize_svg_bytes(svg_bytes: bytes, canvas_size: int = 384) -> Image.Image
                     draw.line(pts, fill=stroke_col, width=sw)
 
         for child in elem:
-            render_elem(child, fill_attr, stroke_attr, opacity, ntx, nty, nsx, nsy)
+            render_elem(child, fill_attr, stroke_attr, opacity, ntx, nty, nsx, nsy, depth + 1)
 
     for child in root:
-        render_elem(child, root.attrib.get("fill", "#000000"), root.attrib.get("stroke"), 1.0, 0.0, 0.0, 1.0, 1.0)
+        render_elem(child, root.attrib.get("fill", "#000000"), root.attrib.get("stroke"), 1.0, 0.0, 0.0, 1.0, 1.0, 1)
 
     return img.convert("RGB")
 
@@ -481,7 +607,7 @@ def decode_image_bytes(raw_bytes: bytes, mime_type: str | None = None) -> Image.
         return rasterize_svg_bytes(raw_bytes)
 
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as opened:
+        with Image.open(io.BytesIO(raw_bytes), formats=ALLOWED_RASTER_FORMATS) as opened:
             opened.load()
             return opened.convert("RGB")
     except Exception as exc:
@@ -773,6 +899,50 @@ def run_self_test() -> int:
     if abs(clip_norm - 1.0) > 1e-3:
         raise AssertionError(f"Cross-modal text L2 norm out of range: {clip_norm}")
 
+    # 5. Security regression checks (HIGH-07 & HIGH-08)
+    # 5a. Deep SVG (>32 levels) must be rejected cleanly
+    deep_open = "".join("<g>" for _ in range(MAX_SVG_DEPTH + 3))
+    deep_close = "".join("</g>" for _ in range(MAX_SVG_DEPTH + 3))
+    deep_svg = f'<svg xmlns="http://www.w3.org/2000/svg">{deep_open}<rect width="10" height="10"/>{deep_close}</svg>'.encode("utf-8")
+    try:
+        rasterize_svg_bytes(deep_svg)
+        raise AssertionError("Deep SVG (>32 levels) should have been rejected")
+    except ValueError as exc:
+        if "depth" not in str(exc).lower():
+            raise AssertionError(f"Unexpected error for deep SVG: {exc}") from exc
+
+    # 5b. Negative scale(-1), huge stroke-width, and invalid color strings must not crash
+    neg_scale_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<g transform="translate(100, 100) scale(-1)">'
+        '<circle cx="50" cy="50" r="20" fill="#zzzzzz" stroke="rgba(255,0,0,1.2.3)" stroke-width="99999"/>'
+        '<ellipse cx="30" cy="30" rx="10" ry="5" fill="#ff5500"/>'
+        '<rect x="10" y="10" width="20" height="20" fill="coral" stroke-width="0"/>'
+        "</g></svg>"
+    ).encode("utf-8")
+    neg_img = rasterize_svg_bytes(neg_scale_svg)
+    if neg_img.size != (384, 384):
+        raise AssertionError(f"Unexpected rasterized size for negative scale SVG: {neg_img.size}")
+
+    # 5c. Excessive vertex count (>20_000) must be rejected cleanly
+    many_pts = " ".join(f"{i % 100},{(i * 3) % 100}" for i in range(MAX_SVG_VERTICES + 50))
+    poly_svg = f'<svg xmlns="http://www.w3.org/2000/svg"><polygon points="{many_pts}" fill="#ff0000"/></svg>'.encode("utf-8")
+    try:
+        rasterize_svg_bytes(poly_svg)
+        raise AssertionError("Excessive vertex count SVG should have been rejected")
+    except ValueError as exc:
+        if "vertex" not in str(exc).lower():
+            raise AssertionError(f"Unexpected error for excessive vertices SVG: {exc}") from exc
+
+    # 5d. Oversized RPC stdin line rejection check without unbounded buffering
+    oversized_stream = io.BytesIO(b"A" * 1024 + b"\n" + json.dumps({"id": "ok", "method": "health"}).encode("utf-8") + b"\n")
+    line1, too_big1 = read_bounded_rpc_line(oversized_stream, max_bytes=256)
+    if not too_big1 or line1 is not None:
+        raise AssertionError("Expected oversized RPC line to be rejected")
+    line2, too_big2 = read_bounded_rpc_line(oversized_stream, max_bytes=256)
+    if too_big2 or not line2 or json.loads(line2).get("id") != "ok":
+        raise AssertionError("Expected subsequent valid RPC line to parse cleanly after draining oversized line")
+
     report = {
         "ok": True,
         "health": health,
@@ -785,9 +955,72 @@ def run_self_test() -> int:
         "clipTextNorm": round(clip_norm, 6),
         "pngDim": png_res["dim"],
         "svgPalette": svg_res["palette"],
+        "securitySelfTest": {
+            "deepSvgRejected": True,
+            "negativeScaleSafe": True,
+            "excessVerticesRejected": True,
+            "oversizedRpcLineRejected": True,
+        },
     }
     print(json.dumps(report, ensure_ascii=False))
     return 0
+
+
+def read_bounded_rpc_line(stream: Any, max_bytes: int = MAX_RPC_LINE_BYTES) -> tuple[str | None, bool]:
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        raw = buf.readline(max_bytes + 1)
+        if not raw:
+            return None, False
+        if len(raw) > max_bytes:
+            if not raw.endswith(b"\n"):
+                while True:
+                    drain = buf.readline(65536)
+                    if not drain or drain.endswith(b"\n"):
+                        break
+            return None, True
+        return raw.decode("utf-8", errors="replace"), False
+
+    is_bytes_stream = isinstance(stream, (io.BytesIO, io.BufferedReader))
+    raw_any = stream.readline(max_bytes + 1)
+    if not raw_any:
+        return None, False
+    if is_bytes_stream:
+        raw_b = raw_any if isinstance(raw_any, (bytes, bytearray)) else bytes(raw_any)
+        if len(raw_b) > max_bytes:
+            if not raw_b.endswith(b"\n"):
+                while True:
+                    drain = stream.readline(65536)
+                    if not drain or drain.endswith(b"\n"):
+                        break
+            return None, True
+        return bytes(raw_b).decode("utf-8", errors="replace"), False
+
+    text_line = str(raw_any)
+    if len(text_line.encode("utf-8")) > max_bytes:
+        if not text_line.endswith("\n"):
+            while True:
+                drain = stream.readline(65536)
+                if not drain or drain.endswith("\n"):
+                    break
+        return None, True
+    return text_line, False
+
+
+def _validate_texts_batch(params: dict[str, Any]) -> list[str]:
+    texts = params.get("texts")
+    if texts is None:
+        texts = [str(params.get("text", ""))]
+    if not isinstance(texts, list):
+        raise ValueError("texts must be a list of strings")
+    if len(texts) == 0 or len(texts) > MAX_RPC_BATCH_SIZE:
+        raise ValueError(f"texts batch size must be 1..{MAX_RPC_BATCH_SIZE}")
+    cleaned: list[str] = []
+    for item in texts:
+        if not isinstance(item, str):
+            raise ValueError("All texts entries must be strings")
+        cleaned.append(item)
+    return cleaned
 
 
 def run_stdio_worker() -> int:
@@ -800,16 +1033,41 @@ def run_stdio_worker() -> int:
         sys.stdout.flush()
         return 1
 
-    for raw_line in sys.stdin:
+    while True:
+        raw_line, oversized = read_bounded_rpc_line(sys.stdin, MAX_RPC_LINE_BYTES)
+        if oversized:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "id": None,
+                        "ok": False,
+                        "error": {
+                            "code": "VALIDATION_ERROR",
+                            "message": f"RPC line exceeds MAX_RPC_LINE_BYTES ({MAX_RPC_LINE_BYTES})",
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            sys.stdout.flush()
+            continue
+        if raw_line is None:
+            break
+
         line = raw_line.strip()
         if not line:
             continue
         req_id: Any = None
         try:
             req = json.loads(line)
+            if not isinstance(req, dict):
+                raise ValueError("RPC request must be a JSON object")
             req_id = req.get("id")
             method = req.get("method")
             params = req.get("params") or {}
+            if not isinstance(params, dict):
+                raise ValueError("RPC params must be a JSON object")
 
             if method == "shutdown":
                 sys.stdout.write(json.dumps({"id": req_id, "ok": True, "result": {"shutdown": True}}) + "\n")
@@ -818,21 +1076,22 @@ def run_stdio_worker() -> int:
             elif method == "health":
                 res = engine.health_info()
             elif method == "embed_text":
-                texts = params.get("texts")
-                if texts is None:
-                    texts = [str(params.get("text", ""))]
-                res = engine.embed_texts(list(texts))
+                res = engine.embed_texts(_validate_texts_batch(params))
             elif method == "embed_image":
                 b64 = params.get("imageBase64")
-                if not b64:
+                if not isinstance(b64, str) or not b64:
                     raise ValueError("imageBase64 is required")
-                raw = base64.b64decode(b64)
+                if len(b64) > MAX_IMAGE_BASE64_BYTES:
+                    raise ValueError(f"imageBase64 exceeds maximum payload length ({MAX_IMAGE_BASE64_BYTES})")
+                try:
+                    raw = base64.b64decode(b64, validate=True)
+                except (ValueError, binascii.Error) as exc:
+                    raise ValueError("Invalid base64 image payload") from exc
+                if len(raw) == 0 or len(raw) > MAX_RASTER_BYTES:
+                    raise ValueError(f"Decoded image byte length must be 1..{MAX_RASTER_BYTES}")
                 res = engine.embed_image(raw, params.get("mimeType"))
             elif method == "embed_clip_text":
-                texts = params.get("texts")
-                if texts is None:
-                    texts = [str(params.get("text", ""))]
-                res = engine.embed_clip_texts(list(texts))
+                res = engine.embed_clip_texts(_validate_texts_batch(params))
             else:
                 raise ValueError(f"Unknown method: {method}")
 

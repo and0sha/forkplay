@@ -11,13 +11,18 @@ import { AppError } from "../../utils/errors.js";
 export const SESSION_COOKIE_NAME = "forkplay_session";
 export const SIWE_NONCE_COOKIE_NAME = "forkplay_siwe_nonce";
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+const DESKTOP_TOKEN_TTL_SECONDS = 24 * 60 * 60;
 const NONCE_TTL_MS = 10 * 60 * 1000;
 const MAX_ISSUED_AT_AGE_MS = 15 * 60 * 1000;
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
-interface SessionTokenPayload {
+export type AuthTokenScope = "session" | "desktop";
+
+export interface SessionTokenPayload {
   sub: string;
   exp: number;
+  ver: number;
+  scope: AuthTokenScope;
 }
 
 export function getAllowedSiweDomains(): Set<string> {
@@ -187,14 +192,35 @@ function signPayload(encodedPayload: string): string {
   return createHmac("sha256", env.SESSION_SECRET).update(encodedPayload).digest("base64url");
 }
 
-export function createSessionToken(userId: string): string {
+export function createSessionToken(userId: string, tokenVersion = 0): string {
   const payload: SessionTokenPayload = {
     sub: userId,
+    ver: tokenVersion,
+    scope: "session",
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const sig = signPayload(encoded);
   return `${encoded}.${sig}`;
+}
+
+export function createDesktopToken(
+  userId: string,
+  tokenVersion = 0,
+): { token: string; expiresAt: string } {
+  const exp = Math.floor(Date.now() / 1000) + DESKTOP_TOKEN_TTL_SECONDS;
+  const payload: SessionTokenPayload = {
+    sub: userId,
+    ver: tokenVersion,
+    scope: "desktop",
+    exp,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = signPayload(encoded);
+  return {
+    token: `${encoded}.${sig}`,
+    expiresAt: new Date(exp * 1000).toISOString(),
+  };
 }
 
 export function verifySessionToken(token: string): SessionTokenPayload | null {
@@ -213,17 +239,53 @@ export function verifySessionToken(token: string): SessionTokenPayload | null {
   try {
     const parsed = JSON.parse(
       Buffer.from(encoded, "base64url").toString("utf8"),
-    ) as SessionTokenPayload;
-    if (!parsed.sub || typeof parsed.exp !== "number") {
+    ) as Partial<SessionTokenPayload>;
+    if (
+      !parsed.sub ||
+      typeof parsed.sub !== "string" ||
+      typeof parsed.exp !== "number" ||
+      typeof parsed.ver !== "number" ||
+      !Number.isInteger(parsed.ver) ||
+      parsed.ver < 0
+    ) {
+      return null;
+    }
+    const scope: AuthTokenScope =
+      parsed.scope === "desktop" ? "desktop" : parsed.scope === "session" ? "session" : "session";
+    if (parsed.scope !== undefined && parsed.scope !== "session" && parsed.scope !== "desktop") {
       return null;
     }
     if (parsed.exp <= Math.floor(Date.now() / 1000)) {
       return null;
     }
-    return parsed;
+    return {
+      sub: parsed.sub,
+      exp: parsed.exp,
+      ver: parsed.ver,
+      scope,
+    };
   } catch {
     return null;
   }
+}
+
+export function isDesktopTokenAllowedPath(method: string, rawUrl: string): boolean {
+  const upperMethod = method.toUpperCase();
+  const pathOnly = (rawUrl.split("?")[0] ?? rawUrl).replace(/\/+$/, "") || "/";
+
+  if (upperMethod === "GET" && pathOnly === "/api/auth/me") {
+    return true;
+  }
+  if (upperMethod === "POST" && /^\/api\/telemetry\/sessions\/[^/]+$/.test(pathOnly)) {
+    return true;
+  }
+  if (upperMethod === "GET" && /^\/api\/releases\/[^/]+\/access$/.test(pathOnly)) {
+    return true;
+  }
+  if (upperMethod === "GET" && /^\/api\/projects\/[^/]+\/native-[^/]+$/.test(pathOnly)) {
+    return true;
+  }
+  return false;
 }
 
 export function setSessionCookie(reply: FastifyReply, token: string): void {
@@ -259,7 +321,7 @@ export function toUserSummary(row: typeof users.$inferSelect): UserSummary {
   };
 }
 
-function extractTokenFromRequest(request: FastifyRequest): string | null {
+export function extractTokenFromRequest(request: FastifyRequest): string | null {
   const authHeader = request.headers.authorization;
   if (authHeader && authHeader.startsWith("Bearer ")) {
     const bearer = authHeader.slice("Bearer ".length).trim();
@@ -268,6 +330,19 @@ function extractTokenFromRequest(request: FastifyRequest): string | null {
   const cookieToken = request.cookies?.[SESSION_COOKIE_NAME];
   if (cookieToken) return cookieToken;
   return null;
+}
+
+export function assertTokenScopeAllowed(
+  payload: SessionTokenPayload,
+  request: FastifyRequest,
+): void {
+  if (payload.scope === "desktop" && !isDesktopTokenAllowedPath(request.method, request.url)) {
+    throw new AppError(
+      403,
+      ApiErrorCode.FORBIDDEN,
+      "Desktop-scoped tokens are not permitted on this endpoint",
+    );
+  }
 }
 
 export async function optionalAuth(
@@ -280,7 +355,12 @@ export async function optionalAuth(
   if (!payload) return null;
 
   const [user] = await db.select().from(users).where(eq(users.id, payload.sub)).limit(1);
-  return user ?? null;
+  if (!user || payload.ver !== user.tokenVersion) {
+    return null;
+  }
+
+  assertTokenScopeAllowed(payload, request);
+  return user;
 }
 
 export async function requireAuth(request: FastifyRequest): Promise<typeof users.$inferSelect> {

@@ -62,6 +62,7 @@ contract DeployLocal is Script {
         }
 
         stakeContract.setAuthorizedLocker(deployer, true);
+        stakeContract.setSplitDag(address(splitDag));
         if (extraLocker != address(0)) {
             stakeContract.setAuthorizedLocker(extraLocker, true);
         }

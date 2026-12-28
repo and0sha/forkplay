@@ -1,9 +1,10 @@
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
 import { z } from "zod";
 import {
   ApiErrorCode,
   CreateDisputeRequestSchema,
+  formatBaseUnitsToUsdc,
   listingAndCurationStakeAbi,
   MAX_DAG_DEPTH,
   MAX_UPSTREAM_BPS,
@@ -18,6 +19,7 @@ import {
   db,
   disputes,
   forkEdges,
+  pendingSplitAttachments,
   projects,
   provenanceReports,
   splitConfigs,
@@ -28,13 +30,15 @@ import {
 import { requireAuth, requireModerator, toUserSummary } from "../services/auth/session.js";
 import {
   contractAddresses,
-  executeAttachUpstreamSplit,
+  executeAttachUpstreamSplitWithReceipt,
   executeReleaseListingBond,
   executeSetCurationLock,
   executeSetListingBondLock,
-  executeSlashCuration,
+  executeSlashCurationWithReceipt,
   executeSlashListingBond,
   getDeployerAccount,
+  isRpcAvailable,
+  readOnChainListingBond,
   recordIndexedEventTx,
   verifyTxEvent,
 } from "../services/blockchain/client.js";
@@ -142,7 +146,21 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       .returning();
 
     // Lock active listing bond and curation stakes while dispute is pending
-    await lockProjectStakesAndBond(project.id);
+    const [activeOnChainStake] = await db
+      .select({ id: curationEntries.id })
+      .from(curationEntries)
+      .where(
+        and(
+          eq(curationEntries.projectId, project.id),
+          inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+          isNotNull(curationEntries.onChainStakeId),
+        ),
+      )
+      .limit(1);
+
+    if (project.listingBondStatus === "BONDED" || activeOnChainStake) {
+      await lockProjectStakesAndBond(project.id);
+    }
 
     return reply.status(201).send({ dispute });
   });
@@ -184,6 +202,16 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
           ApiErrorCode.CHAIN_TX_INVALID,
           "ListingBondReleased txHash does not match this project's onChainProjectId",
         );
+      }
+      if (project.onChainProjectId) {
+        const liveBond = await readOnChainListingBond(project.onChainProjectId as `0x${string}`);
+        if (liveBond.active || liveBond.slashed) {
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            `On-chain listing bond is not RELEASED (active=${liveBond.active}, slashed=${liveBond.slashed})`,
+          );
+        }
       }
       return {
         project,
@@ -236,7 +264,27 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
-      await db.transaction(async (tx) => {
+      if (project.onChainProjectId) {
+        const liveBond = await readOnChainListingBond(project.onChainProjectId as `0x${string}`);
+        if (liveBond.active || liveBond.slashed) {
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            `On-chain listing bond is not RELEASED (active=${liveBond.active}, slashed=${liveBond.slashed})`,
+          );
+        }
+      }
+
+      const txResult = await db.transaction(async (tx) => {
+        const [lockedProj] = await tx
+          .select()
+          .from(projects)
+          .where(eq(projects.id, project.id))
+          .for("update");
+        if (!lockedProj) {
+          throw new AppError(404, ApiErrorCode.NOT_FOUND, "Project not found");
+        }
+
         const dedup = await recordIndexedEventTx(tx, {
           chainId: env.CHAIN_ID,
           contractAddress: verified.contractAddress,
@@ -246,29 +294,43 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
           blockNumber: verified.blockNumber,
           payloadJson: verified.args,
         });
-        if (!dedup.inserted) {
-          // Verified above that eventProjectId === project.onChainProjectId; passive indexer may
-          // have recorded indexed_events before setting RELEASED in a rare partial race.
-          const [otherReleased] = project.onChainProjectId
-            ? await tx
-                .select({ id: projects.id })
-                .from(projects)
-                .where(eq(projects.onChainProjectId, project.onChainProjectId.toLowerCase()))
-                .limit(2)
-            : [];
-          if (!otherReleased) {
-            throw new AppError(
-              409,
-              ApiErrorCode.CONFLICT,
-              `Transaction ${body.txHash} has already been processed`,
-            );
-          }
+        if (!dedup.inserted && lockedProj.listingBondStatus !== "RELEASED") {
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            `Transaction ${body.txHash} has already been processed`,
+          );
         }
+        if (lockedProj.listingBondStatus === "RELEASED") {
+          return lockedProj;
+        }
+        const [updatedProj] = await tx
+          .update(projects)
+          .set({
+            listingBondStatus: "RELEASED",
+            updatedAt: new Date(),
+          })
+          .where(eq(projects.id, project.id))
+          .returning();
+        return updatedProj;
       });
 
-      releaseTxHash = body.txHash.toLowerCase();
+      return {
+        project: txResult,
+        txHash: body.txHash.toLowerCase(),
+      };
     } else if (project.onChainProjectId) {
       releaseTxHash = await executeReleaseListingBond(project.onChainProjectId as `0x${string}`);
+      if (!releaseTxHash) {
+        const liveBond = await readOnChainListingBond(project.onChainProjectId as `0x${string}`);
+        if (liveBond.active || liveBond.slashed) {
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            `On-chain listing bond cannot be released (active=${liveBond.active}, slashed=${liveBond.slashed})`,
+          );
+        }
+      }
     }
 
     const [updated] = await db
@@ -358,7 +420,19 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
 
       let slashBondTxHash: string | null = null;
       const slashedCurationTxHashes: string[] = [];
+      const slashedCurationRefunds: Array<{
+        entryId: string;
+        curatorId: string;
+        onChainStakeId: string;
+        txHash: string;
+        curatorAddress: string | null;
+        slashAmountUsdc: string | null;
+        refundAmountUsdc: string | null;
+        withdrawableRefundTotalUsdc: string | null;
+        refundMode: "PULL_WITHDRAW_REFUND";
+      }> = [];
       let attachTxHash: string | null = null;
+      let scheduledAttachment: typeof pendingSplitAttachments.$inferSelect | null = null;
 
       if (body.outcome === "RESOLVED_PARASITE") {
         // Lock dispute row inside transaction before mutating/slashing
@@ -383,28 +457,53 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
           );
         }
 
-        if (project.onChainProjectId) {
+        if (project.onChainProjectId && project.listingBondStatus === "BONDED") {
           slashBondTxHash = await executeSlashListingBond({
             onChainProjectId: project.onChainProjectId as `0x${string}`,
             recipient: slashRecipient,
           });
         }
 
-        const activeStakes = await db
+        const slashableStakes = await db
           .select()
           .from(curationEntries)
           .where(
-            and(eq(curationEntries.projectId, project.id), eq(curationEntries.status, "ACTIVE")),
+            and(
+              eq(curationEntries.projectId, project.id),
+              inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+            ),
           );
 
-        for (const stake of activeStakes) {
+        for (const stake of slashableStakes) {
           if (stake.onChainStakeId) {
-            const tx = await executeSlashCuration({
+            const slashRes = await executeSlashCurationWithReceipt({
               onChainStakeId: stake.onChainStakeId as `0x${string}`,
               slashBps: 5000,
               recipient: slashRecipient,
             });
-            if (tx) slashedCurationTxHashes.push(tx);
+            if (slashRes) {
+              slashedCurationTxHashes.push(slashRes.txHash);
+              slashedCurationRefunds.push({
+                entryId: stake.id,
+                curatorId: stake.curatorId,
+                onChainStakeId: stake.onChainStakeId,
+                txHash: slashRes.txHash,
+                curatorAddress: slashRes.curator ? slashRes.curator.toLowerCase() : null,
+                slashAmountUsdc:
+                  slashRes.slashAmount !== null
+                    ? formatBaseUnitsToUsdc(slashRes.slashAmount)
+                    : null,
+                refundAmountUsdc:
+                  slashRes.refundAmount !== null
+                    ? formatBaseUnitsToUsdc(slashRes.refundAmount)
+                    : null,
+                withdrawableRefundTotalUsdc:
+                  slashRes.withdrawableRefundTotal !== null
+                    ? formatBaseUnitsToUsdc(slashRes.withdrawableRefundTotal)
+                    : null,
+                refundMode: "PULL_WITHDRAW_REFUND",
+              });
+            }
           }
         }
 
@@ -444,7 +543,7 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
               .where(eq(users.id, project.creatorId));
           }
 
-          if (activeStakes.length > 0) {
+          if (slashableStakes.length > 0) {
             await tx
               .update(curationEntries)
               .set({
@@ -454,11 +553,11 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
               .where(
                 and(
                   eq(curationEntries.projectId, project.id),
-                  eq(curationEntries.status, "ACTIVE"),
+                  inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
                 ),
               );
 
-            const affectedCuratorIds = Array.from(new Set(activeStakes.map((s) => s.curatorId)));
+            const affectedCuratorIds = Array.from(new Set(slashableStakes.map((s) => s.curatorId)));
             for (const curatorId of affectedCuratorIds) {
               if (curatorId === project.creatorId) continue;
               const [curatorUser] = await tx
@@ -548,135 +647,216 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
           minUpstreamBps: effectiveChildMin,
         });
 
+        let attachResult: Awaited<ReturnType<typeof executeAttachUpstreamSplitWithReceipt>> = null;
         if (project.onChainProjectId && parentProject.onChainProjectId) {
-          attachTxHash = await executeAttachUpstreamSplit({
-            childId: project.onChainProjectId as `0x${string}`,
-            parentId: parentProject.onChainProjectId as `0x${string}`,
-            upstreamBps: body.upstreamBps,
-          });
+          const [childCfg] = await db
+            .select({ txHash: splitConfigs.txHash })
+            .from(splitConfigs)
+            .where(eq(splitConfigs.projectId, project.id))
+            .limit(1);
+          const shouldAttemptOnChain =
+            Boolean(childCfg?.txHash) || env.NODE_ENV !== "test" || (await isRpcAvailable()).ok;
+          if (shouldAttemptOnChain) {
+            attachResult = await executeAttachUpstreamSplitWithReceipt({
+              childId: project.onChainProjectId as `0x${string}`,
+              parentId: parentProject.onChainProjectId as `0x${string}`,
+              upstreamBps: body.upstreamBps,
+            });
+            attachTxHash = attachResult?.txHash ?? null;
+          }
         }
 
-        await db.transaction(async (tx) => {
-          const [locked] = await tx
-            .select()
-            .from(disputes)
-            .where(eq(disputes.id, id))
-            .for("update");
-          if (!locked || (locked.status !== "OPEN" && locked.status !== "UNDER_REVIEW")) {
-            throw new AppError(
-              409,
-              ApiErrorCode.CONFLICT,
-              `Dispute has already been resolved with status ${locked?.status ?? "UNKNOWN"}`,
-            );
-          }
+        if (attachResult?.scheduled) {
+          scheduledAttachment = await db.transaction(async (tx) => {
+            const [locked] = await tx
+              .select()
+              .from(disputes)
+              .where(eq(disputes.id, id))
+              .for("update");
+            if (!locked || (locked.status !== "OPEN" && locked.status !== "UNDER_REVIEW")) {
+              throw new AppError(
+                409,
+                ApiErrorCode.CONFLICT,
+                `Dispute has already been resolved with status ${locked?.status ?? "UNKNOWN"}`,
+              );
+            }
 
-          await tx
-            .insert(forkEdges)
-            .values({
-              parentProjectId: parentProject.id,
-              childProjectId: project.id,
-              forkType: body.forkType ?? "FORK",
-              verifiedLineage: true,
-              badge: "SPLIT_COMPLIANT",
-              upstreamBps: body.upstreamBps!,
-              githubForkVerified: false,
-            })
-            .onConflictDoUpdate({
-              target: forkEdges.childProjectId,
-              set: {
+            await recordIndexedEventTx(tx, {
+              chainId: env.CHAIN_ID,
+              contractAddress: contractAddresses.revenueSplitDag,
+              eventName: "UpstreamSplitScheduled",
+              txHash: attachResult!.txHash,
+              logIndex: attachResult!.logIndex,
+              blockNumber: attachResult!.blockNumber,
+              payloadJson: {
+                childId: project.onChainProjectId,
+                parentId: parentProject.onChainProjectId,
+                upstreamBps: body.upstreamBps,
+                executeAfter: attachResult!.executeAfter
+                  ? Math.floor(attachResult!.executeAfter.getTime() / 1000)
+                  : null,
+              },
+            });
+
+            await tx
+              .delete(pendingSplitAttachments)
+              .where(
+                and(
+                  eq(pendingSplitAttachments.childProjectId, project.id),
+                  eq(pendingSplitAttachments.status, "SCHEDULED"),
+                ),
+              );
+
+            const [insertedPending] = await tx
+              .insert(pendingSplitAttachments)
+              .values({
+                disputeId: initialDispute.id,
+                childProjectId: project.id,
                 parentProjectId: parentProject.id,
+                onChainChildId: project.onChainProjectId!.toLowerCase(),
+                onChainParentId: parentProject.onChainProjectId!.toLowerCase(),
+                upstreamBps: body.upstreamBps!,
+                executeAfter: attachResult!.executeAfter!,
+                scheduleTxHash: attachResult!.txHash.toLowerCase(),
+                status: "SCHEDULED",
+              })
+              .returning();
+
+            // Keep forkEdges, splitConfigs, and discoveryStatus pending (non-PUBLIC) until timelock executes
+            await tx
+              .update(disputes)
+              .set({
+                status: "UNDER_REVIEW",
+                resolution: body.resolution,
+                resolvedById: moderator.id,
+              })
+              .where(eq(disputes.id, initialDispute.id));
+
+            return insertedPending ?? null;
+          });
+        } else {
+          await db.transaction(async (tx) => {
+            const [locked] = await tx
+              .select()
+              .from(disputes)
+              .where(eq(disputes.id, id))
+              .for("update");
+            if (!locked || (locked.status !== "OPEN" && locked.status !== "UNDER_REVIEW")) {
+              throw new AppError(
+                409,
+                ApiErrorCode.CONFLICT,
+                `Dispute has already been resolved with status ${locked?.status ?? "UNKNOWN"}`,
+              );
+            }
+
+            await tx
+              .insert(forkEdges)
+              .values({
+                parentProjectId: parentProject.id,
+                childProjectId: project.id,
                 forkType: body.forkType ?? "FORK",
                 verifiedLineage: true,
                 badge: "SPLIT_COMPLIANT",
                 upstreamBps: body.upstreamBps!,
-              },
-            });
+                githubForkVerified: false,
+              })
+              .onConflictDoUpdate({
+                target: forkEdges.childProjectId,
+                set: {
+                  parentProjectId: parentProject.id,
+                  forkType: body.forkType ?? "FORK",
+                  verifiedLineage: true,
+                  badge: "SPLIT_COMPLIANT",
+                  upstreamBps: body.upstreamBps!,
+                },
+              });
 
-          const [existingCfg] = await tx
-            .select()
-            .from(splitConfigs)
-            .where(eq(splitConfigs.projectId, project.id))
-            .limit(1);
+            const [existingCfg] = await tx
+              .select()
+              .from(splitConfigs)
+              .where(eq(splitConfigs.projectId, project.id))
+              .limit(1);
 
-          let splitCfgId = existingCfg?.id;
-          if (existingCfg) {
+            let splitCfgId = existingCfg?.id;
+            if (existingCfg) {
+              await tx
+                .update(splitConfigs)
+                .set({
+                  splitHash: flattened.splitHash,
+                  depth: flattened.depth,
+                  totalBps: flattened.totalBps,
+                  txHash: attachTxHash ?? existingCfg.txHash,
+                  syncedAt: attachTxHash ? now : existingCfg.syncedAt,
+                  updatedAt: now,
+                })
+                .where(eq(splitConfigs.id, existingCfg.id));
+              await tx
+                .delete(splitRecipients)
+                .where(eq(splitRecipients.splitConfigId, existingCfg.id));
+            } else {
+              const [insertedCfg] = await tx
+                .insert(splitConfigs)
+                .values({
+                  projectId: project.id,
+                  onChainSplitId: project.onChainProjectId,
+                  splitHash: flattened.splitHash,
+                  depth: flattened.depth,
+                  totalBps: flattened.totalBps,
+                  txHash: attachTxHash,
+                  syncedAt: attachTxHash ? now : null,
+                })
+                .returning();
+              splitCfgId = insertedCfg?.id;
+            }
+
+            if (splitCfgId) {
+              await tx.insert(splitRecipients).values(
+                flattened.splits.map((s) => ({
+                  splitConfigId: splitCfgId!,
+                  recipientProjectId:
+                    s.role === "CREATOR" ? project.id : (s.projectId ?? parentProject.id),
+                  recipientAddress: s.recipient.toLowerCase(),
+                  role: s.role,
+                  bps: s.bps,
+                  depthFromChild: s.depthFromChild,
+                })),
+              );
+            }
+
+            if (initialDispute.provenanceReportId) {
+              await tx
+                .update(provenanceReports)
+                .set({ verdict: "RESOLVED_SPLIT", updatedAt: now })
+                .where(eq(provenanceReports.id, initialDispute.provenanceReportId));
+            }
+
+            const nextStatus =
+              project.listingBondStatus === "BONDED" || project.listingBondStatus === "VOUCHED"
+                ? "PUBLIC"
+                : "PENDING_BOND";
+
             await tx
-              .update(splitConfigs)
+              .update(projects)
               .set({
-                splitHash: flattened.splitHash,
-                depth: flattened.depth,
-                totalBps: flattened.totalBps,
-                txHash: attachTxHash ?? existingCfg.txHash,
-                syncedAt: attachTxHash ? now : existingCfg.syncedAt,
+                discoveryStatus: nextStatus,
+                defaultMinUpstreamBps: effectiveChildMin,
                 updatedAt: now,
               })
-              .where(eq(splitConfigs.id, existingCfg.id));
+              .where(eq(projects.id, project.id));
+
+            await recomputeDescendantSplits(tx, project.id);
+
             await tx
-              .delete(splitRecipients)
-              .where(eq(splitRecipients.splitConfigId, existingCfg.id));
-          } else {
-            const [insertedCfg] = await tx
-              .insert(splitConfigs)
-              .values({
-                projectId: project.id,
-                onChainSplitId: project.onChainProjectId,
-                splitHash: flattened.splitHash,
-                depth: flattened.depth,
-                totalBps: flattened.totalBps,
-                txHash: attachTxHash,
-                syncedAt: attachTxHash ? now : null,
+              .update(disputes)
+              .set({
+                status: "RESOLVED_ATTACH_SPLIT",
+                resolution: body.resolution,
+                resolvedById: moderator.id,
+                resolvedAt: now,
               })
-              .returning();
-            splitCfgId = insertedCfg?.id;
-          }
-
-          if (splitCfgId) {
-            await tx.insert(splitRecipients).values(
-              flattened.splits.map((s) => ({
-                splitConfigId: splitCfgId!,
-                recipientProjectId:
-                  s.role === "CREATOR" ? project.id : (s.projectId ?? parentProject.id),
-                recipientAddress: s.recipient.toLowerCase(),
-                role: s.role,
-                bps: s.bps,
-                depthFromChild: s.depthFromChild,
-              })),
-            );
-          }
-
-          if (initialDispute.provenanceReportId) {
-            await tx
-              .update(provenanceReports)
-              .set({ verdict: "RESOLVED_SPLIT", updatedAt: now })
-              .where(eq(provenanceReports.id, initialDispute.provenanceReportId));
-          }
-
-          const nextStatus =
-            project.listingBondStatus === "BONDED" || project.listingBondStatus === "VOUCHED"
-              ? "PUBLIC"
-              : "PENDING_BOND";
-
-          await tx
-            .update(projects)
-            .set({
-              discoveryStatus: nextStatus,
-              defaultMinUpstreamBps: effectiveChildMin,
-              updatedAt: now,
-            })
-            .where(eq(projects.id, project.id));
-
-          await recomputeDescendantSplits(tx, project.id);
-
-          await tx
-            .update(disputes)
-            .set({
-              status: "RESOLVED_ATTACH_SPLIT",
-              resolution: body.resolution,
-              resolvedById: moderator.id,
-              resolvedAt: now,
-            })
-            .where(eq(disputes.id, initialDispute.id));
-        });
+              .where(eq(disputes.id, initialDispute.id));
+          });
+        }
       } else {
         await db.transaction(async (tx) => {
           const [locked] = await tx
@@ -722,16 +902,19 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      // Unlock bond/stakes when dispute is resolved as split attached or dismissed
-      if (body.outcome !== "RESOLVED_PARASITE") {
-        if (project.onChainProjectId) {
+      // Unlock bond/stakes when dispute is resolved as split attached (not scheduled) or dismissed
+      if (body.outcome !== "RESOLVED_PARASITE" && !scheduledAttachment) {
+        if (project.onChainProjectId && project.listingBondStatus === "BONDED") {
           await executeSetListingBondLock(project.onChainProjectId as `0x${string}`, false);
         }
         const activeStakes = await db
           .select({ onChainStakeId: curationEntries.onChainStakeId })
           .from(curationEntries)
           .where(
-            and(eq(curationEntries.projectId, project.id), eq(curationEntries.status, "ACTIVE")),
+            and(
+              eq(curationEntries.projectId, project.id),
+              inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+            ),
           );
         for (const stake of activeStakes) {
           if (stake.onChainStakeId) {
@@ -763,6 +946,8 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
           outcome: body.outcome,
           slashBondTxHash,
           attachTxHash,
+          scheduledAttachmentId: scheduledAttachment?.id ?? null,
+          slashedCurationRefunds,
         },
       });
 
@@ -785,7 +970,9 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
         project: updatedProject,
         slashBondTxHash,
         slashedCurationTxHashes,
+        slashedCurationRefunds,
         attachTxHash,
+        scheduledAttachment,
       };
     } finally {
       if (lockAcquired) {

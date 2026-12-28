@@ -63,9 +63,13 @@ function nextWsMessage(ws: WebSocket, predicate?: (msg: Record<string, unknown>)
   });
 }
 
-function expectWsUpgradeRejected(url: string, headers?: Record<string, string>): Promise<number> {
+function expectWsUpgradeRejected(
+  url: string,
+  headers?: Record<string, string>,
+  protocols?: string[],
+): Promise<number> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, headers ? { headers } : undefined);
+    const ws = new WebSocket(url, protocols, headers ? { headers } : undefined);
     const timer = setTimeout(() => {
       ws.terminate();
       reject(new Error("Timed out waiting for unexpected-response"));
@@ -563,40 +567,61 @@ describe("Milestone 2 — Game SDK v2.0 (Cloud Saves, Ghost Replays & WebRTC/WS 
 
     // CSWSH check: untrusted Origin and null Origin rejected with 403
     const evilOriginStatus = await expectWsUpgradeRejected(
-      `${baseWsUrl}/api/ws/rooms/${roomCode}?token=${encodeURIComponent(created.joinToken)}`,
-      { origin: "https://evil.example" },
+      `${baseWsUrl}/api/ws/rooms/${roomCode}`,
+      {
+        origin: "https://evil.example",
+      },
     );
     expect(evilOriginStatus).toBe(403);
 
     const nullOriginStatus = await expectWsUpgradeRejected(
-      `${baseWsUrl}/api/ws/rooms/${roomCode}?token=${encodeURIComponent(created.joinToken)}`,
-      { origin: "null" },
+      `${baseWsUrl}/api/ws/rooms/${roomCode}`,
+      {
+        origin: "null",
+      },
     );
     expect(nullOriginStatus).toBe(403);
 
-    // Missing/bad token rejected with 401
-    const badTokenStatus = await expectWsUpgradeRejected(
-      `${baseWsUrl}/api/ws/rooms/${roomCode}?token=invalid.token`,
+    // Query-string ?token= authentication is disabled and rejected with 401
+    const queryTokenStatus = await expectWsUpgradeRejected(
+      `${baseWsUrl}/api/ws/rooms/${roomCode}?token=${encodeURIComponent(created.joinToken)}`,
       { origin: env.CORS_ORIGIN.split(",")[0]?.trim() || "http://localhost:3000" },
     );
-    expect(badTokenStatus).toBe(401);
+    expect(queryTokenStatus).toBe(401);
 
-    // Connect Host (with allowed Origin) & Peer 2 (missing Origin with valid joinToken)
-    const hostWs = new WebSocket(
-      `${baseWsUrl}/api/ws/rooms/${roomCode}?token=${encodeURIComponent(created.joinToken)}`,
-      { origin: "http://localhost:3000" },
+    // Bad subprotocol token rejected with 401
+    const badProtoTokenStatus = await expectWsUpgradeRejected(
+      `${baseWsUrl}/api/ws/rooms/${roomCode}`,
+      { origin: env.CORS_ORIGIN.split(",")[0]?.trim() || "http://localhost:3000" },
+      ["forkplay-v1", "token.invalid.token"],
     );
+    expect(badProtoTokenStatus).toBe(401);
+
+    // Non-AUTH first frame closes socket with 1008 before ROOM_STATE
+    const unauthWs = new WebSocket(`${baseWsUrl}/api/ws/rooms/${roomCode}`, {
+      origin: "http://localhost:3000",
+    });
+    const unauthClosePromise = expectWsClosedWithCode(unauthWs);
+    await onceWsOpen(unauthWs);
+    unauthWs.send(JSON.stringify({ type: "GAME_EVENT", payload: { hello: 1 } }));
+    const unauthClosed = await unauthClosePromise;
+    expect(unauthClosed.code).toBe(1008);
+
+    // Connect Host (with allowed Origin + first-frame AUTH) & Peer 2 (first-frame AUTH)
+    const hostWs = new WebSocket(`${baseWsUrl}/api/ws/rooms/${roomCode}`, {
+      origin: "http://localhost:3000",
+    });
     const hostInitPromise = nextWsMessage(hostWs, (m) => m.type === "ROOM_STATE");
     await onceWsOpen(hostWs);
+    hostWs.send(JSON.stringify({ type: "AUTH", token: created.joinToken }));
     const hostInit = await hostInitPromise;
     expect(hostInit.peerId).toBe(created.peerId);
 
     const peerJoinedPromise = nextWsMessage(hostWs, (m) => m.type === "PEER_JOINED");
-    const peerWs = new WebSocket(
-      `${baseWsUrl}/api/ws/rooms/${roomCode}?token=${encodeURIComponent(joined.joinToken)}`,
-    );
+    const peerWs = new WebSocket(`${baseWsUrl}/api/ws/rooms/${roomCode}`);
     const peerInitPromise = nextWsMessage(peerWs, (m) => m.type === "ROOM_STATE");
     await onceWsOpen(peerWs);
+    peerWs.send(JSON.stringify({ type: "AUTH", token: joined.joinToken }));
     await peerInitPromise;
     const peerJoinedEvt = await peerJoinedPromise;
     expect((peerJoinedEvt.peer as { peerId: string }).peerId).toBe(joined.peerId);

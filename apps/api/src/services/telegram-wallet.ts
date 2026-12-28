@@ -35,6 +35,7 @@ import {
   projects,
   splitConfigs,
   splitLedgerEntries,
+  subscriptionPayments,
   subscriptions,
   tonProofNonces,
   userInteractions,
@@ -1269,10 +1270,31 @@ export async function createCryptoTransfer(
   };
 }
 
+function canonicalizeTonTxHash(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^(?:0x)?[a-fA-F0-9]{64}$/.test(trimmed)) {
+    return trimmed.replace(/^0x/i, "").toLowerCase();
+  }
+  if (/^[A-Za-z0-9+/_-]{43,44}={0,2}$/.test(trimmed)) {
+    try {
+      const std = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+      const pad = std.length % 4 === 0 ? std : std + "=".repeat(4 - (std.length % 4));
+      const buf = Buffer.from(pad, "base64");
+      if (buf.length === 32) {
+        return buf.toString("hex").toLowerCase();
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return trimmed.toLowerCase();
+}
+
 async function verifyTonTransferOnChain(params: {
   txHash: string;
   transfer: typeof cryptoTransfers.$inferSelect;
-}): Promise<void> {
+  callerTonAddress?: string | null;
+}): Promise<{ canonicalTxHash: string }> {
   const apiUrl = env.TON_API_URL.trim().replace(/\/+$/, "");
   if (!apiUrl) {
     throw new AppError(501, ApiErrorCode.NOT_CONFIGURED, "TON_API_URL is not configured");
@@ -1283,180 +1305,142 @@ async function verifyTonTransferOnChain(params: {
     headers["X-API-Key"] = env.TON_API_KEY.trim();
   }
 
-  const res = await fetch(
-    `${apiUrl}/v2/blockchain/transactions/${encodeURIComponent(params.txHash)}`,
-    { headers, signal: AbortSignal.timeout(6000) },
-  );
-  if (!res.ok) {
+  const eventRes = await fetch(`${apiUrl}/v2/events/${encodeURIComponent(params.txHash)}`, {
+    headers,
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!eventRes.ok) {
     throw new AppError(
       400,
       ApiErrorCode.CHAIN_TX_INVALID,
-      `TON transaction ${params.txHash} not found or unconfirmed`,
+      `TON event ${params.txHash} not found or unconfirmed`,
     );
   }
 
-  const txJson = (await res.json()) as {
-    success?: boolean;
-    aborted?: boolean;
-    account?: { address?: string };
-    out_msgs?: Array<{
-      bounced?: boolean;
-      value?: string | number;
-      destination?: { address?: string };
-      raw_body?: string;
-      decoded_op_name?: string;
-      decoded_body?: {
+  const eventJson = (await eventRes.json()) as {
+    event_id?: string;
+    tx_hash?: string;
+    timestamp?: number;
+    in_progress?: boolean;
+    actions?: Array<{
+      type?: string;
+      status?: string;
+      TonTransfer?: {
         amount?: string | number;
-        destination?: string;
-        sender?: string;
+        sender?: { address?: string };
+        recipient?: { address?: string };
+      };
+      JettonTransfer?: {
+        amount?: string | number;
+        sender?: { address?: string };
+        recipient?: { address?: string };
+        jetton?: { address?: string };
       };
     }>;
   };
 
-  if (txJson.success === false || txJson.aborted === true) {
+  if (eventJson.in_progress !== false) {
     throw new AppError(
       400,
       ApiErrorCode.CHAIN_TX_INVALID,
-      `TON transaction ${params.txHash} aborted or failed`,
+      `TON event ${params.txHash} is still in progress or unconfirmed`,
     );
   }
 
-  if (
-    params.transfer.senderAddress &&
-    txJson.account?.address &&
-    !tonAddressesEqual(txJson.account.address, params.transfer.senderAddress)
-  ) {
-    throw new AppError(
-      400,
-      ApiErrorCode.CHAIN_TX_INVALID,
-      "TON transaction account does not match transfer senderAddress",
-    );
-  }
-
-  if (params.transfer.rail === "TELEGRAM_WALLET_TON" && params.transfer.recipientAddress) {
-    const expectedNano = parseDecimalToBaseUnits(params.transfer.amount, 9);
-    const matchingMsg = (txJson.out_msgs ?? []).find((msg) => {
-      if (msg.bounced) return false;
-      if (!msg.destination?.address) return false;
-      if (!tonAddressesEqual(msg.destination.address, params.transfer.recipientAddress)) {
-        return false;
-      }
-      const val = BigInt(msg.value ?? 0);
-      return val >= expectedNano;
-    });
-    if (!matchingMsg) {
+  if (eventJson.timestamp !== undefined) {
+    if (typeof eventJson.timestamp !== "number" || !Number.isFinite(eventJson.timestamp)) {
+      throw new AppError(400, ApiErrorCode.CHAIN_TX_INVALID, "Invalid TON event timestamp");
+    }
+    const txTimestampMs =
+      eventJson.timestamp > 1e12 ? eventJson.timestamp : eventJson.timestamp * 1000;
+    if (txTimestampMs < params.transfer.createdAt.getTime() - 60_000) {
       throw new AppError(
         400,
         ApiErrorCode.CHAIN_TX_INVALID,
-        "TON transaction does not contain a matching non-bounced transfer to recipient with sufficient amount",
+        "TON transaction predates transfer creation (historical replay rejected)",
       );
     }
-  } else if (params.transfer.rail === "TELEGRAM_WALLET_USDT" && params.transfer.recipientAddress) {
-    const expectedUsdt = parseDecimalToBaseUnits(params.transfer.amount, 6);
-    let verifiedJettonTransfer = false;
+  }
 
-    const eventRes = await fetch(`${apiUrl}/v2/events/${encodeURIComponent(params.txHash)}`, {
-      headers,
-      signal: AbortSignal.timeout(6000),
-    });
+  const canonicalTxHash = canonicalizeTonTxHash(
+    eventJson.tx_hash || eventJson.event_id || params.txHash,
+  );
+  const expectedSender = params.transfer.senderAddress || params.callerTonAddress || null;
 
-    if (eventRes.ok) {
-      const eventJson = (await eventRes.json()) as {
-        in_progress?: boolean;
-        actions?: Array<{
-          type?: string;
-          status?: string;
-          JettonTransfer?: {
-            amount?: string | number;
-            sender?: { address?: string };
-            recipient?: { address?: string };
-            jetton?: { address?: string };
-          };
-        }>;
-      };
-
-      if (eventJson.in_progress) {
-        throw new AppError(
-          400,
-          ApiErrorCode.CHAIN_TX_INVALID,
-          `TON Jetton event ${params.txHash} is still in progress`,
-        );
-      }
-
-      verifiedJettonTransfer = (eventJson.actions ?? []).some((action) => {
-        if (action.type !== "JettonTransfer" || action.status === "failed") return false;
-        const jt = action.JettonTransfer;
-        if (!jt) return false;
-        if (!tonAddressesEqual(jt.jetton?.address, TON_USDT_JETTON_MASTER)) return false;
-        if (!tonAddressesEqual(jt.recipient?.address, params.transfer.recipientAddress)) {
-          return false;
-        }
-        if (
-          params.transfer.senderAddress &&
-          jt.sender?.address &&
-          !tonAddressesEqual(jt.sender.address, params.transfer.senderAddress)
-        ) {
-          return false;
-        }
-        try {
-          return BigInt(jt.amount ?? 0) >= expectedUsdt;
-        } catch {
-          return false;
-        }
-      });
-    } else if (params.transfer.senderAddress) {
-      // Fallback: inspect decoded TEP-74 op::transfer (0xf8a7ea5) out_msg directed to sender's verified USDT Jetton wallet
-      let expectedJettonWallet: string | null = null;
-      try {
-        expectedJettonWallet = await resolveSenderUsdtJettonWallet(params.transfer.senderAddress);
-      } catch {
-        expectedJettonWallet = null;
-      }
-      if (expectedJettonWallet) {
-        verifiedJettonTransfer = (txJson.out_msgs ?? []).some((msg) => {
-          if (msg.bounced) return false;
-          if (!tonAddressesEqual(msg.destination?.address, expectedJettonWallet)) return false;
-          if (msg.decoded_body?.destination && msg.decoded_body.amount !== undefined) {
-            try {
-              return (
-                tonAddressesEqual(msg.decoded_body.destination, params.transfer.recipientAddress) &&
-                BigInt(msg.decoded_body.amount) >= expectedUsdt
-              );
-            } catch {
-              return false;
-            }
-          }
-          if (msg.raw_body) {
-            try {
-              const cell = Cell.fromBoc(Buffer.from(msg.raw_body, "hex"))[0];
-              if (!cell) return false;
-              const slice = cell.beginParse();
-              const op = slice.loadUint(32);
-              if (op !== 0xf8a7ea5) return false;
-              slice.loadUint(64); // query_id
-              const jettonAmt = slice.loadCoins();
-              const dest = slice.loadAddress();
-              return (
-                jettonAmt >= expectedUsdt &&
-                tonAddressesEqual(dest.toRawString(), params.transfer.recipientAddress)
-              );
-            } catch {
-              return false;
-            }
-          }
-          return false;
-        });
-      }
+  if (params.transfer.rail === "TELEGRAM_WALLET_TON") {
+    if (!params.transfer.recipientAddress) {
+      throw new AppError(
+        400,
+        ApiErrorCode.CHAIN_TX_INVALID,
+        "Missing recipientAddress on TON transfer",
+      );
     }
-
+    const expectedNano = parseDecimalToBaseUnits(params.transfer.amount, 9);
+    const verifiedTonTransfer = (eventJson.actions ?? []).some((action) => {
+      if (action.type !== "TonTransfer" || action.status !== "ok") return false;
+      const tt = action.TonTransfer;
+      if (!tt) return false;
+      if (!tonAddressesEqual(tt.recipient?.address, params.transfer.recipientAddress)) {
+        return false;
+      }
+      if (
+        expectedSender &&
+        (!tt.sender?.address || !tonAddressesEqual(tt.sender.address, expectedSender))
+      ) {
+        return false;
+      }
+      try {
+        return BigInt(tt.amount ?? 0) >= expectedNano;
+      } catch {
+        return false;
+      }
+    });
+    if (!verifiedTonTransfer) {
+      throw new AppError(
+        400,
+        ApiErrorCode.CHAIN_TX_INVALID,
+        "TON event does not contain a verified status='ok' TonTransfer to recipient with sufficient amount",
+      );
+    }
+  } else if (params.transfer.rail === "TELEGRAM_WALLET_USDT") {
+    if (!params.transfer.recipientAddress) {
+      throw new AppError(
+        400,
+        ApiErrorCode.CHAIN_TX_INVALID,
+        "Missing recipientAddress on USDT transfer",
+      );
+    }
+    const expectedUsdt = parseDecimalToBaseUnits(params.transfer.amount, 6);
+    const verifiedJettonTransfer = (eventJson.actions ?? []).some((action) => {
+      if (action.type !== "JettonTransfer" || action.status !== "ok") return false;
+      const jt = action.JettonTransfer;
+      if (!jt) return false;
+      if (!tonAddressesEqual(jt.jetton?.address, TON_USDT_JETTON_MASTER)) return false;
+      if (!tonAddressesEqual(jt.recipient?.address, params.transfer.recipientAddress)) {
+        return false;
+      }
+      if (
+        expectedSender &&
+        (!jt.sender?.address || !tonAddressesEqual(jt.sender.address, expectedSender))
+      ) {
+        return false;
+      }
+      try {
+        return BigInt(jt.amount ?? 0) >= expectedUsdt;
+      } catch {
+        return false;
+      }
+    });
     if (!verifiedJettonTransfer) {
       throw new AppError(
         400,
         ApiErrorCode.CHAIN_TX_INVALID,
-        "TON transaction does not contain a verified USDT Jetton transfer to recipient with sufficient amount",
+        "TON event does not contain a verified status='ok' USDT JettonTransfer to recipient with sufficient amount",
       );
     }
   }
+
+  return { canonicalTxHash };
 }
 
 async function emitTransferConfirmedSideEffects(transfer: typeof cryptoTransfers.$inferSelect) {
@@ -1588,11 +1572,26 @@ export async function confirmCryptoTransfer(
     const valueRaw =
       verifiedEvt.args.value !== undefined ? BigInt(String(verifiedEvt.args.value)) : 0n;
 
-    if (user.walletAddress && fromAddr !== user.walletAddress.toLowerCase()) {
+    if (!user.walletAddress) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Authenticated account must have a linked walletAddress to confirm EVM_USDC_P2P transfers",
+      );
+    }
+
+    if (!fromAddr || fromAddr !== user.walletAddress.toLowerCase()) {
       throw new AppError(
         403,
         ApiErrorCode.CHAIN_TX_INVALID,
         "EVM Transfer event sender does not match authenticated wallet address",
+      );
+    }
+    if (transfer.senderAddress && fromAddr !== transfer.senderAddress.toLowerCase()) {
+      throw new AppError(
+        403,
+        ApiErrorCode.CHAIN_TX_INVALID,
+        "EVM Transfer event sender does not match transfer senderAddress",
       );
     }
     if (transfer.recipientAddress && toAddr !== transfer.recipientAddress.toLowerCase()) {
@@ -1636,7 +1635,12 @@ export async function confirmCryptoTransfer(
             "txHash is required to verify TON transfer",
           );
         }
-        await verifyTonTransferOnChain({ txHash: resolvedTxHash, transfer });
+        const verifiedTon = await verifyTonTransferOnChain({
+          txHash: resolvedTxHash,
+          transfer,
+          callerTonAddress: user.tonWalletAddress,
+        });
+        resolvedTxHash = verifiedTon.canonicalTxHash;
       }
     } else {
       if (!isDevSandbox) {
@@ -1655,6 +1659,8 @@ export async function confirmCryptoTransfer(
       }
       if (!resolvedTxHash) {
         resolvedTxHash = `ton_dev_${randomBytes(16).toString("hex")}`;
+      } else {
+        resolvedTxHash = canonicalizeTonTxHash(resolvedTxHash);
       }
     }
 
@@ -2426,6 +2432,21 @@ export async function handleTributeWebhook(params: {
                 curatorBps,
                 txHash: null,
               });
+
+              await tx
+                .insert(subscriptionPayments)
+                .values({
+                  subscriptionId: updatedSub.id,
+                  projectId: existingSub.projectId,
+                  tierId: existingSub.tierId,
+                  subscriberId: existingSub.subscriberId,
+                  paymentRail: existingSub.paymentRail,
+                  amountUsdc: renewalAmountUsdc,
+                  curatorRefId: existingSub.curatorRefId,
+                  txHash: null,
+                  externalPaymentId: `tribute_ren_${deliveryId.slice(0, 32)}`,
+                })
+                .onConflictDoNothing({ target: subscriptionPayments.externalPaymentId });
             }
           }
         }

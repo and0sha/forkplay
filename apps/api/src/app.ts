@@ -33,9 +33,15 @@ import { telemetryRoutes } from "./routes/telemetry.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { visualSearchRoutes } from "./routes/visual-search.js";
 import { webhookRoutes } from "./routes/webhooks.js";
+import { ApiErrorCode } from "@forkplay/shared";
 import { startRoomCleanupLoop, stopRoomCleanupLoop } from "./services/multiplayer-relay.js";
 import { shutdownNeuralWorker } from "./services/neural-embeddings.js";
-import { sendError } from "./utils/errors.js";
+import {
+  assertTokenScopeAllowed,
+  extractTokenFromRequest,
+  verifySessionToken,
+} from "./services/auth/session.js";
+import { AppError, sendError } from "./utils/errors.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -48,9 +54,16 @@ export interface BuildAppOptions {
   rateLimitMax?: number;
 }
 
-const SENSITIVE_MUTATING_PATHS = [
+export const SENSITIVE_MUTATING_PATHS = [
   "/api/auth/",
   "/api/provenance/scan",
+  "/api/provenance/check-local",
+  "/api/disputes",
+  "/api/search/visual",
+  "/api/saves",
+  "/saves",
+  "/api/ghosts",
+  "/ghosts",
   "/api/telemetry/",
   "/api/telegram/wallet/",
   "/api/transfers",
@@ -58,7 +71,31 @@ const SENSITIVE_MUTATING_PATHS = [
   "/rooms",
 ];
 
-function isSensitiveRateLimitRequest(method: string, url: string): boolean {
+function parseTrustProxy(
+  raw: string | undefined,
+): boolean | string | string[] | ((address: string, hop: number) => boolean) {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "false" || trimmed === "0") {
+    return false;
+  }
+  if (trimmed.toLowerCase() === "true") {
+    return true;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const maxHops = Number.parseInt(trimmed, 10);
+    return (_address: string, hop: number) => hop < maxHops;
+  }
+  if (trimmed.includes(",")) {
+    return trimmed
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return trimmed;
+}
+
+export function isSensitiveRateLimitRequest(method: string, url: string): boolean {
   const pathOnly = url.split("?")[0] ?? url;
   const upperMethod = method.toUpperCase();
   if (upperMethod === "GET" || upperMethod === "HEAD" || upperMethod === "OPTIONS") {
@@ -71,15 +108,18 @@ function isSensitiveRateLimitRequest(method: string, url: string): boolean {
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
   const app = Fastify({
-    trustProxy: true,
+    trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     logger: options.logger ?? env.NODE_ENV === "development",
-    bodyLimit: Math.max(10 * 1024 * 1024, Math.ceil(env.MAX_UPLOAD_BYTES * 1.4)),
+    bodyLimit: 2 * 1024 * 1024,
   });
 
-  // Preserve exact rawBody bytes for GitHub / Stripe webhook HMAC-SHA256 verification
+  // Preserve exact rawBody bytes ONLY on /api/webhooks/* for HMAC-SHA256 verification
   app.addContentTypeParser("application/json", { parseAs: "buffer" }, (request, body, done) => {
     const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
-    request.rawBody = buf;
+    const pathOnly = request.url.split("?")[0] ?? request.url;
+    if (pathOnly.startsWith("/api/webhooks/")) {
+      request.rawBody = buf;
+    }
     if (buf.length === 0) {
       done(null, {});
       return;
@@ -149,10 +189,39 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await app.register(websocket, {
     options: {
       maxPayload: 128 * 1024,
+      handleProtocols: (protocols) => {
+        if (protocols.has("forkplay-v1")) {
+          return "forkplay-v1";
+        }
+        return false;
+      },
     },
   });
 
+  app.addHook("preHandler", async (request) => {
+    const token = extractTokenFromRequest(request);
+    if (!token) return;
+    const payload = verifySessionToken(token);
+    if (!payload) return;
+    assertTokenScopeAllowed(payload, request);
+  });
+
   app.setErrorHandler((err, request, reply) => {
+    const fastifyErr = err as { statusCode?: number; code?: string; message?: string } | null;
+    if (
+      fastifyErr &&
+      (fastifyErr.statusCode === 413 || fastifyErr.code === "FST_ERR_CTP_BODY_TOO_LARGE")
+    ) {
+      return sendError(
+        reply,
+        new AppError(
+          413,
+          ApiErrorCode.VALIDATION_ERROR,
+          fastifyErr.message || "Request body is too large",
+        ),
+        request,
+      );
+    }
     return sendError(reply, err, request);
   });
 

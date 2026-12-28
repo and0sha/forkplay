@@ -6,9 +6,16 @@ node_modules
 **/dist
 **/.next
 **/.turbo
+*.tsbuildinfo
+**/*.tsbuildinfo
 .env
 .env.*
 !.env.example
+.forkplay-uploads
+**/.forkplay-uploads
+**/__pycache__
+**/*.pyc
+apps/desktop
 playwright-report
 test-results
 e2e/playwright-report

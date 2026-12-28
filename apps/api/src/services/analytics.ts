@@ -55,6 +55,7 @@ function calcSharePct(part: bigint, total: bigint): number {
 
 interface DescendantProjectRow {
   projectId: string;
+  creatorId: string;
   slug: string;
   title: string;
   depth: number;
@@ -65,6 +66,7 @@ async function getProjectDescendants(rootProjectId: string): Promise<DescendantP
   const rows = await pgSql<
     Array<{
       project_id: string;
+      creator_id: string;
       depth: number;
       slug: string;
       title: string;
@@ -89,18 +91,20 @@ async function getProjectDescendants(rootProjectId: string): Promise<DescendantP
     )
     SELECT
       dt.project_id,
+      p.creator_id,
       MIN(dt.depth)::int AS depth,
       p.slug,
       p.title,
       p.discovery_status
     FROM desc_tree dt
     JOIN projects p ON p.id = dt.project_id
-    GROUP BY dt.project_id, p.slug, p.title, p.discovery_status
+    GROUP BY dt.project_id, p.creator_id, p.slug, p.title, p.discovery_status
     ORDER BY depth ASC, p.slug ASC
   `;
 
   return rows.map((r) => ({
     projectId: r.project_id,
+    creatorId: r.creator_id,
     depth: Number(r.depth),
     slug: r.slug,
     title: r.title,
@@ -330,10 +334,22 @@ async function computeCuratorReferredGrossMicro(params: {
   curatorLedgerEntries: Array<typeof splitLedgerEntries.$inferSelect>;
   curatorUserIdFilter?: string;
   publicOnly?: boolean;
+  caller?: { id: string; isModerator: boolean } | null;
   sinceDate: Date | null;
 }): Promise<bigint> {
-  const { scopeProjectIds, curatorLedgerEntries, curatorUserIdFilter, publicOnly, sinceDate } =
-    params;
+  const {
+    scopeProjectIds,
+    curatorLedgerEntries,
+    curatorUserIdFilter,
+    publicOnly,
+    caller,
+    sinceDate,
+  } = params;
+  const projectVisibilityCond = publicOnly
+    ? eq(projects.discoveryStatus, "PUBLIC")
+    : caller && !caller.isModerator
+      ? or(eq(projects.discoveryStatus, "PUBLIC"), eq(projects.creatorId, caller.id))
+      : undefined;
   const referredPayments = new Map<string, bigint>();
 
   const donationIdsFromLedger = curatorLedgerEntries
@@ -369,7 +385,7 @@ async function computeCuratorReferredGrossMicro(params: {
       .where(
         and(
           eq(donations.status, "CONFIRMED"),
-          publicOnly ? eq(projects.discoveryStatus, "PUBLIC") : undefined,
+          projectVisibilityCond,
           sinceDate ? gte(donations.createdAt, sinceDate) : undefined,
           or(...donationOrConds),
         ),
@@ -403,7 +419,7 @@ async function computeCuratorReferredGrossMicro(params: {
       .innerJoin(projects, eq(subscriptions.projectId, projects.id))
       .where(
         and(
-          publicOnly ? eq(projects.discoveryStatus, "PUBLIC") : undefined,
+          projectVisibilityCond,
           sinceDate ? gte(subscriptions.createdAt, sinceDate) : undefined,
           or(...subOrConds),
         ),
@@ -822,19 +838,10 @@ export async function getCreatorAnalytics(params: {
   const includeNonPublic = Boolean(
     params.caller && (params.caller.id === user.id || params.caller.isModerator),
   );
+  const canViewNonPublicProject = (projectCreatorId: string): boolean =>
+    Boolean(params.caller && (params.caller.isModerator || params.caller.id === projectCreatorId));
   const nowMs = Date.now();
   const sinceDate = getWindowSinceDate(params.window, nowMs);
-
-  const [profile] = await db
-    .select()
-    .from(creatorProfiles)
-    .where(eq(creatorProfiles.userId, user.id))
-    .limit(1);
-
-  const addressSet = new Set<string>();
-  if (user.walletAddress) addressSet.add(user.walletAddress.toLowerCase());
-  if (profile?.payoutAddress) addressSet.add(profile.payoutAddress.toLowerCase());
-  const addressList = Array.from(addressSet);
 
   const ownedProjectsAll = await db
     .select()
@@ -843,7 +850,7 @@ export async function getCreatorAnalytics(params: {
     .orderBy(desc(projects.discoveryScore));
 
   const visibleOwnedProjects = ownedProjectsAll.filter(
-    (p) => includeNonPublic || p.discoveryStatus === "PUBLIC",
+    (p) => p.discoveryStatus === "PUBLIC" || canViewNonPublicProject(p.creatorId),
   );
   const ownedProjectMap = new Map(ownedProjectsAll.map((p) => [p.id, p]));
   const visibleOwnedIds = visibleOwnedProjects.map((p) => p.id);
@@ -854,7 +861,7 @@ export async function getCreatorAnalytics(params: {
   for (const owned of visibleOwnedProjects) {
     const descs = await getProjectDescendants(owned.id);
     for (const d of descs) {
-      if (!includeNonPublic && d.discoveryStatus !== "PUBLIC") continue;
+      if (d.discoveryStatus !== "PUBLIC" && !canViewNonPublicProject(d.creatorId)) continue;
       if (!ownedProjectMap.has(d.projectId)) {
         const existing = descendantProjectMap.get(d.projectId);
         if (!existing || d.depth < existing.depth) {
@@ -868,11 +875,8 @@ export async function getCreatorAnalytics(params: {
     new Set([...visibleOwnedIds, ...Array.from(descendantProjectMap.keys())]),
   );
 
-  // Query split_ledger_entries matching creator recipient OR ecosystem CURATOR_POOL
+  // HIGH-17: Filter split_ledger_entries strictly by recipientUserId = user.id (never unverified payoutAddress)
   const recipientConds = [eq(splitLedgerEntries.recipientUserId, user.id)];
-  if (addressList.length > 0) {
-    recipientConds.push(inArray(splitLedgerEntries.recipientAddress, addressList));
-  }
   const ledgerWhere =
     ecosystemProjectIds.length > 0
       ? or(
@@ -884,6 +888,13 @@ export async function getCreatorAnalytics(params: {
         )
       : or(...recipientConds);
 
+  // Enforce non-PUBLIC visibility ONLY where projects.creatorId === caller.id (or caller.isModerator)
+  const joinedVisibilityCond = params.caller?.isModerator
+    ? undefined
+    : params.caller
+      ? or(eq(projects.discoveryStatus, "PUBLIC"), eq(projects.creatorId, params.caller.id))
+      : eq(projects.discoveryStatus, "PUBLIC");
+
   const joinedRows = await db
     .select({
       entry: splitLedgerEntries,
@@ -894,7 +905,7 @@ export async function getCreatorAnalytics(params: {
     .where(
       and(
         ledgerWhere,
-        includeNonPublic ? undefined : eq(projects.discoveryStatus, "PUBLIC"),
+        joinedVisibilityCond,
         sinceDate ? gte(splitLedgerEntries.createdAt, sinceDate) : undefined,
       ),
     );
@@ -909,8 +920,7 @@ export async function getCreatorAnalytics(params: {
     if (seenIds.has(row.id)) continue;
     seenIds.add(row.id);
 
-    const isRecipientMatch =
-      row.recipientUserId === user.id || addressSet.has(row.recipientAddress.toLowerCase());
+    const isRecipientMatch = row.recipientUserId === user.id;
 
     if (row.role === "CREATOR" && isRecipientMatch) {
       directEntries.push(row);
@@ -960,6 +970,7 @@ export async function getCreatorAnalytics(params: {
     curatorLedgerEntries: curatorFeeEntries,
     curatorUserIdFilter: user.id,
     publicOnly: !includeNonPublic,
+    caller: params.caller ?? null,
     sinceDate,
   });
 

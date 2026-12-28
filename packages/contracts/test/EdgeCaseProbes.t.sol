@@ -555,7 +555,7 @@ contract EdgeCaseProbesTest is Test {
             uint16(2333),
             uint16(3777),
             uint16(4999),
-            uint16(1500),
+            uint16(1600),
             uint16(2777),
             uint16(3333),
             uint16(1999)
@@ -578,11 +578,11 @@ contract EdgeCaseProbesTest is Test {
         assertEq(splits[0].recipient, address(0x1008));
         assertEq(splits[0].bps, 8002);
         assertEq(splits[1].recipient, address(0x1007));
-        assertEq(splits[1].bps, 391);
+        assertEq(splits[1].bps, 413);
         assertEq(splits[2].recipient, address(0x1006));
-        assertEq(splits[2].bps, 91);
+        assertEq(splits[2].bps, 73);
         assertEq(splits[3].recipient, address(0x1005));
-        assertEq(splits[3].bps, 16);
+        assertEq(splits[3].bps, 12);
         assertEq(splits[4].recipient, address(0x1000));
         assertEq(splits[4].bps, 1500);
 
@@ -595,11 +595,11 @@ contract EdgeCaseProbesTest is Test {
         (address[] memory recs, uint256[] memory amts) = dag.previewSplit(leafId, 997, curator, 175);
         assertEq(recs.length, 6);
         assertEq(recs[0], address(0x1008));
-        assertEq(amts[0], 786);
+        assertEq(amts[0], 785);
         assertEq(recs[1], address(0x1007));
-        assertEq(amts[1], 38);
+        assertEq(amts[1], 40);
         assertEq(recs[2], address(0x1006));
-        assertEq(amts[2], 8);
+        assertEq(amts[2], 7);
         assertEq(recs[3], address(0x1005));
         assertEq(amts[3], 1);
         assertEq(recs[4], address(0x1000));
@@ -626,8 +626,10 @@ contract EdgeCaseProbesTest is Test {
         dag.attachUpstreamSplit(idB, idA, 2000);
 
         (, bytes32 bParent, bytes32 bRoot, uint16 bUp, uint16 bMin, uint8 bDepth, ) = dag.nodes(idB);
-        (, , bytes32 cRoot, uint16 cUp, uint16 cMin, uint8 cDepth, ) = dag.nodes(idC);
-        (, , bytes32 dRoot, uint16 dUp, uint16 dMin, uint8 dDepth, ) = dag.nodes(idD);
+        (, , , uint16 cUp, , , ) = dag.nodes(idC);
+        (, , , uint16 dUp, , , ) = dag.nodes(idD);
+        (bytes32 cRoot, uint16 cMin, uint8 cDepth) = dag.getEffectiveNode(idC);
+        (bytes32 dRoot, uint16 dMin, uint8 dDepth) = dag.getEffectiveNode(idD);
 
         assertEq(bParent, idA);
         assertEq(bRoot, idA);
@@ -640,7 +642,7 @@ contract EdgeCaseProbesTest is Test {
         assertEq(bMin, 1500);
         assertEq(cMin, 1500);
         assertEq(dMin, 1500);
-        // C had 3000 >= 1500 and D had 2000 >= 1500, preserved
+        // C had 3000 >= 1600 and D had 2000 >= 1600, preserved
         assertEq(cUp, 3000);
         assertEq(dUp, 2000);
 
@@ -663,13 +665,56 @@ contract EdgeCaseProbesTest is Test {
         vm.startPrank(registrar);
         for (uint8 i = 0; i <= 7; ++i) {
             bytes32 pId = keccak256(abi.encodePacked("deep-p-", i));
-            dag.registerProject(pId, address(uint160(0x8000 + i)), pPrev, i == 0 ? 0 : uint16(1500), 1500);
+            uint16 up = i == 0 ? 0 : (i == 1 ? uint16(1500) : uint16(1600));
+            dag.registerProject(pId, address(uint160(0x8000 + i)), pPrev, up, 1500);
             pPrev = pId;
         }
         vm.stopPrank();
 
         vm.expectRevert(abi.encodeWithSelector(RevenueSplitDAG.MaxDepthExceeded.selector, 10));
         dag.attachUpstreamSplit(idB, pPrev, 2000);
+    }
+
+    function test_High12_WideFanoutAttachSubtreeGasBounded() public {
+        bytes32 rootA = keccak256("wide-root-A");
+        bytes32 wideB = keccak256("wide-parent-B");
+
+        vm.startPrank(registrar);
+        dag.registerProject(rootA, alice, bytes32(0), 0, 1500);
+        dag.registerProject(wideB, bob, bytes32(0), 0, 500);
+
+        bytes32 lastChild;
+        for (uint256 i = 0; i < 220; ++i) {
+            bytes32 childId = keccak256(abi.encodePacked("wide-child-", i));
+            dag.registerProject(childId, address(uint160(0x9000 + i)), wideB, 2000, 500);
+            lastChild = childId;
+        }
+        bytes32 grandChild = keccak256("wide-grandchild");
+        dag.registerProject(grandChild, charlie, lastChild, 2500, 500);
+        vm.stopPrank();
+
+        assertEq(dag.subtreeDepth(wideB), 2);
+
+        uint256 gasBefore = gasleft();
+        dag.attachUpstreamSplit(wideB, rootA, 2000);
+        uint256 gasUsed = gasBefore - gasleft();
+
+        // Must be O(MAX_DEPTH), well below block gas limit even with 220+ children
+        assertLt(gasUsed, 500_000);
+
+        (bytes32 effRoot, uint16 effMin, uint8 effDepth) = dag.getEffectiveNode(grandChild);
+        assertEq(effRoot, rootA);
+        assertEq(effMin, 1500);
+        assertEq(effDepth, 3);
+
+        RevenueSplitDAG.SplitEntry[] memory gcSplits = dag.getFlattenedSplits(grandChild);
+        uint16 aliceBps = 0;
+        for (uint256 i = 0; i < gcSplits.length; ++i) {
+            if (gcSplits[i].recipient == alice) {
+                aliceBps = gcSplits[i].bps;
+            }
+        }
+        assertEq(aliceBps, 1500);
     }
 
     function test_Crit10_Ownable2StepGovernanceTransferAcrossAllContracts() public {

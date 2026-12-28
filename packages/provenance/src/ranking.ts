@@ -122,10 +122,25 @@ function toTimestampMs(value: Date | string | number): number {
   return new Date(value).getTime();
 }
 
+function clampReputation(value: number | undefined): number {
+  if (value === undefined) return 100;
+  if (!Number.isFinite(value)) return value > 0 ? 100 : 0;
+  return Math.min(100, Math.max(0, value));
+}
+
+function resolveSessionDurationSeconds(value: number): number {
+  if (Number.isFinite(value)) {
+    return Math.max(0, value);
+  }
+  return value > 0 ? MAX_CONTINUOUS_SESSION_SECONDS + 1 : 0;
+}
+
 /**
  * Evaluates a playtime telemetry heartbeat against anti-sybil heuristics:
  * - Clamps elapsed delta to [0, 120] seconds
- * - Flags <10s rapid spam, >12h continuous bot runs, and >3 concurrent sessions per IP
+ * - Enforces minimum interval >= 10s (flags <10s rapid spam and rejects delta)
+ * - Enforces continuous session duration <= 12h (43200s)
+ * - Clamps accountReputation to [0, 100] and flags >3 concurrent sessions per IP
  * - Computes sybilScore in [0, 1] and verified = sybilScore < 0.6
  */
 export function evaluateHeartbeat(input: EvaluateHeartbeatInput): HeartbeatEvaluationResult {
@@ -148,24 +163,30 @@ export function evaluateHeartbeat(input: EvaluateHeartbeatInput): HeartbeatEvalu
     penalty += 0.25;
   } else if (rawDeltaSeconds < HEARTBEAT_SPAM_THRESHOLD_SECONDS) {
     flags.push("HEARTBEAT_TOO_FAST");
-    const spamMultiplier = Math.max(0, input.recentFastHeartbeatCount ?? 0);
-    const baseSpamPenalty = rawDeltaSeconds < 3 ? 0.65 : 0.35;
+    const spamMultiplier = nonNegativeFinite(input.recentFastHeartbeatCount ?? 0);
+    const baseSpamPenalty = rawDeltaSeconds < 3 ? 0.65 : 0.6;
     penalty += baseSpamPenalty + Math.min(0.4, spamMultiplier * 0.15);
   }
 
-  const projectedDuration = nonNegativeFinite(input.sessionDurationSeconds) + deltaSeconds;
+  const currentDuration = resolveSessionDurationSeconds(input.sessionDurationSeconds);
+  const projectedDuration = currentDuration + deltaSeconds;
   if (projectedDuration > MAX_CONTINUOUS_SESSION_SECONDS) {
     flags.push("CONTINUOUS_BOT_RUN");
     penalty += 0.65;
   }
 
-  if (input.activeSessionCountForIp > MAX_CONCURRENT_SESSIONS_PER_IP) {
+  const activeSessions = Number.isFinite(input.activeSessionCountForIp)
+    ? Math.max(0, input.activeSessionCountForIp)
+    : input.activeSessionCountForIp > 0
+      ? MAX_CONCURRENT_SESSIONS_PER_IP + 1
+      : 0;
+  if (activeSessions > MAX_CONCURRENT_SESSIONS_PER_IP) {
     flags.push("CONCURRENT_IP_SESSIONS");
-    const excess = input.activeSessionCountForIp - MAX_CONCURRENT_SESSIONS_PER_IP;
+    const excess = activeSessions - MAX_CONCURRENT_SESSIONS_PER_IP;
     penalty += Math.min(0.85, 0.45 + excess * 0.2);
   }
 
-  const reputation = input.accountReputation ?? 100;
+  const reputation = clampReputation(input.accountReputation);
   if (reputation < 50) {
     flags.push("LOW_REPUTATION");
     penalty += reputation < 20 ? 0.35 : 0.2;
@@ -173,7 +194,10 @@ export function evaluateHeartbeat(input: EvaluateHeartbeatInput): HeartbeatEvalu
 
   const sybilScore = clamp01(Number(penalty.toFixed(4)));
   const verified = sybilScore < SYBIL_VERIFIED_THRESHOLD;
-  const acceptedDeltaSeconds = verified ? deltaSeconds : 0;
+  const acceptedDeltaSeconds =
+    verified && rawDeltaSeconds >= HEARTBEAT_SPAM_THRESHOLD_SECONDS
+      ? Math.max(0, Math.min(deltaSeconds, MAX_CONTINUOUS_SESSION_SECONDS - currentDuration))
+      : 0;
 
   return {
     deltaSeconds,

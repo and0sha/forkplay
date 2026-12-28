@@ -26,7 +26,25 @@ import {
   validateApiBaseUrl,
 } from "./client.js";
 
-const PRIVATE_KEY_REGEX = /^0x[a-fA-F0-9]{64}$/;
+export const PRIVATE_KEY_REGEX = /^0x[0-9a-fA-F]{64}$/;
+
+function getValidatedEnvPrivateKey(required: true): Hex;
+function getValidatedEnvPrivateKey(required: false): Hex | undefined;
+function getValidatedEnvPrivateKey(required: boolean): Hex | undefined {
+  const raw = process.env.FORKPLAY_PRIVATE_KEY?.trim();
+  if (!raw) {
+    if (required) {
+      throw new Error("FORKPLAY_PRIVATE_KEY environment variable is required for signing.");
+    }
+    return undefined;
+  }
+  if (!PRIVATE_KEY_REGEX.test(raw)) {
+    throw new Error(
+      "Invalid FORKPLAY_PRIVATE_KEY: expected a 0x-prefixed 32-byte hex private key.",
+    );
+  }
+  return raw as Hex;
+}
 
 export interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -103,14 +121,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "sign_bounty_pr",
     description:
-      "Sign an EIP-191 ForkPlay bounty PR claim message and optionally authenticate via SIWE and submit it to POST /api/bounties/:id/submissions.",
+      "Sign an EIP-191 ForkPlay bounty PR claim message using FORKPLAY_PRIVATE_KEY and optionally authenticate via SIWE and submit it to POST /api/bounties/:id/submissions.",
     inputSchema: {
       type: "object",
-      required: ["bountyId", "prNumber", "privateKey"],
+      required: ["bountyId", "prNumber"],
       properties: {
-        bountyId: { type: "string", description: "Bounty UUID" },
+        bountyId: { type: "string", format: "uuid", description: "Bounty UUID" },
         prNumber: { type: "integer", minimum: 1, description: "GitHub Pull Request number" },
-        privateKey: { type: "string", description: "0x-prefixed 32-byte hex signing key" },
         prUrl: { type: "string", description: "Pull request URL (required when submit=true)" },
         aiAgentAssisted: { type: "boolean", default: true },
         coAuthorsJson: { type: "array", description: "Optional co-author wallet split entries" },
@@ -126,7 +143,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "register_fork",
     description:
-      "Validate forkplay.json, verify parent minUpstreamBps compliance, authenticate via SIWE, and register a derivative fork via POST /api/projects/:parentSlug/forks.",
+      "Validate forkplay.json, verify parent minUpstreamBps compliance, authenticate via SIWE (using FORKPLAY_PRIVATE_KEY when set), and register a derivative fork via POST /api/projects/:parentSlug/forks.",
     inputSchema: {
       type: "object",
       required: ["parentSlug", "githubOwner", "githubRepo"],
@@ -151,10 +168,6 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
         upstreamBps: { type: "integer", minimum: 0, maximum: 5000 },
         defaultMinUpstreamBps: { type: "integer", minimum: 0, maximum: 5000 },
-        privateKey: {
-          type: "string",
-          description: "Optional 0x-prefixed hex key (falls back to FORKPLAY_PRIVATE_KEY)",
-        },
       },
       additionalProperties: false,
     },
@@ -180,10 +193,6 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           ],
         },
         projectSlug: { type: "string", description: "Optional associated project slug" },
-        privateKey: {
-          type: "string",
-          description: "Optional 0x-prefixed hex key for SIWE authentication",
-        },
       },
       additionalProperties: false,
     },
@@ -214,7 +223,6 @@ const SignBountyPrArgsSchema = z
   .object({
     bountyId: z.string().uuid(),
     prNumber: z.coerce.number().int().positive(),
-    privateKey: z.string().regex(PRIVATE_KEY_REGEX, "Invalid 0x-prefixed 32-byte private key"),
     prUrl: SafeHttpUrlSchema.optional(),
     aiAgentAssisted: z.boolean().optional().default(true),
     coAuthorsJson: CoAuthorSplitsSchema.optional().default([]),
@@ -237,10 +245,6 @@ const RegisterForkArgsSchema = z
     forkType: ForkTypeSchema.optional(),
     upstreamBps: z.coerce.number().int().min(0).max(5000).optional(),
     defaultMinUpstreamBps: z.coerce.number().int().min(0).max(5000).optional(),
-    privateKey: z
-      .string()
-      .regex(PRIVATE_KEY_REGEX, "Invalid 0x-prefixed 32-byte private key")
-      .optional(),
   })
   .strict();
 
@@ -249,10 +253,6 @@ const ScanUploadFileArgsSchema = z
     filePath: z.string().min(1),
     purpose: UploadPurposeSchema,
     projectSlug: SlugSchema.optional(),
-    privateKey: z
-      .string()
-      .regex(PRIVATE_KEY_REGEX, "Invalid 0x-prefixed 32-byte private key")
-      .optional(),
   })
   .strict();
 
@@ -318,11 +318,12 @@ export class ForkPlayMcpServer {
 
       case "sign_bounty_pr": {
         const parsed = SignBountyPrArgsSchema.parse(args);
+        const privateKey = getValidatedEnvPrivateKey(true);
         const client = this.getClient();
         return signAndOptionallySubmitBountyPr({
           bountyId: parsed.bountyId,
           prNumber: parsed.prNumber,
-          privateKey: parsed.privateKey as Hex,
+          privateKey,
           prUrl: parsed.prUrl,
           aiAgentAssisted: parsed.aiAgentAssisted,
           coAuthorsJson: parsed.coAuthorsJson,
@@ -333,6 +334,7 @@ export class ForkPlayMcpServer {
 
       case "register_fork": {
         const parsed = RegisterForkArgsSchema.parse(args);
+        const privateKey = getValidatedEnvPrivateKey(false);
         const client = this.getClient();
         const parentContext = await client.getProjectContext(parsed.parentSlug);
         const parentMinBps = parentContext.project.defaultMinUpstreamBps;
@@ -416,8 +418,6 @@ export class ForkPlayMcpServer {
           agentContext: manifest?.agentContext ?? parentContext.forkManifestTemplate.agentContext,
         });
 
-        const privateKey = (parsed.privateKey ?? process.env.FORKPLAY_PRIVATE_KEY?.trim()) as
-          Hex | undefined;
         if (privateKey) {
           await client.authenticateWithPrivateKey(privateKey);
         }
@@ -445,9 +445,8 @@ export class ForkPlayMcpServer {
 
       case "scan_upload_file": {
         const parsed = ScanUploadFileArgsSchema.parse(args);
+        const privateKey = getValidatedEnvPrivateKey(false);
         const client = this.getClient();
-        const privateKey = (parsed.privateKey ?? process.env.FORKPLAY_PRIVATE_KEY?.trim()) as
-          Hex | undefined;
         if (privateKey) {
           await client.authenticateWithPrivateKey(privateKey);
         }

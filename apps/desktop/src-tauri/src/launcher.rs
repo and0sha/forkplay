@@ -7,8 +7,8 @@ use url::Url;
 
 use crate::error::DesktopError;
 use crate::installer::{
-    build_ssrf_safe_client, validate_cli_args, validate_entrypoint_for_runtime,
-    verify_installed_game_integrity,
+    build_ssrf_safe_client, read_install_receipt, validate_cli_args,
+    validate_entrypoint_for_runtime, verify_installed_game_integrity,
 };
 use crate::state::{
     now_iso8601, ActiveSessionInfo, DesktopState, NativeRuntime, ProcessTreeGuard, RunningGameEntry,
@@ -61,39 +61,159 @@ fn populate_safe_env(cmd: &mut Command, slug: &str, runtime: NativeRuntime) {
     if runtime == NativeRuntime::Python {
         cmd.env("PYTHONNOUSERSITE", "1");
         cmd.env("PYTHONUTF8", "1");
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     }
     cmd.env("FORKPLAY_PROJECT_SLUG", slug);
     cmd.env("FORKPLAY_RUNTIME", runtime.as_str());
 }
 
-async fn resolve_python_command() -> Result<(String, Vec<&'static str>), DesktopError> {
-    let candidates: &[(&str, &[&str])] = &[("python", &[]), ("python3", &[]), ("py", &["-3"])];
+fn find_executables_in_path(names: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return found;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            #[cfg(windows)]
+            let candidate_names = [format!("{name}.exe"), (*name).to_string()];
+            #[cfg(not(windows))]
+            let candidate_names = [(*name).to_string()];
 
-    for (bin, prefix_args) in candidates {
-        let mut probe = Command::new(bin);
-        probe.env_clear();
-        for key in SAFE_OS_ENV_ALLOWLIST {
-            if let Ok(val) = std::env::var(key) {
-                probe.env(key, val);
+            for file_name in candidate_names {
+                let candidate = dir.join(&file_name);
+                if candidate.is_file() {
+                    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                        found.push(strip_windows_verbatim_prefix(&canon));
+                    } else if candidate.is_absolute() {
+                        found.push(candidate);
+                    }
+                }
             }
         }
-        for arg in *prefix_args {
-            probe.arg(arg);
-        }
-        probe.arg("--version");
-        probe.stdout(Stdio::null());
-        probe.stderr(Stdio::null());
+    }
+    found
+}
 
-        if let Ok(status) = probe.status().await {
-            if status.success() {
-                return Ok(((*bin).to_string(), prefix_args.to_vec()));
+async fn check_python3_version(bin: &Path, prefix_args: &[&str]) -> bool {
+    let mut probe = Command::new(bin);
+    probe.env_clear();
+    for key in SAFE_OS_ENV_ALLOWLIST {
+        if let Ok(val) = std::env::var(key) {
+            probe.env(key, val);
+        }
+    }
+    for arg in prefix_args {
+        probe.arg(arg);
+    }
+    probe.arg("--version");
+    probe.stdin(Stdio::null());
+    probe.stdout(Stdio::piped());
+    probe.stderr(Stdio::piped());
+
+    let Ok(output) = probe.output().await else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout.trim().starts_with("Python 3.") || stderr.trim().starts_with("Python 3.")
+}
+
+pub async fn resolve_python_command() -> Result<PathBuf, DesktopError> {
+    for candidate in find_executables_in_path(&["python3", "python"]) {
+        if check_python3_version(&candidate, &[]).await {
+            return Ok(candidate);
+        }
+    }
+
+    #[cfg(windows)]
+    for py_launcher in find_executables_in_path(&["py"]) {
+        if check_python3_version(&py_launcher, &["-3"]).await {
+            let mut probe = Command::new(&py_launcher);
+            probe.env_clear();
+            for key in SAFE_OS_ENV_ALLOWLIST {
+                if let Ok(val) = std::env::var(key) {
+                    probe.env(key, val);
+                }
+            }
+            probe.args(["-3", "-I", "-c", "import sys; print(sys.executable)"]);
+            probe.stdin(Stdio::null());
+            probe.stdout(Stdio::piped());
+            probe.stderr(Stdio::null());
+            if let Ok(output) = probe.output().await {
+                if output.status.success() {
+                    let exe_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let exe_path = PathBuf::from(&exe_str);
+                    if exe_path.is_absolute()
+                        && exe_path.is_file()
+                        && check_python3_version(&exe_path, &[]).await
+                    {
+                        return Ok(strip_windows_verbatim_prefix(&exe_path));
+                    }
+                }
             }
         }
     }
 
     Err(DesktopError::ProcessError(
-        "Python 3 runtime not found on PATH (tried python, python3, py -3)".to_string(),
+        "Absolute Python 3 runtime not found on PATH (tried python3, python, py -3)".to_string(),
     ))
+}
+
+fn is_safe_flag_name(flag: &str) -> bool {
+    let mut chars = flag.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && flag.len() <= 48
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn is_safe_value_token(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 128
+        && !val.starts_with('/')
+        && !val.contains("..")
+        && val.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'+' | b'-')
+        })
+}
+
+pub fn validate_launch_extra_args(
+    extra_args: &[String],
+    receipt_args_count: usize,
+) -> Result<Vec<String>, DesktopError> {
+    if receipt_args_count.saturating_add(extra_args.len()) > 16 {
+        return Err(DesktopError::InvalidArgument(
+            "Total launch CLI arguments exceed maximum (16)".to_string(),
+        ));
+    }
+    let cleaned = validate_cli_args(extra_args)?;
+    for arg in &cleaned {
+        if let Some(rest) = arg.strip_prefix("--") {
+            let valid_long = match rest.split_once('=') {
+                Some((flag, val)) => is_safe_flag_name(flag) && is_safe_value_token(val),
+                None => is_safe_flag_name(rest),
+            };
+            if !valid_long {
+                return Err(DesktopError::InvalidArgument(format!(
+                    "Disallowed launch flag '{arg}'"
+                )));
+            }
+        } else if arg.starts_with('-') {
+            return Err(DesktopError::InvalidArgument(format!(
+                "Short flags are forbidden in launch extraArgs: '{arg}'"
+            )));
+        } else if !is_safe_value_token(arg) {
+            return Err(DesktopError::InvalidArgument(format!(
+                "Disallowed value in launch extraArgs: '{arg}'"
+            )));
+        }
+    }
+    Ok(cleaned)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -111,7 +231,8 @@ pub async fn launch_native_game(
     intervals: TelemetryIntervals,
 ) -> Result<ActiveSessionInfo, DesktopError> {
     let slug = options.slug.trim().to_string();
-    let extra_args = validate_cli_args(&options.extra_args)?;
+    let slug_lock = state.slug_lock(&slug).await;
+    let _slug_guard = slug_lock.lock().await;
 
     {
         let running = state.running_games.lock().await;
@@ -129,26 +250,38 @@ pub async fn launch_native_game(
         )
     };
 
-    // Mandatory integrity & entrypoint SHA-256 re-verification on EVERY launch
+    let initial_receipt = read_install_receipt(&install_root, &slug)?;
+    let receipt_args = validate_cli_args(&initial_receipt.args)?;
+    let extra_args = validate_launch_extra_args(&options.extra_args, receipt_args.len())?;
+
+    // Resolve and validate Python 3 binary BEFORE final integrity verification & spawn
+    let resolved_python_bin = if initial_receipt.runtime == NativeRuntime::Python {
+        Some(resolve_python_command().await?)
+    } else {
+        None
+    };
+
+    // Mandatory full-manifest integrity & entrypoint verification immediately before spawn()
     let (receipt, canonical_dir, canonical_entry) =
         verify_installed_game_integrity(&install_root, &slug)?;
     let _ = validate_entrypoint_for_runtime(&receipt.entrypoint, receipt.runtime)?;
-    let receipt_args = validate_cli_args(&receipt.args)?;
+    let final_receipt_args = validate_cli_args(&receipt.args)?;
+    let final_extra_args = validate_launch_extra_args(&extra_args, final_receipt_args.len())?;
 
     let clean_dir = strip_windows_verbatim_prefix(&canonical_dir);
     let clean_entry = strip_windows_verbatim_prefix(&canonical_entry);
 
-    let mut merged_args = receipt_args;
-    merged_args.extend(extra_args);
+    let mut merged_args = final_receipt_args;
+    merged_args.extend(final_extra_args);
 
     let mut cmd = match receipt.runtime {
         NativeRuntime::Python => {
-            let (py_bin, py_prefix) = resolve_python_command().await?;
+            let py_bin = resolved_python_bin.ok_or_else(|| {
+                DesktopError::ProcessError("Resolved Python binary missing".to_string())
+            })?;
             let mut c = Command::new(py_bin);
-            for arg in py_prefix {
-                c.arg(arg);
-            }
             c.arg("-I");
+            c.arg("-B");
             c.arg(&clean_entry);
             c.args(&merged_args);
             c
@@ -263,7 +396,9 @@ pub async fn stop_native_game(state: &DesktopState, slug: &str) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::installer::{extract_zip_safe, sha256_file_hex};
+    use crate::installer::{
+        extract_zip_safe, sha256_file_hex, write_authenticated_install_receipt,
+    };
     use crate::state::{ArchiveType, DesktopConfig, InstallReceipt};
     use crate::telemetry::NoopTelemetrySink;
     use std::fs;
@@ -304,11 +439,8 @@ mod tests {
             args: vec![],
             installed_at: now_iso8601(),
         };
-        fs::write(
-            game_dir.join("install_receipt.json"),
-            serde_json::to_vec_pretty(&receipt).expect("serialize receipt"),
-        )
-        .expect("write receipt");
+        write_authenticated_install_receipt(install_root, &receipt, &game_dir)
+            .expect("write authenticated receipt");
         receipt
     }
 
@@ -442,5 +574,59 @@ mod tests {
         .await
         .expect_err("tampered entrypoint must be rejected");
         assert_eq!(err.code(), "CHECKSUM_MISMATCH");
+    }
+
+    #[tokio::test]
+    async fn blocks_dangerous_extra_args_and_resolves_absolute_python3() {
+        for bad_args in [
+            vec!["--script".to_string(), "evil.gd".to_string()],
+            vec!["--script=evil.gd".to_string()],
+            vec!["--main-pack".to_string(), "evil.pck".to_string()],
+            vec!["--path".to_string(), "/tmp".to_string()],
+            vec!["-c".to_string(), "import os".to_string()],
+            vec!["-m".to_string(), "http.server".to_string()],
+            vec!["-e".to_string(), "process.exit(1)".to_string()],
+            vec!["--eval".to_string(), "1+1".to_string()],
+            vec!["--exec".to_string(), "cmd".to_string()],
+            vec!["--unknown_snake".to_string()],
+        ] {
+            assert_eq!(
+                validate_launch_extra_args(&bad_args, 0)
+                    .expect_err(&format!("must reject {:?}", bad_args))
+                    .code(),
+                "INVALID_ARGUMENT"
+            );
+        }
+
+        // Combined receipt_args + extra_args > 16 must fail
+        let sixteen_ok: Vec<String> = (0..16).map(|i| format!("arg{i}")).collect();
+        assert!(validate_launch_extra_args(&sixteen_ok, 0).is_ok());
+        assert_eq!(
+            validate_launch_extra_args(&sixteen_ok, 1)
+                .expect_err("total args > 16 must fail")
+                .code(),
+            "INVALID_ARGUMENT"
+        );
+
+        // Safe game flags allowed
+        assert!(validate_launch_extra_args(
+            &[
+                "--play-seconds".to_string(),
+                "3".to_string(),
+                "--headless-check".to_string()
+            ],
+            0
+        )
+        .is_ok());
+
+        // Python resolver returns an absolute path to Python 3.x
+        let py_path = resolve_python_command()
+            .await
+            .expect("python3 must resolve on host");
+        assert!(
+            py_path.is_absolute(),
+            "Resolved python path must be absolute: {}",
+            py_path.display()
+        );
     }
 }

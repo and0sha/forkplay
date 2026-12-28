@@ -1,6 +1,6 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { eq, ilike, or } from "drizzle-orm";
+import { eq, ilike, or, sql } from "drizzle-orm";
 import {
   ApiErrorCode,
   DevLoginRequestSchema,
@@ -11,6 +11,7 @@ import { env } from "../config/env.js";
 import { db, users } from "../db/index.js";
 import {
   clearSessionCookie,
+  createDesktopToken,
   createSessionToken,
   issueSiweNonce,
   optionalAuth,
@@ -71,7 +72,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to upsert SIWE user");
     }
 
-    const token = createSessionToken(user.id);
+    const token = createSessionToken(user.id, user.tokenVersion);
     setSessionCookie(reply, token);
     reply.clearCookie(SIWE_NONCE_COOKIE_NAME, { path: "/", sameSite: "lax" });
 
@@ -200,7 +201,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to upsert GitHub user");
     }
 
-    const token = createSessionToken(user.id);
+    const token = createSessionToken(user.id, user.tokenVersion);
     setSessionCookie(reply, token);
     reply.clearCookie(GITHUB_OAUTH_STATE_COOKIE, { path: "/", sameSite: "lax" });
     return reply.redirect(env.WEB_PUBLIC_URL);
@@ -248,7 +249,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Requested dev user not found");
     }
 
-    const token = createSessionToken(user.id);
+    const token = createSessionToken(user.id, user.tokenVersion);
     setSessionCookie(reply, token);
 
     return {
@@ -303,22 +304,39 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
   app.post("/api/auth/desktop-token", async (request) => {
     const user = await requireAuth(request);
-    const ttlSeconds = 24 * 60 * 60;
-    const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
-    const encoded = Buffer.from(
-      JSON.stringify({ sub: user.id, scope: "desktop", exp }),
-      "utf8",
-    ).toString("base64url");
-    const sig = createHmac("sha256", env.SESSION_SECRET).update(encoded).digest("base64url");
+    const { token, expiresAt } = createDesktopToken(user.id, user.tokenVersion);
     return {
-      token: `${encoded}.${sig}`,
-      expiresAt: new Date(exp * 1000).toISOString(),
+      token,
+      expiresAt,
       user: toUserSummary(user),
     };
   });
 
-  app.post("/api/auth/logout", async (_request, reply) => {
+  app.post("/api/auth/logout", async (request, reply) => {
+    const caller = await optionalAuth(request);
+    if (caller) {
+      await db
+        .update(users)
+        .set({
+          tokenVersion: sql`${users.tokenVersion} + 1`,
+          updatedAt: new Date(),
+        })
+        .where(eq(users.id, caller.id));
+    }
     clearSessionCookie(reply);
     return { ok: true };
+  });
+
+  app.post("/api/auth/revoke-all", async (request, reply) => {
+    const user = await requireAuth(request);
+    await db
+      .update(users)
+      .set({
+        tokenVersion: sql`${users.tokenVersion} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, user.id));
+    clearSessionCookie(reply);
+    return { ok: true, revoked: true };
   });
 }

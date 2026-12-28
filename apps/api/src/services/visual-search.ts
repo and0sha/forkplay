@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, realpath } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { asc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or } from "drizzle-orm";
 import {
   ApiErrorCode,
   type DiscoveryProjectCard,
@@ -36,12 +36,17 @@ import {
   embedImageGemini,
   embedImageNeural,
   l2NormalizeVector,
+  resolveGeminiApiKey,
   validateSvgSafety,
 } from "./neural-embeddings.js";
 import { getStorageAdapter, normalizeStorageKey } from "./storage/adapter.js";
 
-const MAX_REMOTE_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_VISUAL_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_REMOTE_IMAGE_BYTES = MAX_VISUAL_IMAGE_BYTES;
 const MAX_DATA_URL_BYTES = 4 * 1024 * 1024;
+const BACKFILL_COOLDOWN_MS = 10 * 60 * 1000;
+const MAX_BACKFILL_COOLDOWN_ENTRIES = 500;
+const failedBackfillCooldown = new Map<string, number>();
 
 let cachedPgvectorSupport: Promise<boolean> | null = null;
 
@@ -149,18 +154,34 @@ export async function resolveImageBytes(input: {
 
   const trimmedUrl = input.imageUrl.trim();
 
-  // 1. Platform uploaded file (/api/uploads/files/<key>) -> direct StorageAdapter read
+  // 1. Platform uploaded file (/api/uploads/files/<key>) -> fail-closed & bounded read
   if (trimmedUrl.startsWith("/api/uploads/files/")) {
     const rawKey = trimmedUrl.slice("/api/uploads/files/".length);
     const safeKey = normalizeStorageKey(rawKey);
     const [assetRow] = await db
-      .select({ scanStatus: uploadedAssets.scanStatus, mimeType: uploadedAssets.mimeType })
+      .select({
+        scanStatus: uploadedAssets.scanStatus,
+        mimeType: uploadedAssets.mimeType,
+        sizeBytes: uploadedAssets.sizeBytes,
+      })
       .from(uploadedAssets)
       .where(eq(uploadedAssets.storageKey, safeKey))
       .limit(1);
 
-    if (assetRow && assetRow.scanStatus !== "CLEAN") {
-      throw new AppError(403, ApiErrorCode.UNSAFE_LINK, "Blocked upload cannot be searched");
+    if (!assetRow || assetRow.scanStatus !== "CLEAN") {
+      throw new AppError(
+        403,
+        ApiErrorCode.UNSAFE_LINK,
+        "Unscanned, missing, or blocked upload cannot be searched",
+      );
+    }
+
+    if (assetRow.sizeBytes <= 0 || assetRow.sizeBytes > MAX_VISUAL_IMAGE_BYTES) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Uploaded image exceeds 10 MB size limit",
+      );
     }
 
     const storage = getStorageAdapter();
@@ -168,13 +189,20 @@ export async function resolveImageBytes(input: {
     if (!obj) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Uploaded image not found");
     }
+    if (obj.buffer.length === 0 || obj.buffer.length > MAX_VISUAL_IMAGE_BYTES) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Uploaded image exceeds 10 MB size limit",
+      );
+    }
     return {
       bytes: obj.buffer,
-      mimeType: assetRow?.mimeType || obj.contentType,
+      mimeType: assetRow.mimeType || obj.contentType,
     };
   }
 
-  // 2. Local static /covers/* or /media/* asset -> canonical containment check in apps/web/public
+  // 2. Local static /covers/* or /media/* asset -> canonical containment & 10 MB cap check
   if (trimmedUrl.startsWith("/covers/") || trimmedUrl.startsWith("/media/")) {
     if (trimmedUrl.includes("..") || trimmedUrl.includes("\\") || trimmedUrl.includes("\0")) {
       throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Invalid local media path");
@@ -194,7 +222,22 @@ export async function resolveImageBytes(input: {
       if (!canonicalFile.startsWith(prefix)) {
         throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Path traversal rejected");
       }
+      const fileStat = await stat(canonicalFile);
+      if (fileStat.size <= 0 || fileStat.size > MAX_VISUAL_IMAGE_BYTES) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Local media image exceeds 10 MB size limit",
+        );
+      }
       const bytes = await readFile(canonicalFile);
+      if (bytes.length === 0 || bytes.length > MAX_VISUAL_IMAGE_BYTES) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Local media image exceeds 10 MB size limit",
+        );
+      }
       return {
         bytes,
         mimeType: inferMimeFromFilename(canonicalFile),
@@ -747,24 +790,6 @@ export async function visualSearchProjects(params: {
     };
   }
 
-  // Lazily index PUBLIC projects that are missing visual embeddings or stored in a different model/dim
-  for (const row of publicRows) {
-    const incompatible =
-      !row.visual ||
-      row.visual.embeddingModel !== queryEmb.model ||
-      row.visual.embeddingDim !== queryEmb.dim;
-    if (incompatible) {
-      try {
-        const created = await upsertProjectVisualEmbedding(db, row.project.id);
-        if (created) {
-          row.visual = created;
-        }
-      } catch {
-        // Non-fatal if project has no local image yet or fails decoding
-      }
-    }
-  }
-
   const publicIds = publicRows.map((r) => r.project.id);
   const mediaRows =
     publicIds.length > 0
@@ -909,4 +934,91 @@ export async function visualSearchProjects(params: {
     queryPalette: queryEmb.palette,
     results: scoredResults.slice(0, limit),
   };
+}
+
+function getExpectedVisualProviderKey(): string {
+  const configured = env.VISUAL_EMBEDDING_PROVIDER;
+  if (configured === "gemini" || configured === "gemini-vision") {
+    return "gemini";
+  }
+  return configured;
+}
+
+function recordBackfillFailureCooldown(projectId: string, now: number): void {
+  if (failedBackfillCooldown.size >= MAX_BACKFILL_COOLDOWN_ENTRIES) {
+    for (const [id, until] of failedBackfillCooldown.entries()) {
+      if (until <= now) {
+        failedBackfillCooldown.delete(id);
+      }
+    }
+    if (failedBackfillCooldown.size >= MAX_BACKFILL_COOLDOWN_ENTRIES) {
+      const oldestKey = failedBackfillCooldown.keys().next().value;
+      if (oldestKey !== undefined) {
+        failedBackfillCooldown.delete(oldestKey);
+      }
+    }
+  }
+  failedBackfillCooldown.set(projectId, now + BACKFILL_COOLDOWN_MS);
+}
+
+export async function runVisualEmbeddingBackfillBatch(limit = 50): Promise<{
+  processed: number;
+  indexed: number;
+  failed: number;
+}> {
+  const targetProvider = getExpectedVisualProviderKey();
+  if (targetProvider === "gemini" && !resolveGeminiApiKey()) {
+    return { processed: 0, indexed: 0, failed: 0 };
+  }
+  if (targetProvider === "openai-vision" && !env.EMBEDDING_API_KEY.trim()) {
+    return { processed: 0, indexed: 0, failed: 0 };
+  }
+
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+  const candidates = await db
+    .select({
+      projectId: projects.id,
+    })
+    .from(projects)
+    .leftJoin(projectVisualEmbeddings, eq(projects.id, projectVisualEmbeddings.projectId))
+    .where(
+      and(
+        eq(projects.discoveryStatus, "PUBLIC"),
+        or(
+          isNull(projectVisualEmbeddings.projectId),
+          ne(projectVisualEmbeddings.provider, targetProvider),
+        ),
+      ),
+    )
+    .orderBy(desc(projects.discoveryScore), desc(projects.updatedAt))
+    .limit(Math.max(safeLimit * 5, 200));
+
+  const now = Date.now();
+  let processed = 0;
+  let indexed = 0;
+  let failed = 0;
+
+  for (const cand of candidates) {
+    if (processed >= safeLimit) break;
+    const cooldownUntil = failedBackfillCooldown.get(cand.projectId);
+    if (cooldownUntil !== undefined && cooldownUntil > now) {
+      continue;
+    }
+
+    processed += 1;
+    try {
+      const updated = await upsertProjectVisualEmbedding(db, cand.projectId);
+      if (updated) {
+        indexed += 1;
+        failedBackfillCooldown.delete(cand.projectId);
+      } else {
+        recordBackfillFailureCooldown(cand.projectId, now);
+      }
+    } catch {
+      failed += 1;
+      recordBackfillFailureCooldown(cand.projectId, now);
+    }
+  }
+
+  return { processed, indexed, failed };
 }

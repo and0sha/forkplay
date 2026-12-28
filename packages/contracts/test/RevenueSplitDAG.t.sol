@@ -100,12 +100,24 @@ contract DAGHandler is Test {
         uint16 minUpstreamBps
     ) external {
         bytes32 parentId = projectIds[parentSeed % projectIds.length];
-        (, , , , uint16 parentMin, uint8 parentDepth, ) = dag.nodes(parentId);
+        (bytes32 rootId, uint16 parentMin, uint8 parentDepth) = dag.getEffectiveNode(parentId);
         if (parentDepth >= dag.MAX_DEPTH()) return;
+
+        (, , , , uint16 rootFloor, , ) = dag.nodes(rootId);
+        uint16 minRequired = parentMin;
+        if (parentDepth + 1 >= 2 && rootFloor > 0) {
+            uint16 rootPlusDirect = rootFloor + dag.MIN_DIRECT_PARENT_BPS();
+            if (rootPlusDirect > dag.MAX_UPSTREAM_BPS()) {
+                rootPlusDirect = dag.MAX_UPSTREAM_BPS();
+            }
+            if (rootPlusDirect > minRequired) {
+                minRequired = rootPlusDirect;
+            }
+        }
 
         address payout = address(uint160(bound(payoutSeed, 100, 110)));
         uint16 maxUp = dag.MAX_UPSTREAM_BPS();
-        uint16 clampedUpstream = uint16(bound(upstreamBps, parentMin, maxUp));
+        uint16 clampedUpstream = uint16(bound(upstreamBps, minRequired, maxUp));
         uint16 clampedMin = uint16(bound(minUpstreamBps, parentMin, maxUp));
         bytes32 childId = keccak256(abi.encodePacked("child", projectIds.length, payout));
 
@@ -309,7 +321,7 @@ contract RevenueSplitDAGTest is Test {
         bytes32 idD = keccak256("fork-4");
         bytes32 idE = keccak256("fork-5");
         bytes32 idF = keccak256("fork-6");
-        dag.registerProject(idD, dave, ID_C, 1500, 1500);
+        dag.registerProject(idD, dave, ID_C, 1600, 1500);
         dag.registerProject(idE, eve, idD, 2500, 1500);
         dag.registerProject(idF, frank, idE, 3000, 1500);
         vm.stopPrank();
@@ -465,7 +477,8 @@ contract RevenueSplitDAGTest is Test {
         assertEq(splitsC[2].recipient, alice);
         assertEq(splitsC[2].bps, 1500);
 
-        (, bytes32 parentC, bytes32 rootC, , uint16 minUpC, uint8 depthC, ) = dag.nodes(ID_C);
+        (, bytes32 parentC, , , , , ) = dag.nodes(ID_C);
+        (bytes32 rootC, uint16 minUpC, uint8 depthC) = dag.getEffectiveNode(ID_C);
         assertEq(parentC, ID_B);
         assertEq(rootC, ID_A);
         assertEq(minUpC, 1500);
@@ -485,7 +498,13 @@ contract RevenueSplitDAGTest is Test {
         vm.startPrank(registrar);
         for (uint8 d = 1; d <= 7; ++d) {
             bytes32 nextId = keccak256(abi.encodePacked("deep-attach-", d));
-            dag.registerProject(nextId, address(uint160(0x3000 + d)), deepParent, 1500, 1500);
+            dag.registerProject(
+                nextId,
+                address(uint160(0x3000 + d)),
+                deepParent,
+                d == 1 ? uint16(1500) : uint16(1600),
+                1500
+            );
             deepParent = nextId;
         }
         bytes32 orphanRoot = keccak256("orphan-root");
@@ -678,7 +697,8 @@ contract RevenueSplitDAGTest is Test {
         uint256 amount
     ) public {
         uint8 d = uint8(bound(depth, 1, 8));
-        uint16 uBps = uint16(bound(upstreamBps, 1000, 5_000));
+        uint16 minUpForDepth = d >= 2 ? 1000 + dag.MIN_DIRECT_PARENT_BPS() : 1000;
+        uint16 uBps = uint16(bound(upstreamBps, minUpForDepth, 5_000));
         uint16 cBps = uint16(bound(curatorBps, 0, 200));
         uint256 payAmount = bound(amount, 1, 1_000_000e6);
 
@@ -715,6 +735,31 @@ contract RevenueSplitDAGTest is Test {
             totalClaimable += dag.claimable(splits[i].recipient, address(usdc));
         }
         assertEq(totalClaimable, payAmount);
+    }
+
+    function test_High14_2HopRootFloorPinningPreservesDirectParentShare() public {
+        vm.startPrank(registrar);
+        dag.registerProject(ID_A, alice, bytes32(0), 0, 1500);
+        dag.registerProject(ID_B, bob, ID_A, 2000, 1500);
+
+        // 2-hop fork attempting upstreamBps == rootFloor (1500) would zero out bob -> rejected
+        vm.expectRevert(
+            abi.encodeWithSelector(RevenueSplitDAG.InsufficientUpstreamBps.selector, 1500, 1600)
+        );
+        dag.registerProject(ID_C, charlie, ID_B, 1500, 1500);
+
+        // Registering at rootFloor + MIN_DIRECT_PARENT_BPS (1600) preserves bob >= 100 bps
+        dag.registerProject(ID_C, charlie, ID_B, 1600, 1500);
+        vm.stopPrank();
+
+        RevenueSplitDAG.SplitEntry[] memory splits = dag.getFlattenedSplits(ID_C);
+        assertEq(splits.length, 3);
+        assertEq(splits[0].recipient, charlie);
+        assertEq(splits[0].bps, 8400);
+        assertEq(splits[1].recipient, bob);
+        assertEq(splits[1].bps, 100);
+        assertEq(splits[2].recipient, alice);
+        assertEq(splits[2].bps, 1500);
     }
 }
 

@@ -1,6 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq, gt, ilike, inArray, isNotNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, ilike, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ApiErrorCode,
@@ -11,6 +11,7 @@ import {
   CreateProjectRequestSchema,
   CreateTierRequestSchema,
   DonateRequestSchema,
+  EthereumAddressSchema,
   formatBaseUnitsToUsdc,
   listingAndCurationStakeAbi,
   MAX_CURATOR_BPS,
@@ -49,12 +50,14 @@ import {
   splitConfigs,
   splitLedgerEntries,
   splitRecipients,
+  subscriptionPayments,
   subscriptions,
   users,
 } from "../db/index.js";
 import { optionalAuth, requireAuth, toUserSummary } from "../services/auth/session.js";
 import {
   contractAddresses,
+  readOnChainListingBond,
   recordIndexedEventTx,
   signProjectRegistration,
   verifyTxEvent,
@@ -886,7 +889,58 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(403, ApiErrorCode.FORBIDDEN, "Only the project creator can edit");
     }
 
+    if (project.discoveryStatus === "FROZEN" || project.discoveryStatus === "BANNED") {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        `Cannot edit project while discoveryStatus is ${project.discoveryStatus}`,
+      );
+    }
+
     const body = UpdateProjectRequestSchema.parse(request.body);
+
+    if (body.defaultMinUpstreamBps !== undefined) {
+      if (body.defaultMinUpstreamBps < project.defaultMinUpstreamBps) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `defaultMinUpstreamBps (${body.defaultMinUpstreamBps}) cannot be lowered below current value (${project.defaultMinUpstreamBps})`,
+        );
+      }
+
+      const [parentEdge] = await db
+        .select({ parentProjectId: forkEdges.parentProjectId })
+        .from(forkEdges)
+        .where(eq(forkEdges.childProjectId, project.id))
+        .limit(1);
+
+      if (parentEdge) {
+        const [parentProject] = await db
+          .select({ defaultMinUpstreamBps: projects.defaultMinUpstreamBps })
+          .from(projects)
+          .where(eq(projects.id, parentEdge.parentProjectId))
+          .limit(1);
+        if (parentProject && body.defaultMinUpstreamBps < parentProject.defaultMinUpstreamBps) {
+          throw new AppError(
+            400,
+            ApiErrorCode.VALIDATION_ERROR,
+            `defaultMinUpstreamBps (${body.defaultMinUpstreamBps}) cannot be lowered below parent minUpstreamBps (${parentProject.defaultMinUpstreamBps})`,
+          );
+        }
+      }
+    }
+
+    const effectiveMinBps = body.defaultMinUpstreamBps ?? project.defaultMinUpstreamBps;
+    if (
+      body.forkplayJson?.minUpstreamBps !== undefined &&
+      body.forkplayJson.minUpstreamBps < effectiveMinBps
+    ) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `forkplayJson.minUpstreamBps (${body.forkplayJson.minUpstreamBps}) cannot be below ${effectiveMinBps}`,
+      );
+    }
     const maybeRepoFields = body as { githubOwner?: string; githubRepo?: string };
     const repoChanged =
       (maybeRepoFields.githubOwner !== undefined &&
@@ -1015,7 +1069,27 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
+    if (project.onChainProjectId) {
+      const liveBond = await readOnChainListingBond(project.onChainProjectId as `0x${string}`);
+      if (!liveBond.active) {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          `On-chain listing bond is not active (active=${liveBond.active}, slashed=${liveBond.slashed})`,
+        );
+      }
+    }
+
     const updated = await db.transaction(async (tx) => {
+      const [lockedProj] = await tx
+        .select()
+        .from(projects)
+        .where(eq(projects.id, project.id))
+        .for("update");
+      if (!lockedProj) {
+        throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${slug}" not found`);
+      }
+
       const dedup = await recordIndexedEventTx(tx, {
         chainId: env.CHAIN_ID,
         contractAddress: verified.contractAddress,
@@ -1026,30 +1100,16 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         payloadJson: verified.args,
       });
 
-      if (!dedup.inserted && project.listingBondStatus !== "BONDED") {
-        const [otherProject] = project.onChainProjectId
-          ? await tx
-              .select({ id: projects.id })
-              .from(projects)
-              .where(
-                and(
-                  eq(projects.onChainProjectId, project.onChainProjectId.toLowerCase()),
-                  ne(projects.id, project.id),
-                ),
-              )
-              .limit(1)
-          : [];
-        if (otherProject) {
-          throw new AppError(
-            409,
-            ApiErrorCode.CONFLICT,
-            `Transaction ${body.txHash} has already been processed`,
-          );
-        }
+      if (!dedup.inserted && lockedProj.listingBondStatus !== "BONDED") {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          `Transaction ${body.txHash} has already been processed`,
+        );
       }
 
-      if (project.listingBondStatus === "BONDED") {
-        return project;
+      if (lockedProj.listingBondStatus === "BONDED") {
+        return lockedProj;
       }
 
       const [row] = await tx
@@ -1167,7 +1227,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           abi: listingAndCurationStakeAbi,
           expectedEventName: "ListingBondPosted",
         });
-      } catch {
+      } catch (err) {
+        if (err instanceof AppError && err.code === "CHAIN_TX_PENDING") {
+          throw err;
+        }
         bondEvt = null;
       }
 
@@ -1185,7 +1248,27 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           );
         }
 
+        if (project.onChainProjectId) {
+          const liveBond = await readOnChainListingBond(project.onChainProjectId as `0x${string}`);
+          if (!liveBond.active) {
+            throw new AppError(
+              409,
+              ApiErrorCode.CONFLICT,
+              `On-chain listing bond is not active (active=${liveBond.active}, slashed=${liveBond.slashed})`,
+            );
+          }
+        }
+
         await db.transaction(async (tx) => {
+          const [lockedProj] = await tx
+            .select()
+            .from(projects)
+            .where(eq(projects.id, project.id))
+            .for("update");
+          if (!lockedProj) {
+            throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${slug}" not found`);
+          }
+
           const dedup = await recordIndexedEventTx(tx, {
             chainId: env.CHAIN_ID,
             contractAddress: bondEvt.contractAddress,
@@ -1195,28 +1278,14 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             blockNumber: bondEvt.blockNumber,
             payloadJson: bondEvt.args,
           });
-          if (!dedup.inserted && currentBondStatus !== "BONDED") {
-            const [otherProject] = project.onChainProjectId
-              ? await tx
-                  .select({ id: projects.id })
-                  .from(projects)
-                  .where(
-                    and(
-                      eq(projects.onChainProjectId, project.onChainProjectId.toLowerCase()),
-                      ne(projects.id, project.id),
-                    ),
-                  )
-                  .limit(1)
-              : [];
-            if (otherProject) {
-              throw new AppError(
-                409,
-                ApiErrorCode.CONFLICT,
-                `Transaction ${body.txHash} has already been processed`,
-              );
-            }
+          if (!dedup.inserted && lockedProj.listingBondStatus !== "BONDED") {
+            throw new AppError(
+              409,
+              ApiErrorCode.CONFLICT,
+              `Transaction ${body.txHash} has already been processed`,
+            );
           }
-          if (currentBondStatus !== "BONDED") {
+          if (lockedProj.listingBondStatus !== "BONDED") {
             await tx
               .update(projects)
               .set({ listingBondStatus: "BONDED", updatedAt: new Date() })
@@ -1258,17 +1327,12 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             payloadJson: regEvt.args,
           });
           if (!dedup.inserted) {
-            const [otherCfg] = await tx
-              .select({ id: splitConfigs.id })
+            const [existingCfg] = await tx
+              .select({ txHash: splitConfigs.txHash })
               .from(splitConfigs)
-              .where(
-                and(
-                  eq(splitConfigs.txHash, body.txHash!.toLowerCase()),
-                  ne(splitConfigs.projectId, project.id),
-                ),
-              )
+              .where(eq(splitConfigs.projectId, project.id))
               .limit(1);
-            if (otherCfg) {
+            if (!existingCfg || existingCfg.txHash?.toLowerCase() !== body.txHash!.toLowerCase()) {
               throw new AppError(
                 409,
                 ApiErrorCode.CONFLICT,
@@ -1811,11 +1875,23 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
 
         if (!dedup.inserted) {
           const txHashLower = body.txHash.toLowerCase();
-          const [existingSub] = await tx
+          const [existingPayment] = await tx
             .select()
-            .from(subscriptions)
-            .where(eq(subscriptions.txHash, txHashLower))
+            .from(subscriptionPayments)
+            .where(eq(subscriptionPayments.txHash, txHashLower))
             .limit(1);
+
+          const [existingSub] = existingPayment
+            ? await tx
+                .select()
+                .from(subscriptions)
+                .where(eq(subscriptions.id, existingPayment.subscriptionId))
+                .limit(1)
+            : await tx
+                .select()
+                .from(subscriptions)
+                .where(eq(subscriptions.txHash, txHashLower))
+                .limit(1);
 
           if (
             existingSub &&
@@ -1905,6 +1981,18 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       if (!subRow) {
         throw new AppError(500, ApiErrorCode.INTERNAL_ERROR, "Failed to persist subscription");
       }
+
+      await tx.insert(subscriptionPayments).values({
+        subscriptionId: subRow.id,
+        projectId: project.id,
+        tierId: tier.id,
+        subscriberId: user.id,
+        paymentRail: body.paymentRail,
+        amountUsdc,
+        curatorRefId: curator?.curatorUserId ?? null,
+        txHash: body.txHash?.toLowerCase() ?? null,
+        externalPaymentId: body.externalPaymentId ?? null,
+      });
 
       const activePatrons = await tx
         .select({ subscriberId: subscriptions.subscriberId })
@@ -2018,7 +2106,9 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const caller = await optionalAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
-    const body = DonateRequestSchema.parse(request.body);
+    const body = DonateRequestSchema.extend({
+      donorWallet: EthereumAddressSchema.optional(),
+    }).parse(request.body);
 
     const curator = await resolveCuratorForPayment(project.id, body.curatorRefId, caller);
     const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
@@ -2027,6 +2117,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     let verifiedOnChain: Awaited<ReturnType<typeof verifyTxEvent>> | null = null;
     const externalPaymentId: string | null = body.externalPaymentId ?? null;
     let amountUsdc = body.amountUsdc;
+    let resolvedDonorWallet: string | null = caller?.walletAddress?.toLowerCase() ?? null;
 
     if (body.paymentRail === "USDC_ONCHAIN") {
       if (!body.txHash) {
@@ -2056,11 +2147,19 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           "Donated txHash does not match this project's onChainProjectId",
         );
       }
-      if (caller?.walletAddress) {
-        const eventDonor =
-          typeof verifiedOnChain.args.donor === "string"
-            ? verifiedOnChain.args.donor.toLowerCase()
-            : null;
+
+      const eventDonor =
+        typeof verifiedOnChain.args.donor === "string"
+          ? verifiedOnChain.args.donor.toLowerCase()
+          : null;
+      if (caller) {
+        if (!caller.walletAddress) {
+          throw new AppError(
+            400,
+            ApiErrorCode.VALIDATION_ERROR,
+            "Authenticated account must have a linked walletAddress for USDC_ONCHAIN donations",
+          );
+        }
         if (!eventDonor || eventDonor !== caller.walletAddress.toLowerCase()) {
           throw new AppError(
             403,
@@ -2068,6 +2167,23 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             "Donated txHash donor does not match authenticated wallet address",
           );
         }
+        resolvedDonorWallet = caller.walletAddress.toLowerCase();
+      } else {
+        if (!body.donorWallet) {
+          throw new AppError(
+            401,
+            ApiErrorCode.UNAUTHORIZED,
+            "Authentication or donorWallet matching the on-chain donor is required for USDC_ONCHAIN donations",
+          );
+        }
+        if (!eventDonor || eventDonor !== body.donorWallet.toLowerCase()) {
+          throw new AppError(
+            403,
+            ApiErrorCode.CHAIN_TX_INVALID,
+            "Donated txHash donor does not match donorWallet",
+          );
+        }
+        resolvedDonorWallet = body.donorWallet.toLowerCase();
       }
       if (curator) {
         const eventCurator =
@@ -2147,12 +2263,11 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             .where(eq(donations.txHash, txHashLower))
             .limit(1);
 
-          const sameDonor =
-            !caller ||
-            (existingDon &&
-              (existingDon.donorId === caller.id ||
-                (caller.walletAddress &&
-                  existingDon.donorWallet === caller.walletAddress.toLowerCase())));
+          const sameDonor = Boolean(
+            existingDon &&
+            ((caller && existingDon.donorId === caller.id) ||
+              (resolvedDonorWallet && existingDon.donorWallet === resolvedDonorWallet)),
+          );
 
           if (existingDon && existingDon.projectId === project.id && sameDonor) {
             const ledger = await tx
@@ -2184,7 +2299,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         .values({
           projectId: project.id,
           donorId: caller?.id ?? null,
-          donorWallet: caller?.walletAddress ?? null,
+          donorWallet: resolvedDonorWallet,
           paymentRail: body.paymentRail,
           amountUsdc,
           fiatCurrency: body.paymentRail === "FIAT_ADAPTER" ? "USD" : null,

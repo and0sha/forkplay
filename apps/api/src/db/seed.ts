@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { createWalletClient, http, keccak256, toBytes, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
@@ -34,6 +34,7 @@ import {
   forkEdges,
   leaderboardEntries,
   notifications,
+  onChainCursors,
   playtimeSessions,
   projectAchievements,
   projectDevlogs,
@@ -477,8 +478,21 @@ async function upsertCreatorProfile(
 }
 
 export async function runSeed(options: { withBlockchain?: boolean } = {}): Promise<void> {
-  const rpcCheck = options.withBlockchain !== false ? await isRpcAvailable() : { ok: false };
+  const rpcCheck: { ok: boolean; blockNumber?: number; error?: string } =
+    options.withBlockchain !== false ? await isRpcAvailable() : { ok: false };
   const useChain = rpcCheck.ok;
+
+  if (useChain && env.CHAIN_ID === 31337 && typeof rpcCheck.blockNumber === "number") {
+    const cursorId = `forkplay-indexer-${env.CHAIN_ID}`;
+    await db
+      .delete(onChainCursors)
+      .where(
+        and(
+          eq(onChainCursors.id, cursorId),
+          gt(onChainCursors.lastProcessedBlock, rpcCheck.blockNumber),
+        ),
+      );
+  }
 
   // 1. Users & CreatorProfiles (based on the 4 X Opus 5.6 showcase creators)
   const modUser = await upsertSeedUser({

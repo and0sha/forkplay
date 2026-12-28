@@ -59,7 +59,10 @@ function assertCleanTracker(tracker: PageErrorTracker, context: string): void {
   ).toEqual([]);
 }
 
-function connectWs(url: string): Promise<{
+function connectWs(
+  url: string,
+  token?: string,
+): Promise<{
   ws: WebSocket;
   nextMessage: (
     predicate?: (msg: Record<string, unknown>) => boolean,
@@ -81,6 +84,9 @@ function connectWs(url: string): Promise<{
 
     ws.addEventListener("open", () => {
       clearTimeout(timer);
+      if (token) {
+        ws.send(JSON.stringify({ type: "AUTH", token }));
+      }
       resolve({
         ws,
         nextMessage(predicate) {
@@ -464,11 +470,11 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
       const { peerId: guestPeerId, joinToken: guestJoinToken } = joinRes.data;
       expect(guestPeerId).not.toBe(hostPeerId);
 
-      hostWs = await connectWs(`${wsUrl}?token=${encodeURIComponent(hostJoinToken)}`);
+      hostWs = await connectWs(wsUrl, hostJoinToken);
       const hostInit = await hostWs.nextMessage((m) => m.type === "ROOM_STATE");
       expect(hostInit.peerId).toBe(hostPeerId);
 
-      guestWs = await connectWs(`${wsUrl}?token=${encodeURIComponent(guestJoinToken)}`);
+      guestWs = await connectWs(wsUrl, guestJoinToken);
       const guestInit = await guestWs.nextMessage((m) => m.type === "ROOM_STATE");
       expect(guestInit.peerId).toBe(guestPeerId);
 

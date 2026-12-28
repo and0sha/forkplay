@@ -42,6 +42,7 @@ contract Deploy is Script {
         splitDag.setArbitrationTimelock(48 hours);
 
         stakeContract.setProtocolTreasury(protocolTreasury);
+        stakeContract.setSplitDag(address(splitDag));
         if (lockerAddress != address(0)) {
             stakeContract.setAuthorizedLocker(lockerAddress, true);
         }

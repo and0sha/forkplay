@@ -38,8 +38,9 @@ export interface NeuralWorkerHealthInfo {
   visionDim: number;
 }
 
-const STARTUP_TIMEOUT_MS = 60_000;
-const REQUEST_TIMEOUT_MS = 20_000;
+export const STARTUP_TIMEOUT_MS = 150_000;
+export const REQUEST_TIMEOUT_MS = 20_000;
+export const MAX_QUEUE_DEPTH = 16;
 const MAX_RESTARTS = 3;
 const MAX_SVG_BYTES = 6 * 1024 * 1024;
 const GEMINI_OUTPUT_DIM = 768;
@@ -235,21 +236,58 @@ export function buildNeuralWorkerEnv(
 }
 
 interface PendingRpc {
+  proc: ChildProcessWithoutNullStreams;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
 }
 
-class NeuralWorkerClient {
+export interface NeuralWorkerClientOptions {
+  scriptPath?: string;
+  pythonBin?: string;
+  startupTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  maxQueueDepth?: number;
+  maxRestarts?: number;
+}
+
+export class NeuralWorkerClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private startPromise: Promise<NeuralWorkerHealthInfo> | null = null;
   private pending = new Map<string, PendingRpc>();
   private requestQueue: Promise<unknown> = Promise.resolve();
+  private queuedCount = 0;
   private nextId = 1;
   private restartCount = 0;
   private shuttingDown = false;
   private cachedHealth: NeuralWorkerHealthInfo | null = null;
+  private lastReadyAt = 0;
   private stderrTail: string[] = [];
+  private activeRl: ReturnType<typeof createInterface> | null = null;
+
+  private readonly customScriptPath?: string;
+  private readonly customPythonBin?: string;
+  private readonly startupTimeoutMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly maxQueueDepth: number;
+  private readonly maxRestarts: number;
+
+  constructor(options: NeuralWorkerClientOptions = {}) {
+    this.customScriptPath = options.scriptPath;
+    this.customPythonBin = options.pythonBin;
+    this.startupTimeoutMs = options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    this.maxQueueDepth = options.maxQueueDepth ?? MAX_QUEUE_DEPTH;
+    this.maxRestarts = options.maxRestarts ?? MAX_RESTARTS;
+  }
+
+  getQueueDepth(): number {
+    return this.queuedCount;
+  }
+
+  getWorkerPid(): number | null {
+    return this.proc && !this.proc.killed ? (this.proc.pid ?? null) : null;
+  }
 
   private async ensureStarted(): Promise<NeuralWorkerHealthInfo> {
     if (this.proc && this.cachedHealth && !this.proc.killed) {
@@ -259,17 +297,17 @@ class NeuralWorkerClient {
       return this.startPromise;
     }
 
-    if (this.restartCount > MAX_RESTARTS) {
+    if (this.restartCount > this.maxRestarts) {
       throw new AppError(
         503,
         ApiErrorCode.INTERNAL_ERROR,
-        `Neural worker exceeded maximum restart attempts (${MAX_RESTARTS})`,
+        `Neural worker exceeded maximum restart attempts (${this.maxRestarts})`,
       );
     }
 
     this.shuttingDown = false;
-    const scriptPath = resolveWorkerScriptPath();
-    const pythonBin = env.NEURAL_PYTHON_BIN.trim() || "python";
+    const scriptPath = this.customScriptPath ?? resolveWorkerScriptPath();
+    const pythonBin = this.customPythonBin ?? (env.NEURAL_PYTHON_BIN.trim() || "python");
 
     this.startPromise = new Promise<NeuralWorkerHealthInfo>((resolve, reject) => {
       const child = spawn(pythonBin, [scriptPath], {
@@ -281,24 +319,35 @@ class NeuralWorkerClient {
       this.stderrTail = [];
 
       let settledReady = false;
+      let countedExit = false;
+      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      this.activeRl = rl;
+
       const startupTimer = setTimeout(() => {
         if (!settledReady) {
           settledReady = true;
           try {
-            child.kill();
+            rl.close();
           } catch {
             // ignore
           }
-          this.cleanupProcess();
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          if (this.proc === child) {
+            this.cleanupProcess();
+          }
           reject(
             new AppError(
               503,
               ApiErrorCode.INTERNAL_ERROR,
-              `Neural worker startup timed out after ${STARTUP_TIMEOUT_MS}ms`,
+              `Neural worker startup timed out after ${this.startupTimeoutMs}ms`,
             ),
           );
         }
-      }, STARTUP_TIMEOUT_MS);
+      }, this.startupTimeoutMs);
 
       child.stderr.on("data", (chunk: Buffer) => {
         const lines = chunk.toString("utf8").split(/\r?\n/).filter(Boolean);
@@ -308,7 +357,6 @@ class NeuralWorkerClient {
         }
       });
 
-      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
       rl.on("line", (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -330,10 +378,13 @@ class NeuralWorkerClient {
             settledReady = true;
             if (msg.ok && msg.result) {
               this.cachedHealth = msg.result as NeuralWorkerHealthInfo;
+              this.lastReadyAt = Date.now();
               this.restartCount = 0;
               resolve(this.cachedHealth);
             } else {
-              this.cleanupProcess();
+              if (this.proc === child) {
+                this.cleanupProcess();
+              }
               reject(
                 new AppError(
                   503,
@@ -348,7 +399,7 @@ class NeuralWorkerClient {
 
         const reqId = msg.id ? String(msg.id) : "";
         const pendingReq = this.pending.get(reqId);
-        if (!pendingReq) return;
+        if (!pendingReq || pendingReq.proc !== child) return;
         this.pending.delete(reqId);
         clearTimeout(pendingReq.timer);
 
@@ -370,7 +421,9 @@ class NeuralWorkerClient {
         clearTimeout(startupTimer);
         if (!settledReady) {
           settledReady = true;
-          this.cleanupProcess();
+          if (this.proc === child) {
+            this.cleanupProcess();
+          }
           reject(
             new AppError(
               503,
@@ -383,23 +436,34 @@ class NeuralWorkerClient {
 
       child.on("exit", (code, signal) => {
         clearTimeout(startupTimer);
+        try {
+          rl.close();
+        } catch {
+          // ignore
+        }
         const tail = this.stderrTail.slice(-20).join(" | ");
         const exitMsg = `Neural worker exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`;
-        if (!this.shuttingDown) {
+        if (!this.shuttingDown && !countedExit) {
+          countedExit = true;
           this.restartCount += 1;
         }
         if (!settledReady) {
           settledReady = true;
-          this.cleanupProcess();
+          if (this.proc === child) {
+            this.cleanupProcess();
+          }
           reject(new AppError(503, ApiErrorCode.INTERNAL_ERROR, exitMsg));
           return;
         }
         for (const [id, item] of this.pending.entries()) {
+          if (item.proc !== child) continue;
           clearTimeout(item.timer);
           item.reject(new AppError(503, ApiErrorCode.INTERNAL_ERROR, exitMsg));
           this.pending.delete(id);
         }
-        this.cleanupProcess();
+        if (this.proc === child) {
+          this.cleanupProcess();
+        }
       });
     });
 
@@ -411,32 +475,94 @@ class NeuralWorkerClient {
   }
 
   private cleanupProcess(): void {
+    if (this.activeRl) {
+      try {
+        this.activeRl.close();
+      } catch {
+        // ignore
+      }
+      this.activeRl = null;
+    }
     this.proc = null;
     this.cachedHealth = null;
   }
 
+  private killAndRespawn(targetProc: ChildProcessWithoutNullStreams, reason: string): void {
+    for (const [id, item] of this.pending.entries()) {
+      if (item.proc !== targetProc) continue;
+      clearTimeout(item.timer);
+      item.reject(new AppError(503, ApiErrorCode.INTERNAL_ERROR, reason));
+      this.pending.delete(id);
+    }
+
+    if (this.proc === targetProc) {
+      this.cleanupProcess();
+    }
+
+    try {
+      targetProc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+
+    if (!this.shuttingDown && this.restartCount < this.maxRestarts) {
+      void this.ensureStarted().catch(() => undefined);
+    }
+  }
+
   async call<T>(method: string, params: Record<string, unknown>): Promise<T> {
+    if (this.queuedCount >= this.maxQueueDepth) {
+      throw new AppError(
+        503,
+        ApiErrorCode.INTERNAL_ERROR,
+        `Neural worker queue depth limit (${this.maxQueueDepth}) exceeded; try again shortly`,
+      );
+    }
+
+    this.queuedCount += 1;
+    const enqueuedAt = Date.now();
+    const wasWarmAtEnqueue = Boolean(this.proc && this.cachedHealth && !this.proc.killed);
+
     const task = this.requestQueue.then(async () => {
+      if (this.shuttingDown) {
+        throw new AppError(503, ApiErrorCode.INTERNAL_ERROR, "Neural worker shutting down");
+      }
+
       await this.ensureStarted();
       const proc = this.proc;
-      if (!proc || !proc.stdin.writable) {
+      if (!proc || proc.killed || !proc.stdin.writable) {
         throw new AppError(503, ApiErrorCode.INTERNAL_ERROR, "Neural worker stdin is unavailable");
+      }
+
+      const effectiveStartAt = wasWarmAtEnqueue
+        ? enqueuedAt
+        : Math.max(enqueuedAt, this.lastReadyAt);
+      const deadlineAt = effectiveStartAt + this.requestTimeoutMs;
+      const remainingMs = deadlineAt - Date.now();
+
+      if (remainingMs <= 0) {
+        throw new AppError(
+          504,
+          ApiErrorCode.INTERNAL_ERROR,
+          `Neural worker request "${method}" exceeded wall-clock deadline (${this.requestTimeoutMs}ms) in queue`,
+        );
       }
 
       const id = String(this.nextId++);
       return await new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
           this.pending.delete(id);
-          reject(
-            new AppError(
-              504,
-              ApiErrorCode.INTERNAL_ERROR,
-              `Neural worker request "${method}" timed out after ${REQUEST_TIMEOUT_MS}ms`,
-            ),
+          const timeoutErr = new AppError(
+            504,
+            ApiErrorCode.INTERNAL_ERROR,
+            `Neural worker request "${method}" timed out after ${this.requestTimeoutMs}ms`,
           );
-        }, REQUEST_TIMEOUT_MS);
+          reject(timeoutErr);
+          this.killAndRespawn(proc, `Neural worker killed after "${method}" timeout`);
+        }, remainingMs);
 
         this.pending.set(id, {
+          proc,
           resolve: (val) => resolve(val as T),
           reject,
           timer,
@@ -459,7 +585,11 @@ class NeuralWorkerClient {
     });
 
     this.requestQueue = task.catch(() => undefined);
-    return task;
+    try {
+      return await task;
+    } finally {
+      this.queuedCount = Math.max(0, this.queuedCount - 1);
+    }
   }
 
   getCachedHealth(): NeuralWorkerHealthInfo | null {
@@ -473,6 +603,7 @@ class NeuralWorkerClient {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     const proc = this.proc;
+    const pendingStart = this.startPromise;
     for (const [id, item] of this.pending.entries()) {
       clearTimeout(item.timer);
       item.reject(new AppError(503, ApiErrorCode.INTERNAL_ERROR, "Neural worker shutting down"));
@@ -491,19 +622,26 @@ class NeuralWorkerClient {
         // ignore
       }
       await new Promise<void>((resolve) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) {
+          resolve();
+          return;
+        }
         const killTimer = setTimeout(() => {
           try {
-            proc.kill();
+            proc.kill("SIGKILL");
           } catch {
             // ignore
           }
           resolve();
-        }, 1000);
+        }, 500);
         proc.once("exit", () => {
           clearTimeout(killTimer);
           resolve();
         });
       });
+    }
+    if (pendingStart) {
+      await pendingStart.catch(() => undefined);
     }
     this.cleanupProcess();
     this.restartCount = 0;

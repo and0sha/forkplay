@@ -1,9 +1,14 @@
 use futures_util::StreamExt;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use url::{Host, Url};
 use uuid::Uuid;
@@ -11,8 +16,44 @@ use uuid::Uuid;
 use crate::error::DesktopError;
 use crate::state::{now_iso8601, ArchiveType, InstallReceipt, InstalledGameSummary, NativeRuntime};
 
-const FORBIDDEN_SCRIPT_EXTENSIONS: &[&str] =
-    &[".bat", ".cmd", ".ps1", ".vbs", ".sh", ".js", ".hta"];
+pub const MAX_NATIVE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_ZIP_ENTRIES: usize = 2_000;
+pub const MAX_SINGLE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_COMPRESSION_RATIO: u64 = 100;
+pub const MAX_PATH_DEPTH: usize = 16;
+
+const ALLOWED_PYTHON_EXTENSIONS: &[&str] = &["py"];
+const ALLOWED_NATIVE_BIN_EXTENSIONS: &[&str] = &["exe", "bin", "x86_64", "arm64"];
+const ALLOWED_GODOT_EXTENSIONS: &[&str] = &["exe", "x86_64", "arm64", "bin"];
+
+const FORBIDDEN_RUNTIME_LONG_FLAGS: &[&str] = &[
+    "--script",
+    "--main-pack",
+    "--path",
+    "--eval",
+    "--exec",
+    "--command",
+    "--cmd",
+    "--editor",
+    "--import",
+    "--require",
+    "--loader",
+    "--export-pack",
+    "--export-release",
+    "--export-debug",
+    "--remote-debug",
+    "--lsp-port",
+    "--dap-port",
+    "--inspect",
+    "--inspect-brk",
+    "--check-hash-based-pycs",
+    "--preload",
+    "--print",
+];
+
+const FORBIDDEN_RUNTIME_SHORT_PREFIXES: &[&str] =
+    &["-c", "-m", "-e", "-s", "-w", "-x", "-r", "-p", "-i"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -85,15 +126,49 @@ pub fn validate_sha256_hex(raw: &str) -> Result<[u8; 32], DesktopError> {
     Ok(arr)
 }
 
+pub fn is_windows_reserved_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn validate_safe_relative_path(raw: &str) -> Result<PathBuf, DesktopError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 256
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-        || trimmed.contains(':')
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.contains(':')
+        || raw.chars().any(|c| c.is_control())
     {
         return Err(DesktopError::ZipSlip(format!(
             "Unsafe relative path '{raw}'"
@@ -101,10 +176,20 @@ pub fn validate_safe_relative_path(raw: &str) -> Result<PathBuf, DesktopError> {
     }
 
     let mut clean = PathBuf::new();
-    for segment in trimmed.split('/') {
+    for segment in raw.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(DesktopError::ZipSlip(format!(
                 "Disallowed path segment in '{raw}'"
+            )));
+        }
+        if segment.starts_with(' ') || segment.ends_with(' ') || segment.ends_with('.') {
+            return Err(DesktopError::ZipSlip(format!(
+                "Leading/trailing space or trailing dot rejected in path segment '{segment}'"
+            )));
+        }
+        if is_windows_reserved_name(segment) {
+            return Err(DesktopError::ZipSlip(format!(
+                "Windows reserved device name rejected in path '{raw}'"
             )));
         }
         clean.push(segment);
@@ -129,30 +214,128 @@ pub fn validate_entrypoint_for_runtime(
     runtime: NativeRuntime,
 ) -> Result<PathBuf, DesktopError> {
     let rel = validate_safe_relative_path(entrypoint)?;
-    let lower = entrypoint.trim().to_ascii_lowercase();
+    let file_name = rel.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+        DesktopError::InvalidEntrypoint("Missing entrypoint filename".to_string())
+    })?;
+    let ext_lower = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
 
     match runtime {
         NativeRuntime::Python => {
-            if !lower.ends_with(".py") {
+            if !ext_lower
+                .as_deref()
+                .is_some_and(|ext| ALLOWED_PYTHON_EXTENSIONS.contains(&ext))
+            {
                 return Err(DesktopError::InvalidEntrypoint(format!(
                     "PYTHON runtime requires a .py entrypoint, got '{entrypoint}'"
                 )));
             }
         }
-        NativeRuntime::RustBin | NativeRuntime::CppBin | NativeRuntime::Godot => {
-            if FORBIDDEN_SCRIPT_EXTENSIONS
-                .iter()
-                .any(|ext| lower.ends_with(ext))
-            {
+        NativeRuntime::RustBin | NativeRuntime::CppBin => {
+            let allowed = match ext_lower.as_deref() {
+                Some(ext) => ALLOWED_NATIVE_BIN_EXTENSIONS.contains(&ext),
+                None => !file_name.contains('.'),
+            };
+            if !allowed {
                 return Err(DesktopError::InvalidEntrypoint(format!(
-                    "Runtime {} forbids script entrypoint '{entrypoint}'",
+                    "Runtime {} requires an allowlisted binary extension, got '{entrypoint}'",
                     runtime.as_str()
+                )));
+            }
+        }
+        NativeRuntime::Godot => {
+            let allowed = match ext_lower.as_deref() {
+                Some(ext) => ALLOWED_GODOT_EXTENSIONS.contains(&ext),
+                None => !file_name.contains('.'),
+            };
+            if !allowed {
+                return Err(DesktopError::InvalidEntrypoint(format!(
+                    "GODOT runtime requires an allowlisted binary extension, got '{entrypoint}'",
                 )));
             }
         }
     }
 
     Ok(rel)
+}
+
+pub fn validate_entrypoint_magic_bytes(
+    path: &Path,
+    runtime: NativeRuntime,
+) -> Result<(), DesktopError> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 4096];
+    let n = file.read(&mut buf)?;
+    let head = &buf[..n];
+
+    match runtime {
+        NativeRuntime::Python => {
+            if head.contains(&0) {
+                return Err(DesktopError::InvalidEntrypoint(
+                    "Python entrypoint must not contain NUL bytes".to_string(),
+                ));
+            }
+            if is_native_executable_magic(head) || head.starts_with(b"PK\x03\x04") {
+                return Err(DesktopError::InvalidEntrypoint(
+                    "Python entrypoint must not be a binary executable or archive".to_string(),
+                ));
+            }
+        }
+        NativeRuntime::RustBin | NativeRuntime::CppBin | NativeRuntime::Godot => {
+            if !is_native_executable_magic(head) {
+                return Err(DesktopError::InvalidEntrypoint(format!(
+                    "Runtime {} entrypoint failed executable magic-byte verification",
+                    runtime.as_str()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn is_native_executable_magic(head: &[u8]) -> bool {
+    // PE/COFF (.exe)
+    if head.len() >= 2 && head[0..2] == *b"MZ" {
+        return true;
+    }
+    // ELF
+    if head.len() >= 4 && head[0..4] == [0x7F, b'E', b'L', b'F'] {
+        return true;
+    }
+    // Mach-O (32/64/fat)
+    if head.len() >= 4 {
+        let m = &head[0..4];
+        if matches!(
+            m,
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+                | [0xBE, 0xBA, 0xFE, 0xCA]
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_forbidden_runtime_flag(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    let flag_name = lower.split('=').next().unwrap_or(lower.as_str());
+    if FORBIDDEN_RUNTIME_LONG_FLAGS.contains(&flag_name) {
+        return true;
+    }
+    if FORBIDDEN_RUNTIME_SHORT_PREFIXES
+        .iter()
+        .any(|prefix| lower == *prefix || (lower.starts_with(prefix) && !lower.starts_with("--")))
+    {
+        return true;
+    }
+    false
 }
 
 pub fn validate_cli_args(args: &[String]) -> Result<Vec<String>, DesktopError> {
@@ -172,11 +355,32 @@ pub fn validate_cli_args(args: &[String]) -> Result<Vec<String>, DesktopError> {
         if trimmed.chars().any(|c| {
             matches!(
                 c,
-                ';' | '&' | '|' | '`' | '$' | '<' | '>' | '(' | ')' | '\r' | '\n' | '\0'
+                ';' | '&'
+                    | '|'
+                    | '`'
+                    | '$'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '\r'
+                    | '\n'
+                    | '\0'
+                    | '"'
+                    | '\''
+                    | '\\'
+                    | '*'
+                    | '?'
+                    | '~'
             )
         }) {
             return Err(DesktopError::InvalidArgument(format!(
                 "Disallowed shell metacharacter in argument '{trimmed}'"
+            )));
+        }
+        if is_forbidden_runtime_flag(trimmed) {
+            return Err(DesktopError::InvalidArgument(format!(
+                "Disallowed runtime flag '{trimmed}'"
             )));
         }
         out.push(trimmed.to_string());
@@ -186,8 +390,12 @@ pub fn validate_cli_args(args: &[String]) -> Result<Vec<String>, DesktopError> {
 
 fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000;
-    ip.is_loopback()
+    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    let is_reserved_high = octets[0] >= 240;
+    is_this_network
+        || ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
@@ -195,16 +403,39 @@ fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_documentation()
         || is_cgnat
+        || is_benchmark
+        || is_reserved_high
 }
 
 fn is_forbidden_ipv6(ip: std::net::Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_forbidden_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
-    let is_ula = (seg0 & 0xfe00) == 0xfc00;
-    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+    let segs = ip.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local_deprecated = (segs[0] & 0xffc0) == 0xfec0;
+    let is_v4_compat_prefix = segs[0..6] == [0, 0, 0, 0, 0, 0];
+    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+    let is_6to4 = segs[0] == 0x2002;
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_ula
+        || is_link_local
+        || is_site_local_deprecated
+        || is_v4_compat_prefix
+        || is_nat64
+        || is_6to4
+        || is_teredo
+}
+
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
 }
 
 fn is_same_configured_api_origin(candidate: &Url, api_base: &Url) -> bool {
@@ -266,26 +497,30 @@ pub fn validate_resolved_url(url: &Url, api_base: &Url) -> Result<(), DesktopErr
         Some(Host::Ipv4(ip)) => {
             if is_forbidden_ipv4(ip) {
                 return Err(DesktopError::UnsafeUrl(format!(
-                    "Private or loopback IPv4 host '{ip}' is blocked"
+                    "Private or reserved IPv4 host '{ip}' is blocked"
                 )));
             }
         }
         Some(Host::Ipv6(ip)) => {
             if is_forbidden_ipv6(ip) {
                 return Err(DesktopError::UnsafeUrl(format!(
-                    "Private or loopback IPv6 host '{ip}' is blocked"
+                    "Private or reserved IPv6 host '{ip}' is blocked"
                 )));
             }
         }
         Some(Host::Domain(domain)) => {
-            let lower = domain.to_ascii_lowercase();
-            if lower == "localhost"
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || !lower.contains('.')
+                || lower.starts_with('.')
+                || lower.contains("..")
+                || lower == "localhost"
                 || lower.ends_with(".localhost")
                 || lower.ends_with(".local")
                 || lower.ends_with(".internal")
             {
                 return Err(DesktopError::UnsafeUrl(format!(
-                    "Local/internal domain '{domain}' is blocked"
+                    "Local, internal, or single-label domain '{domain}' is blocked"
                 )));
             }
         }
@@ -297,8 +532,65 @@ pub fn validate_resolved_url(url: &Url, api_base: &Url) -> Result<(), DesktopErr
     Ok(())
 }
 
+pub fn filter_ssrf_safe_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    allowed_api_host: Option<&str>,
+) -> Result<Vec<SocketAddr>, DesktopError> {
+    let clean_host = host.trim_end_matches('.').to_ascii_lowercase();
+    let allow_api_localhost = allowed_api_host
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .is_some_and(|h| h == "localhost" && clean_host == "localhost");
+
+    let safe: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| {
+            let ip = addr.ip();
+            if allow_api_localhost && ip.is_loopback() {
+                return true;
+            }
+            !is_forbidden_ip(ip)
+        })
+        .collect();
+
+    if safe.is_empty() {
+        return Err(DesktopError::UnsafeUrl(format!(
+            "DNS resolution for '{host}' yielded only forbidden IP addresses"
+        )));
+    }
+    Ok(safe)
+}
+
+#[derive(Debug, Clone)]
+pub struct SsrfSafeDnsResolver {
+    allowed_api_host: Option<String>,
+}
+
+impl SsrfSafeDnsResolver {
+    pub fn from_api_base(api_base: &Url) -> Self {
+        Self {
+            allowed_api_host: api_base.host_str().map(ToString::to_string),
+        }
+    }
+}
+
+impl Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let allowed_api_host = self.allowed_api_host.clone();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let safe = filter_ssrf_safe_addrs(&host, resolved, allowed_api_host.as_deref())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            let addrs: Addrs = Box::new(safe.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 pub fn build_ssrf_safe_client(api_base: &Url) -> Result<reqwest::Client, DesktopError> {
     let allowed_origin = api_base.clone();
+    let resolver = Arc::new(SsrfSafeDnsResolver::from_api_base(api_base));
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error(std::io::Error::other("Too many HTTP redirects"));
@@ -313,6 +605,7 @@ pub fn build_ssrf_safe_client(api_base: &Url) -> Result<reqwest::Client, Desktop
     });
 
     reqwest::Client::builder()
+        .dns_resolver(resolver)
         .redirect(policy)
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -337,13 +630,246 @@ pub fn verify_bytes_sha256_constant_time(actual: &[u8; 32], expected: &[u8; 32])
     bool::from(actual.ct_eq(expected))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthenticatedReceiptPayload {
+    receipt: InstallReceipt,
+    file_manifest: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthenticatedInstallReceipt {
+    receipt: InstallReceipt,
+    file_manifest: BTreeMap<String, String>,
+    hmac_sha256: String,
+}
+
+pub fn app_private_dir(install_root: &Path) -> PathBuf {
+    if install_root.file_name() == Some(OsStr::new("games")) {
+        if let Some(parent) = install_root.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.join(".forkplay-private");
+            }
+        }
+    }
+    install_root.join(".forkplay-private")
+}
+
+pub fn private_receipt_path(install_root: &Path, slug: &str) -> PathBuf {
+    app_private_dir(install_root)
+        .join("receipts")
+        .join(format!("{slug}.json"))
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed: [u8; 32] = Sha256::digest(key).into();
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest: [u8; 32] = inner.finalize().into();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+fn load_or_create_hmac_key(install_root: &Path) -> Result<[u8; 32], DesktopError> {
+    let private_dir = app_private_dir(install_root);
+    fs::create_dir_all(&private_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let key_path = private_dir.join("hmac.key");
+    if key_path.is_file() {
+        let raw = fs::read_to_string(&key_path)?;
+        return validate_sha256_hex(&raw);
+    }
+
+    let mut key = [0u8; 32];
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+    key[..16].copy_from_slice(u1.as_bytes());
+    key[16..].copy_from_slice(u2.as_bytes());
+
+    let tmp_path = private_dir.join(format!("hmac.key.{}.tmp", Uuid::new_v4()));
+    fs::write(&tmp_path, hex::encode(key))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    if key_path.is_file() {
+        let _ = fs::remove_file(&tmp_path);
+        let raw = fs::read_to_string(&key_path)?;
+        return validate_sha256_hex(&raw);
+    }
+    fs::rename(&tmp_path, &key_path)?;
+    Ok(key)
+}
+
+fn load_existing_hmac_key(install_root: &Path) -> Result<[u8; 32], DesktopError> {
+    let key_path = app_private_dir(install_root).join("hmac.key");
+    if !key_path.is_file() {
+        return Err(DesktopError::ProjectBlocked(
+            "Missing desktop receipt HMAC key".to_string(),
+        ));
+    }
+    let raw = fs::read_to_string(&key_path)?;
+    validate_sha256_hex(&raw)
+}
+
+fn collect_manifest_recursive(
+    base_dir: &Path,
+    rel_prefix: &str,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), DesktopError> {
+    for entry in fs::read_dir(base_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(DesktopError::ZipSlip(format!(
+                "Symlink detected inside installed game directory: '{}'",
+                path.display()
+            )));
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with('.') || name.ends_with(' ') || is_windows_reserved_name(&name) {
+            return Err(DesktopError::ZipSlip(format!(
+                "Unsafe filename detected inside installed game directory: '{name}'"
+            )));
+        }
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if meta.is_dir() {
+            collect_manifest_recursive(&path, &rel, out)?;
+        } else if meta.is_file() {
+            let digest = sha256_file_hex(&path)?;
+            out.insert(rel, digest);
+        } else {
+            return Err(DesktopError::ZipSlip(format!(
+                "Non-regular file detected inside installed game directory: '{rel}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn collect_dir_file_manifest(dir: &Path) -> Result<BTreeMap<String, String>, DesktopError> {
+    let mut manifest = BTreeMap::new();
+    collect_manifest_recursive(dir, "", &mut manifest)?;
+    Ok(manifest)
+}
+
+pub fn write_authenticated_install_receipt(
+    install_root: &Path,
+    receipt: &InstallReceipt,
+    install_dir: &Path,
+) -> Result<(), DesktopError> {
+    validate_slug(&receipt.slug)?;
+    let key = load_or_create_hmac_key(install_root)?;
+    let file_manifest = collect_dir_file_manifest(install_dir)?;
+    let payload = AuthenticatedReceiptPayload {
+        receipt: receipt.clone(),
+        file_manifest: file_manifest.clone(),
+    };
+    let payload_bytes = serde_json::to_vec(&payload)?;
+    let mac = hmac_sha256(&key, &payload_bytes);
+    let auth_receipt = AuthenticatedInstallReceipt {
+        receipt: receipt.clone(),
+        file_manifest,
+        hmac_sha256: hex::encode(mac),
+    };
+
+    let receipt_path = private_receipt_path(install_root, &receipt.slug);
+    if let Some(parent) = receipt_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let receipt_tmp = receipt_path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+    fs::write(&receipt_tmp, serde_json::to_vec_pretty(&auth_receipt)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&receipt_tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&receipt_tmp, &receipt_path)?;
+    Ok(())
+}
+
+fn read_authenticated_install_receipt(
+    install_root: &Path,
+    slug: &str,
+) -> Result<AuthenticatedInstallReceipt, DesktopError> {
+    validate_slug(slug)?;
+    let receipt_path = private_receipt_path(install_root, slug);
+    if !receipt_path.is_file() {
+        return Err(DesktopError::NotInstalled(slug.to_string()));
+    }
+    let key = load_existing_hmac_key(install_root)?;
+    let bytes = fs::read(&receipt_path)?;
+    let auth_receipt: AuthenticatedInstallReceipt = serde_json::from_slice(&bytes)?;
+    if auth_receipt.receipt.slug != slug {
+        return Err(DesktopError::InvalidArgument(
+            "Receipt slug mismatch".to_string(),
+        ));
+    }
+
+    let provided_mac = validate_sha256_hex(&auth_receipt.hmac_sha256)?;
+    let payload = AuthenticatedReceiptPayload {
+        receipt: auth_receipt.receipt.clone(),
+        file_manifest: auth_receipt.file_manifest.clone(),
+    };
+    let payload_bytes = serde_json::to_vec(&payload)?;
+    let expected_mac = hmac_sha256(&key, &payload_bytes);
+    if !verify_bytes_sha256_constant_time(&expected_mac, &provided_mac) {
+        return Err(DesktopError::ChecksumMismatch {
+            expected: hex::encode(expected_mac),
+            actual: auth_receipt.hmac_sha256,
+        });
+    }
+
+    Ok(auth_receipt)
+}
+
 pub fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), DesktopError> {
     let file = File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file)?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(DesktopError::ArchiveError(format!(
+            "Archive exceeds maximum entry count ({} > {MAX_ZIP_ENTRIES})",
+            archive.len()
+        )));
+    }
     fs::create_dir_all(dest_dir)?;
 
+    let mut seen_lower_paths = HashSet::with_capacity(archive.len());
+    let mut total_uncompressed: u64 = 0;
+
     for idx in 0..archive.len() {
-        let mut entry = archive.by_index(idx)?;
+        let entry = archive.by_index(idx)?;
         let raw_name = entry.name().to_string();
 
         if let Some(mode) = entry.unix_mode() {
@@ -365,20 +891,85 @@ pub fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), Desk
         }
 
         let rel_path = validate_safe_relative_path(trimmed_name)?;
-        let out_path = dest_dir.join(&rel_path);
+        let depth = rel_path.components().count();
+        if depth > MAX_PATH_DEPTH {
+            return Err(DesktopError::ArchiveError(format!(
+                "Archive path depth ({depth}) exceeds maximum ({MAX_PATH_DEPTH}): '{raw_name}'"
+            )));
+        }
 
+        let canonical_rel = trimmed_name.trim().to_ascii_lowercase();
+        if !seen_lower_paths.insert(canonical_rel) {
+            return Err(DesktopError::ArchiveError(format!(
+                "Case-insensitive archive path collision rejected: '{raw_name}'"
+            )));
+        }
+
+        let out_path = dest_dir.join(&rel_path);
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
             continue;
+        }
+
+        let declared_size = entry.size();
+        let compressed_size = entry.compressed_size();
+        if declared_size > MAX_SINGLE_FILE_BYTES {
+            return Err(DesktopError::ArchiveError(format!(
+                "Archive entry '{raw_name}' exceeds max single file size ({declared_size} > {MAX_SINGLE_FILE_BYTES})"
+            )));
+        }
+        if declared_size > 0 && compressed_size == 0 {
+            return Err(DesktopError::ArchiveError(format!(
+                "Archive entry '{raw_name}' has invalid zero compressed size"
+            )));
+        }
+        if compressed_size > 0 && (declared_size / compressed_size) > MAX_COMPRESSION_RATIO {
+            return Err(DesktopError::ArchiveError(format!(
+                "Archive entry '{raw_name}' exceeds max compression ratio ({MAX_COMPRESSION_RATIO}:1)"
+            )));
+        }
+
+        let remaining_total = MAX_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+        if declared_size > remaining_total {
+            return Err(DesktopError::ArchiveError(format!(
+                "Archive exceeds max total uncompressed size ({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            )));
         }
 
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
 
+        let read_cap = std::cmp::min(MAX_SINGLE_FILE_BYTES, remaining_total).saturating_add(1);
+        let mut limited = entry.take(read_cap);
         let mut out_file = File::create(&out_path)?;
-        std::io::copy(&mut entry, &mut out_file)?;
+        let copied_bytes = std::io::copy(&mut limited, &mut out_file)?;
         out_file.flush()?;
+
+        if copied_bytes > MAX_SINGLE_FILE_BYTES {
+            return Err(DesktopError::ArchiveError(format!(
+                "Archive entry '{raw_name}' decompressed beyond max single file size ({MAX_SINGLE_FILE_BYTES} bytes)"
+            )));
+        }
+        if copied_bytes > remaining_total {
+            return Err(DesktopError::ArchiveError(format!(
+                "Archive decompressed beyond max total size ({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            )));
+        }
+        if copied_bytes > 0 && compressed_size == 0 {
+            return Err(DesktopError::ArchiveError(format!(
+                "Archive entry '{raw_name}' decompressed from zero compressed bytes"
+            )));
+        }
+        if compressed_size > 0 && (copied_bytes / compressed_size) > MAX_COMPRESSION_RATIO {
+            return Err(DesktopError::ArchiveError(format!(
+                "Archive entry '{raw_name}' actual compression ratio exceeded ({MAX_COMPRESSION_RATIO}:1)"
+            )));
+        }
+
+        total_uncompressed = total_uncompressed
+            .checked_add(copied_bytes)
+            .ok_or_else(|| DesktopError::ArchiveError("Archive size overflow".to_string()))?;
     }
 
     Ok(())
@@ -397,6 +988,62 @@ fn build_download_request(
         }
     }
     req
+}
+
+async fn download_and_hash_with_limit(
+    dl_resp: reqwest::Response,
+    part_path: &Path,
+    max_bytes: u64,
+) -> Result<[u8; 32], DesktopError> {
+    if !dl_resp.status().is_success() {
+        return Err(DesktopError::NetworkError(format!(
+            "Artifact download failed with HTTP {}",
+            dl_resp.status()
+        )));
+    }
+    if let Some(content_len) = dl_resp.content_length() {
+        if content_len > max_bytes {
+            return Err(DesktopError::ArchiveError(format!(
+                "Download Content-Length ({content_len} bytes) exceeds maximum allowed ({max_bytes} bytes)"
+            )));
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    let mut downloaded_bytes: u64 = 0;
+    {
+        let mut part_file = File::create(part_path)?;
+        let mut stream = dl_resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = fs::remove_file(part_path);
+                    return Err(DesktopError::NetworkError(err.to_string()));
+                }
+            };
+            downloaded_bytes = downloaded_bytes
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| {
+                    let _ = fs::remove_file(part_path);
+                    DesktopError::ArchiveError("Download size overflow".to_string())
+                })?;
+            if downloaded_bytes > max_bytes {
+                let _ = fs::remove_file(part_path);
+                return Err(DesktopError::ArchiveError(format!(
+                    "Download exceeded maximum allowed size ({max_bytes} bytes)"
+                )));
+            }
+            hasher.update(&chunk);
+            if let Err(err) = part_file.write_all(&chunk) {
+                let _ = fs::remove_file(part_path);
+                return Err(DesktopError::IoError(err.to_string()));
+            }
+        }
+        part_file.flush()?;
+    }
+
+    Ok(hasher.finalize().into())
 }
 
 pub async fn install_native_game(
@@ -473,35 +1120,8 @@ pub async fn install_native_game(
     let dl_resp = build_download_request(&client, &download_url, &api_base, auth_token)
         .send()
         .await?;
-    if !dl_resp.status().is_success() {
-        return Err(DesktopError::NetworkError(format!(
-            "Artifact download failed with HTTP {}",
-            dl_resp.status()
-        )));
-    }
-
-    let mut hasher = Sha256::new();
-    {
-        let mut part_file = File::create(&part_path)?;
-        let mut stream = dl_resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = match chunk_res {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = fs::remove_file(&part_path);
-                    return Err(DesktopError::NetworkError(err.to_string()));
-                }
-            };
-            hasher.update(&chunk);
-            if let Err(err) = part_file.write_all(&chunk) {
-                let _ = fs::remove_file(&part_path);
-                return Err(DesktopError::IoError(err.to_string()));
-            }
-        }
-        part_file.flush()?;
-    }
-
-    let actual_bytes: [u8; 32] = hasher.finalize().into();
+    let actual_bytes =
+        download_and_hash_with_limit(dl_resp, &part_path, MAX_NATIVE_DOWNLOAD_BYTES).await?;
     let actual_hex = hex::encode(actual_bytes);
     if !verify_bytes_sha256_constant_time(&actual_bytes, &expected_digest) {
         let _ = fs::remove_file(&part_path);
@@ -541,6 +1161,10 @@ pub async fn install_native_game(
             request.entrypoint
         )));
     }
+    if let Err(err) = validate_entrypoint_magic_bytes(&staged_entry, request.runtime) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
 
     let entrypoint_sha256 = sha256_file_hex(&staged_entry)?;
 
@@ -566,10 +1190,7 @@ pub async fn install_native_game(
         installed_at: now_iso8601(),
     };
 
-    let receipt_tmp = install_dir.join("install_receipt.json.tmp");
-    let receipt_path = install_dir.join("install_receipt.json");
-    fs::write(&receipt_tmp, serde_json::to_vec_pretty(&receipt)?)?;
-    fs::rename(&receipt_tmp, &receipt_path)?;
+    write_authenticated_install_receipt(install_root, &receipt, &install_dir)?;
 
     Ok(receipt)
 }
@@ -578,31 +1199,23 @@ pub fn read_install_receipt(
     install_root: &Path,
     slug: &str,
 ) -> Result<InstallReceipt, DesktopError> {
-    validate_slug(slug)?;
-    let install_dir = install_root.join(slug);
-    let receipt_path = install_dir.join("install_receipt.json");
-    if !receipt_path.is_file() {
-        return Err(DesktopError::NotInstalled(slug.to_string()));
-    }
-    let bytes = fs::read(&receipt_path)?;
-    let receipt: InstallReceipt = serde_json::from_slice(&bytes)?;
-    if receipt.slug != slug {
-        return Err(DesktopError::InvalidArgument(
-            "Receipt slug mismatch".to_string(),
-        ));
-    }
-    Ok(receipt)
+    Ok(read_authenticated_install_receipt(install_root, slug)?.receipt)
 }
 
 pub fn verify_installed_game_integrity(
     install_root: &Path,
     slug: &str,
 ) -> Result<(InstallReceipt, PathBuf, PathBuf), DesktopError> {
-    let receipt = read_install_receipt(install_root, slug)?;
+    let auth_receipt = read_authenticated_install_receipt(install_root, slug)?;
+    let receipt = auth_receipt.receipt;
     let entry_rel = validate_entrypoint_for_runtime(&receipt.entrypoint, receipt.runtime)?;
+    let _ = validate_cli_args(&receipt.args)?;
     let expected_entry_bytes = validate_sha256_hex(&receipt.entrypoint_sha256)?;
 
     let install_dir = install_root.join(slug);
+    if !install_dir.is_dir() {
+        return Err(DesktopError::NotInstalled(slug.to_string()));
+    }
     let canonical_dir = fs::canonicalize(&install_dir)?;
     let candidate_entry = canonical_dir.join(&entry_rel);
     if !candidate_entry.is_file() {
@@ -618,13 +1231,52 @@ pub fn verify_installed_game_integrity(
         ));
     }
 
-    let actual_hex = sha256_file_hex(&canonical_entry)?;
-    let actual_bytes = validate_sha256_hex(&actual_hex)?;
-    if !verify_bytes_sha256_constant_time(&actual_bytes, &expected_entry_bytes) {
+    validate_entrypoint_magic_bytes(&canonical_entry, receipt.runtime)?;
+
+    let actual_manifest = collect_dir_file_manifest(&canonical_dir)?;
+    let entry_rel_norm = receipt.entrypoint.trim().to_string();
+    let manifested_entry_sha =
+        auth_receipt
+            .file_manifest
+            .get(&entry_rel_norm)
+            .ok_or_else(|| {
+                DesktopError::InvalidEntrypoint(format!(
+                    "Entrypoint '{entry_rel_norm}' missing from authenticated file manifest"
+                ))
+            })?;
+    let manifested_entry_bytes = validate_sha256_hex(manifested_entry_sha)?;
+    if !verify_bytes_sha256_constant_time(&manifested_entry_bytes, &expected_entry_bytes) {
         return Err(DesktopError::ChecksumMismatch {
             expected: receipt.entrypoint_sha256.clone(),
-            actual: actual_hex,
+            actual: manifested_entry_sha.clone(),
         });
+    }
+
+    for (rel_path, expected_hex) in &auth_receipt.file_manifest {
+        let expected_bytes = validate_sha256_hex(expected_hex)?;
+        let actual_hex =
+            actual_manifest
+                .get(rel_path)
+                .ok_or_else(|| DesktopError::ChecksumMismatch {
+                    expected: expected_hex.clone(),
+                    actual: format!("missing:{rel_path}"),
+                })?;
+        let actual_bytes = validate_sha256_hex(actual_hex)?;
+        if !verify_bytes_sha256_constant_time(&actual_bytes, &expected_bytes) {
+            return Err(DesktopError::ChecksumMismatch {
+                expected: expected_hex.clone(),
+                actual: actual_hex.clone(),
+            });
+        }
+    }
+
+    for extra_rel in actual_manifest.keys() {
+        if !auth_receipt.file_manifest.contains_key(extra_rel) {
+            return Err(DesktopError::ChecksumMismatch {
+                expected: "manifested-only".to_string(),
+                actual: format!("unmanifested:{extra_rel}"),
+            });
+        }
     }
 
     Ok((receipt, canonical_dir, canonical_entry))
@@ -968,9 +1620,10 @@ mod tests {
         .expect("valid install succeeds");
         assert_eq!(receipt.sha256, zip_sha);
         assert_eq!(receipt.asset_id.as_deref(), Some(VALID_ASSET_ID));
-        assert!(install_root
+        assert!(private_receipt_path(&install_root, "eyes-of-a-squirrel").is_file());
+        assert!(!install_root
             .join("eyes-of-a-squirrel/install_receipt.json")
-            .is_file());
+            .exists());
 
         // 2. SHA-256 mismatch deletes .part and fails closed
         let mismatch_err = install_native_game(
@@ -1120,6 +1773,412 @@ mod tests {
         assert!(
             serde_json::from_value::<InstallGameRequest>(forged_json).is_err(),
             "Client-supplied downloadUrl/expectedSha256/trustTier must be rejected"
+        );
+    }
+
+    #[test]
+    fn rejects_single_label_trailing_dot_and_reserved_ipv4_ipv6_ssrf() {
+        let api = "https://api.forkplay.example";
+        for blocked in [
+            "http://metadata/computeMetadata/v1",
+            "http://metadata./computeMetadata/v1",
+            "http://localhost/bundle.zip",
+            "http://localhost./bundle.zip",
+            "http://intranet/secret.zip",
+            "http://0.1.2.3/bundle.zip",
+            "http://198.18.0.1/bundle.zip",
+            "http://198.19.255.254/bundle.zip",
+            "http://240.0.0.1/bundle.zip",
+            "http://[64:ff9b::1]/bundle.zip",
+            "http://[2002:7f00:1::1]/bundle.zip",
+            "http://[2001::1]/bundle.zip",
+            "http://[fec0::1]/bundle.zip",
+            "http://[::1]/bundle.zip",
+            "http://[::127.0.0.1]/bundle.zip",
+            "http://[::ffff:198.18.0.1]/bundle.zip",
+        ] {
+            assert_eq!(
+                resolve_and_validate_url(blocked, api)
+                    .expect_err(&format!("expected SSRF block for {blocked}"))
+                    .code(),
+                "UNSAFE_URL",
+                "Failed to block SSRF URL {blocked}"
+            );
+        }
+
+        // Explicitly configured dev localhost API origin is still permitted on its exact origin
+        assert!(resolve_and_validate_url(
+            "http://localhost:3001/api/releases/1/download",
+            "http://localhost:3001"
+        )
+        .is_ok());
+        // Trailing-dot variant or different port on localhost is blocked
+        assert!(resolve_and_validate_url(
+            "http://localhost.:3001/api/releases/1/download",
+            "http://localhost:3001"
+        )
+        .is_err());
+
+        // DNS rebinding filter pins validated public IP and drops/blocks forbidden IPs
+        let mixed = vec![
+            "127.0.0.1:443".parse::<SocketAddr>().expect("v4"),
+            "169.254.169.254:443".parse::<SocketAddr>().expect("imds"),
+            "[64:ff9b::1]:443".parse::<SocketAddr>().expect("nat64"),
+            "93.184.216.34:443".parse::<SocketAddr>().expect("public"),
+        ];
+        let pinned = filter_ssrf_safe_addrs("cdn.example.com", mixed, Some("api.forkplay.example"))
+            .expect("public IP survives");
+        assert_eq!(pinned, vec!["93.184.216.34:443".parse().expect("pub")]);
+
+        let only_evil = vec![
+            "127.0.0.1:443".parse::<SocketAddr>().expect("v4"),
+            "[2002::1]:443".parse::<SocketAddr>().expect("6to4"),
+            "[fec0::1]:443".parse::<SocketAddr>().expect("site-local"),
+        ];
+        assert_eq!(
+            filter_ssrf_safe_addrs("rebind.evil.com", only_evil, Some("api.forkplay.example"))
+                .expect_err("all-forbidden DNS must fail")
+                .code(),
+            "UNSAFE_URL"
+        );
+    }
+
+    #[test]
+    fn rejects_zip_bombs_case_collisions_depth_and_reserved_windows_names() {
+        let tmp = tempdir().expect("tempdir");
+
+        // 1. Compression ratio bomb (> 100:1)
+        let ratio_zip = tmp.path().join("ratio_bomb.zip");
+        {
+            let file = File::create(&ratio_zip).expect("create ratio bomb");
+            let mut zw = zip::ZipWriter::new(file);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("bomb.txt", opts).expect("start bomb");
+            let payload = vec![b'A'; 200_000];
+            zw.write_all(&payload).expect("write bomb");
+            zw.finish().expect("finish");
+        }
+        let err = extract_zip_safe(&ratio_zip, &tmp.path().join("out_ratio"))
+            .expect_err("ratio bomb must fail");
+        assert_eq!(err.code(), "ARCHIVE_ERROR");
+
+        // 2. Entry count bomb (> 2_000)
+        let count_zip = tmp.path().join("count_bomb.zip");
+        {
+            let file = File::create(&count_zip).expect("create count bomb");
+            let mut zw = zip::ZipWriter::new(file);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for i in 0..=MAX_ZIP_ENTRIES {
+                zw.start_file(format!("files/f_{i}.txt"), opts)
+                    .expect("start entry");
+            }
+            zw.finish().expect("finish");
+        }
+        let err = extract_zip_safe(&count_zip, &tmp.path().join("out_count"))
+            .expect_err("entry count bomb must fail");
+        assert_eq!(err.code(), "ARCHIVE_ERROR");
+
+        // 3. Case-insensitive path collision
+        let collision_zip = tmp.path().join("collision.zip");
+        let (col_bytes, _) = build_test_zip(&[
+            ("game/Main.py", b"print(1)\n"),
+            ("game/main.py", b"print(2)\n"),
+        ]);
+        fs::write(&collision_zip, col_bytes).expect("write collision zip");
+        let err = extract_zip_safe(&collision_zip, &tmp.path().join("out_col"))
+            .expect_err("case collision must fail");
+        assert_eq!(err.code(), "ARCHIVE_ERROR");
+
+        // 4. Path depth > MAX_PATH_DEPTH (16)
+        let deep_path = (0..17)
+            .map(|i| format!("d{i}"))
+            .collect::<Vec<_>>()
+            .join("/")
+            + "/main.py";
+        let deep_zip = tmp.path().join("deep.zip");
+        let (deep_bytes, _) = build_test_zip(&[(&deep_path, b"print(1)\n")]);
+        fs::write(&deep_zip, deep_bytes).expect("write deep zip");
+        let err = extract_zip_safe(&deep_zip, &tmp.path().join("out_deep"))
+            .expect_err("excess depth must fail");
+        assert_eq!(err.code(), "ARCHIVE_ERROR");
+
+        // 5. Windows reserved device names and trailing dot/space
+        for bad_name in [
+            "CON.py",
+            "dir/NUL",
+            "PRN.txt",
+            "AUX/game.py",
+            "COM1.exe",
+            "LPT9.dat",
+            "main.py.",
+            "main.py ",
+        ] {
+            let bad_zip = tmp.path().join("reserved.zip");
+            let (bad_bytes, _) = build_test_zip(&[(bad_name, b"x")]);
+            fs::write(&bad_zip, bad_bytes).expect("write reserved zip");
+            let err = extract_zip_safe(&bad_zip, &tmp.path().join("out_res"))
+                .expect_err(&format!("must reject {bad_name}"));
+            assert_eq!(err.code(), "ZIP_SLIP");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_content_length_and_verifies_full_manifest_hmac_receipt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const HUGE_ASSET_ID: &str = "66666666-6666-4666-8666-666666666666";
+        const OK_ASSET_ID: &str = "77777777-7777-4777-8777-777777777777";
+
+        // Raw HTTP server on same origin so we can test Content-Length > 256 MiB without allocating 256 MiB
+        let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw");
+        let raw_addr = raw_listener.local_addr().expect("raw addr");
+        let huge_sha_for_raw = "a".repeat(64);
+        let raw_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = raw_listener.accept().await else {
+                    break;
+                };
+                let sha = huge_sha_for_raw.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /api/releases/") {
+                        let body = serde_json::json!({
+                            "assetId": HUGE_ASSET_ID,
+                            "projectSlug": "huge-game",
+                            "versionTag": "v1.0.0",
+                            "title": "Huge",
+                            "kind": "BUILD_BINARY",
+                            "url": "/api/huge-bundle",
+                            "sha256": sha,
+                            "trustTier": "TRUSTED_OFFICIAL",
+                            "unlockStatus": "PUBLIC_FORKABLE"
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            MAX_NATIVE_DOWNLOAD_BYTES + 1
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let (zip_bytes, zip_sha) = build_test_zip(&[
+            ("squirrel_world/main.py", b"print('ok')\n"),
+            ("squirrel_world/helper.py", b"VALUE = 42\n"),
+        ]);
+        let zip_bytes_clone = zip_bytes.clone();
+        let zip_sha_clone = zip_sha.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/releases/77777777-7777-4777-8777-777777777777/access",
+                get(move || {
+                    let sha = zip_sha_clone.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "assetId": OK_ASSET_ID,
+                            "projectSlug": "manifest-game",
+                            "versionTag": "v1.0.0",
+                            "title": "Manifest",
+                            "kind": "BUILD_BINARY",
+                            "url": "/api/ok-bundle",
+                            "sha256": sha,
+                            "trustTier": "TRUSTED_OFFICIAL",
+                            "unlockStatus": "PUBLIC_FORKABLE"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/ok-bundle",
+                get(move || {
+                    let bytes = zip_bytes_clone.clone();
+                    async move { ([(header::CONTENT_TYPE, "application/zip")], bytes) }
+                }),
+            )
+            .route(
+                "/api/stream-chunked",
+                get(|| async {
+                    let stream = futures_util::stream::iter(vec![
+                        Ok::<_, std::io::Error>(vec![b'x'; 1024]),
+                        Ok::<_, std::io::Error>(vec![b'y'; 1024]),
+                    ]);
+                    axum::body::Body::from_stream(stream)
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let raw_api_base = format!("http://{raw_addr}");
+        let api_base = format!("http://{addr}");
+        let tmp = tempdir().expect("tempdir");
+        let install_root = tmp.path().join("games");
+
+        // 0a. Oversized Content-Length rejected before streaming
+        let huge_err = install_native_game(
+            InstallGameRequest {
+                slug: "huge-game".to_string(),
+                asset_id: Some(HUGE_ASSET_ID.to_string()),
+                version: None,
+                runtime: NativeRuntime::Python,
+                archive_type: ArchiveType::Zip,
+                entrypoint: "squirrel_world/main.py".to_string(),
+                args: vec![],
+            },
+            &raw_api_base,
+            &install_root,
+            None,
+        )
+        .await
+        .expect_err("oversized download must fail");
+        assert_eq!(huge_err.code(), "ARCHIVE_ERROR");
+
+        // 0b. Running stream byte counter rejects chunked payload exceeding limit without Content-Length
+        let stream_resp = reqwest::get(format!("{api_base}/api/stream-chunked"))
+            .await
+            .expect("fetch stream");
+        let stream_part = tmp.path().join("stream.part");
+        let stream_err = download_and_hash_with_limit(stream_resp, &stream_part, 1500)
+            .await
+            .expect_err("stream over limit must fail");
+        assert_eq!(stream_err.code(), "ARCHIVE_ERROR");
+        assert!(!stream_part.exists());
+
+        // Install valid multi-file bundle
+        install_native_game(
+            InstallGameRequest {
+                slug: "manifest-game".to_string(),
+                asset_id: Some(OK_ASSET_ID.to_string()),
+                version: None,
+                runtime: NativeRuntime::Python,
+                archive_type: ArchiveType::Zip,
+                entrypoint: "squirrel_world/main.py".to_string(),
+                args: vec![],
+            },
+            &api_base,
+            &install_root,
+            None,
+        )
+        .await
+        .expect("install succeeds");
+
+        assert!(verify_installed_game_integrity(&install_root, "manifest-game").is_ok());
+
+        // 1. Extra unmanifested file in install_dir -> rejected
+        let extra_path = install_root.join("manifest-game/squirrel_world/evil.dll");
+        fs::write(&extra_path, b"evil").expect("write extra");
+        assert_eq!(
+            verify_installed_game_integrity(&install_root, "manifest-game")
+                .expect_err("unmanifested extra file must fail")
+                .code(),
+            "CHECKSUM_MISMATCH"
+        );
+        fs::remove_file(&extra_path).expect("cleanup extra");
+        assert!(verify_installed_game_integrity(&install_root, "manifest-game").is_ok());
+
+        // 2. Tampering non-entrypoint sibling file -> rejected
+        let helper_path = install_root.join("manifest-game/squirrel_world/helper.py");
+        let orig_helper = fs::read(&helper_path).expect("read helper");
+        fs::write(&helper_path, b"VALUE = 999\n").expect("tamper helper");
+        assert_eq!(
+            verify_installed_game_integrity(&install_root, "manifest-game")
+                .expect_err("tampered sibling file must fail")
+                .code(),
+            "CHECKSUM_MISMATCH"
+        );
+        fs::write(&helper_path, orig_helper).expect("restore helper");
+
+        // 3. Tampering HMAC-authenticated receipt -> rejected
+        let receipt_path = private_receipt_path(&install_root, "manifest-game");
+        let mut receipt_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt_path).expect("read receipt")).expect("json");
+        receipt_json["receipt"]["args"] = serde_json::json!(["--evil"]);
+        fs::write(
+            &receipt_path,
+            serde_json::to_vec(&receipt_json).expect("serialize tampered"),
+        )
+        .expect("write tampered receipt");
+        assert_eq!(
+            verify_installed_game_integrity(&install_root, "manifest-game")
+                .expect_err("tampered HMAC receipt must fail")
+                .code(),
+            "CHECKSUM_MISMATCH"
+        );
+
+        server_task.abort();
+        raw_task.abort();
+    }
+
+    #[test]
+    fn enforces_runtime_allowlists_and_magic_bytes() {
+        let tmp = tempdir().expect("tempdir");
+
+        // Allowlist rejects .wsf, .vbe, .jse, .com, .scr, .msi, .jar, .py for binary runtimes
+        for bad in [
+            "game/run.wsf",
+            "game/run.vbe",
+            "game/run.jse",
+            "game/run.com",
+            "game/run.scr",
+            "game/run.msi",
+            "game/run.jar",
+            "game/run.py",
+        ] {
+            assert!(
+                validate_entrypoint_for_runtime(bad, NativeRuntime::RustBin).is_err(),
+                "Expected RustBin allowlist to reject {bad}"
+            );
+            assert!(
+                validate_entrypoint_for_runtime(bad, NativeRuntime::Godot).is_err(),
+                "Expected Godot allowlist to reject {bad}"
+            );
+        }
+
+        // Magic-byte check catches .bat disguised as .exe
+        let fake_exe = tmp.path().join("fake.exe");
+        fs::write(&fake_exe, b"@echo off\ncalc.exe\n").expect("write fake exe");
+        assert_eq!(
+            validate_entrypoint_magic_bytes(&fake_exe, NativeRuntime::RustBin)
+                .expect_err("fake exe must fail magic check")
+                .code(),
+            "INVALID_ENTRYPOINT"
+        );
+
+        // Valid PE MZ header passes magic check
+        let real_pe = tmp.path().join("real.exe");
+        fs::write(&real_pe, b"MZ\x90\x00\x03\x00\x00\x00").expect("write pe");
+        assert!(validate_entrypoint_magic_bytes(&real_pe, NativeRuntime::RustBin).is_ok());
+
+        // PE binary disguised as .py fails Python magic check
+        let bin_py = tmp.path().join("evil.py");
+        fs::write(&bin_py, b"MZ\x90\x00\x00\x00").expect("write bin py");
+        assert_eq!(
+            validate_entrypoint_magic_bytes(&bin_py, NativeRuntime::Python)
+                .expect_err("binary disguised as .py must fail")
+                .code(),
+            "INVALID_ENTRYPOINT"
         );
     }
 }

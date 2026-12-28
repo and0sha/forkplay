@@ -287,9 +287,15 @@ contract BountyEscrowTest is Test {
         vm.expectRevert(BountyEscrow.Unauthorized.selector);
         escrow.challengeBountyClaim(BOUNTY_ID);
 
-        // Contributor challenges, then owner rejects fraudulent claim -> back to Open
-        vm.prank(funder1);
+        // Contributor challenges (posting challengeBondUsdc), then owner rejects fraudulent claim -> back to Open
+        uint256 balBeforeChallenge = usdc.balanceOf(funder1);
+        vm.startPrank(funder1);
+        usdc.approve(address(escrow), escrow.challengeBondUsdc());
         escrow.challengeBountyClaim(BOUNTY_ID);
+        vm.stopPrank();
+        assertEq(escrow.claimChallenger(BOUNTY_ID), funder1);
+        assertEq(escrow.claimChallengeBond(BOUNTY_ID), escrow.challengeBondUsdc());
+        assertEq(usdc.balanceOf(funder1), balBeforeChallenge - escrow.challengeBondUsdc());
 
         vm.expectRevert(BountyEscrow.ClaimIsChallenged.selector);
         escrow.finalizeBountyClaim(BOUNTY_ID);
@@ -297,6 +303,9 @@ contract BountyEscrowTest is Test {
         escrow.resolveChallenge(BOUNTY_ID, true);
         (, , , status, , ) = escrow.bounties(BOUNTY_ID);
         assertEq(uint8(status), uint8(BountyEscrow.BountyStatus.Open));
+        assertEq(usdc.balanceOf(funder1), balBeforeChallenge);
+        assertEq(escrow.claimChallenger(BOUNTY_ID), address(0));
+        assertEq(escrow.claimChallengeBond(BOUNTY_ID), 0);
 
         // Submit valid claim within CLAIM_GRACE_PERIOD after deadline
         vm.warp(deadline + 2 days);
@@ -324,7 +333,7 @@ contract BountyEscrowTest is Test {
     function test_ImmediateSettlementWhenChallengeWindowZeroAndRemainder() public {
         escrow.setChallengeWindow(0);
         uint64 deadline = uint64(block.timestamp + 7 days);
-        _createBounty(BOUNTY_ID, funder2, deadline, 101);
+        _createBounty(BOUNTY_ID, funder2, deadline, 1_000_101);
 
         address[] memory r2 = new address[](2);
         r2[0] = winner;
@@ -337,8 +346,8 @@ contract BountyEscrowTest is Test {
         bytes memory sig = _signClaim(oraclePk, BOUNTY_ID, r2, b2, 11, 2, sigExpiry);
         escrow.submitBountyClaimWithSig(BOUNTY_ID, r2, b2, 11, 2, sigExpiry, sig);
 
-        uint256 coauthorShare = (uint256(101) * 3333) / 10_000;
-        uint256 winnerShare = 101 - coauthorShare;
+        uint256 coauthorShare = (uint256(1_000_101) * 3333) / 10_000;
+        uint256 winnerShare = 1_000_101 - coauthorShare;
 
         vm.prank(coauthor);
         escrow.withdraw();
@@ -390,8 +399,8 @@ contract BountyEscrowTest is Test {
         uint256 amount2,
         uint16 splitBps
     ) public {
-        uint256 a1 = bound(amount1, 1, 1_000_000e6);
-        uint256 a2 = bound(amount2, 1, 1_000_000e6);
+        uint256 a1 = bound(amount1, escrow.MIN_CONTRIBUTION_USDC(), 1_000_000e6);
+        uint256 a2 = bound(amount2, escrow.MIN_CONTRIBUTION_USDC(), 1_000_000e6);
         uint16 b0 = uint16(bound(splitBps, 1, 9_999));
         uint16 b1 = 10_000 - b0;
 
@@ -440,6 +449,125 @@ contract BountyEscrowTest is Test {
         assertEq(usdc.balanceOf(winner) + usdc.balanceOf(coauthor), a1 + a2);
         assertEq(usdc.balanceOf(address(escrow)), 0);
     }
+
+    function test_High10_ChallengeAndOwnerCancelPendingClaimWorkWhilePaused() public {
+        uint64 deadline = uint64(block.timestamp + 7 days);
+        _createBounty(BOUNTY_ID, funder1, deadline, 200e6);
+
+        address[] memory recipients = new address[](1);
+        recipients[0] = stranger;
+        uint16[] memory bps = new uint16[](1);
+        bps[0] = 10_000;
+
+        uint256 sigExpiry = block.timestamp + 1 hours;
+        bytes memory sig = _signClaim(oraclePk, BOUNTY_ID, recipients, bps, 99, 501, sigExpiry);
+        escrow.submitBountyClaimWithSig(BOUNTY_ID, recipients, bps, 99, 501, sigExpiry, sig);
+
+        // Owner pauses during compromised-oracle incident
+        escrow.pause();
+
+        // Contributor can still challenge while paused
+        vm.startPrank(funder1);
+        usdc.approve(address(escrow), escrow.challengeBondUsdc());
+        escrow.challengeBountyClaim(BOUNTY_ID);
+        vm.stopPrank();
+
+        // Even after challenge window expires while paused, owner can cancel pending claim & refund bond
+        vm.warp(block.timestamp + escrow.challengeWindowSeconds() + 1);
+        escrow.ownerCancelPendingClaim(BOUNTY_ID);
+
+        (, , , BountyEscrow.BountyStatus status, , ) = escrow.bounties(BOUNTY_ID);
+        assertEq(uint8(status), uint8(BountyEscrow.BountyStatus.Cancelled));
+        assertEq(escrow.claimChallengeBond(BOUNTY_ID), 0);
+        assertEq(usdc.balanceOf(funder1), 10_000e6 - 200e6);
+
+        vm.prank(funder1);
+        escrow.refund(BOUNTY_ID);
+        assertEq(usdc.balanceOf(funder1), 10_000e6);
+
+        // Also test cancelling an unchallenged pending claim while paused after window expiry
+        bytes32 bounty2 = keccak256("high10-unchallenged");
+        escrow.unpause();
+        _createBounty(bounty2, funder2, uint64(block.timestamp + 7 days), 100e6);
+        sigExpiry = block.timestamp + 1 hours;
+        bytes memory sig2 = _signClaim(oraclePk, bounty2, recipients, bps, 100, 502, sigExpiry);
+        escrow.submitBountyClaimWithSig(bounty2, recipients, bps, 100, 502, sigExpiry, sig2);
+
+        escrow.pause();
+        vm.warp(block.timestamp + escrow.challengeWindowSeconds() + 1);
+        escrow.ownerCancelPendingClaim(bounty2);
+
+        escrow.unpause();
+        vm.expectRevert(BountyEscrow.ClaimNotPending.selector);
+        escrow.finalizeBountyClaim(bounty2);
+
+        vm.prank(funder2);
+        escrow.refund(bounty2);
+        assertEq(usdc.balanceOf(funder2), 10_000e6);
+    }
+
+    function test_High11_Rejects1WeiGriefingAndForfeitsBogusChallengeBond() public {
+        uint64 deadline = uint64(block.timestamp + 7 days);
+        uint256 minAmt = escrow.MIN_CONTRIBUTION_USDC();
+
+        // 1-wei initialAmount rejected in createBountyWithSig (with valid oracle sig)
+        uint256 nonce = nextCreateNonce++;
+        uint256 sigExpiry = block.timestamp + 1 hours;
+        bytes memory sig = _signCreate(oraclePk, BOUNTY_ID, funder1, deadline, nonce, sigExpiry);
+        vm.startPrank(funder1);
+        usdc.approve(address(escrow), minAmt);
+        vm.expectRevert(
+            abi.encodeWithSelector(BountyEscrow.ContributionBelowMinimum.selector, 1, minAmt)
+        );
+        escrow.createBountyWithSig(BOUNTY_ID, funder1, deadline, 1, nonce, sigExpiry, sig);
+
+        // Valid creation with 100 USDC
+        usdc.approve(address(escrow), 100e6);
+        escrow.createBountyWithSig(BOUNTY_ID, funder1, deadline, 100e6, nonce, sigExpiry, sig);
+        vm.stopPrank();
+
+        // 1-wei and 999_999-wei griefing in fundBounty rejected
+        vm.startPrank(stranger);
+        usdc.approve(address(escrow), minAmt);
+        vm.expectRevert(
+            abi.encodeWithSelector(BountyEscrow.ContributionBelowMinimum.selector, 1, minAmt)
+        );
+        escrow.fundBounty(BOUNTY_ID, 1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                BountyEscrow.ContributionBelowMinimum.selector,
+                minAmt - 1,
+                minAmt
+            )
+        );
+        escrow.fundBounty(BOUNTY_ID, minAmt - 1);
+        vm.stopPrank();
+
+        // Bogus challenge forfeits challengeBondUsdc to PR recipients on resolveChallenge(false)
+        escrow.setChallengeBondUsdc(15e6);
+        assertEq(escrow.challengeBondUsdc(), 15e6);
+
+        address[] memory recipients = new address[](1);
+        recipients[0] = winner;
+        uint16[] memory bps = new uint16[](1);
+        bps[0] = 10_000;
+        sigExpiry = block.timestamp + 1 hours;
+        bytes memory claimSig = _signClaim(oraclePk, BOUNTY_ID, recipients, bps, 77, 601, sigExpiry);
+        escrow.submitBountyClaimWithSig(BOUNTY_ID, recipients, bps, 77, 601, sigExpiry, claimSig);
+
+        vm.startPrank(funder1);
+        usdc.approve(address(escrow), 15e6);
+        escrow.challengeBountyClaim(BOUNTY_ID);
+        vm.stopPrank();
+
+        escrow.resolveChallenge(BOUNTY_ID, false);
+        assertEq(escrow.claimable(winner), 115e6);
+        vm.prank(winner);
+        escrow.withdraw();
+        assertEq(usdc.balanceOf(winner), 115e6);
+        assertEq(usdc.balanceOf(address(escrow)), 0);
+    }
 }
 
 contract BountyEscrowHandler is Test {
@@ -458,6 +586,7 @@ contract BountyEscrowHandler is Test {
     uint256 public totalDeposited;
     uint256 public totalWithdrawn;
     uint256 public totalRefunded;
+    uint256 public totalActiveChallengeBonds;
 
     constructor(MockUSDC usdc_, BountyEscrow escrow_, address owner_, uint256 oraclePk_) {
         usdc = usdc_;
@@ -595,15 +724,26 @@ contract BountyEscrowHandler is Test {
 
         (, , , uint64 executableAt, bool challenged) = escrow.getPendingClaim(bountyId);
         if (challenged) {
+            uint256 activeBond = escrow.claimChallengeBond(bountyId);
+            bool rejectClaim = modeSeed % 2 == 0;
             vm.prank(owner);
-            escrow.resolveChallenge(bountyId, modeSeed % 2 == 0);
+            escrow.resolveChallenge(bountyId, rejectClaim);
+            totalActiveChallengeBonds -= activeBond;
+            if (!rejectClaim) {
+                totalDeposited += activeBond;
+            }
             return;
         }
 
         if (modeSeed % 3 == 0 && block.timestamp < executableAt) {
             address challenger = _bountyContributors[bountyId][0];
-            vm.prank(challenger);
+            uint256 bond = escrow.challengeBondUsdc();
+            usdc.mint(challenger, bond);
+            vm.startPrank(challenger);
+            usdc.approve(address(escrow), bond);
             escrow.challengeBountyClaim(bountyId);
+            vm.stopPrank();
+            totalActiveChallengeBonds += bond;
             return;
         }
 
@@ -706,11 +846,11 @@ contract BountyEscrowInvariantTest is Test {
 
         assertEq(
             usdc.balanceOf(address(escrow)),
-            totalEscrowedAcrossOpenAndPending + totalClaimable
+            totalEscrowedAcrossOpenAndPending + totalClaimable + handler.totalActiveChallengeBonds()
         );
         assertEq(
             usdc.balanceOf(address(escrow)) + handler.totalWithdrawn() + handler.totalRefunded(),
-            handler.totalDeposited()
+            handler.totalDeposited() + handler.totalActiveChallengeBonds()
         );
     }
 }

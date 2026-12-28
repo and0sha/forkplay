@@ -10,6 +10,7 @@ export interface PutObjectInput {
   key: string;
   body: Buffer;
   contentType: string;
+  purpose?: UploadPurpose;
 }
 
 export interface PutObjectResult {
@@ -29,6 +30,8 @@ export interface PresignUploadInput {
   key: string;
   contentType: string;
   sizeBytes: number;
+  purpose?: UploadPurpose;
+  contentDisposition?: string;
   expiresInSeconds?: number;
 }
 
@@ -50,6 +53,24 @@ export interface StorageAdapter {
 }
 
 const SAFE_SEGMENT_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/;
+const ATTACHMENT_PURPOSES = new Set<UploadPurpose>([
+  "BUILD_BINARY",
+  "SOURCE_ARCHIVE",
+  "SANDBOX_BUNDLE",
+]);
+
+function assertSafeHeaderValue(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      `${label} contains invalid control characters`,
+    );
+  }
+  return trimmed;
+}
 
 /**
  * Normalizes and validates a storage key against path traversal, null bytes,
@@ -344,6 +365,7 @@ export class S3R2StorageAdapter implements StorageAdapter {
     canonicalUri: string;
     payloadHash: string;
     contentType?: string;
+    contentDisposition?: string;
     now?: Date;
   }): Record<string, string> {
     const now = params.now ?? new Date();
@@ -355,8 +377,17 @@ export class S3R2StorageAdapter implements StorageAdapter {
       "x-amz-content-sha256": params.payloadHash,
       "x-amz-date": amzDate,
     };
-    if (params.contentType) {
-      headerMap["content-type"] = params.contentType;
+    const safeContentType = params.contentType
+      ? assertSafeHeaderValue(params.contentType, "contentType")
+      : undefined;
+    if (safeContentType) {
+      headerMap["content-type"] = safeContentType;
+    }
+    const safeDisposition = params.contentDisposition
+      ? assertSafeHeaderValue(params.contentDisposition, "contentDisposition")
+      : undefined;
+    if (safeDisposition) {
+      headerMap["content-disposition"] = safeDisposition;
     }
 
     const sortedKeys = Object.keys(headerMap).sort();
@@ -390,8 +421,11 @@ export class S3R2StorageAdapter implements StorageAdapter {
       "x-amz-date": amzDate,
       Authorization: authorization,
     };
-    if (params.contentType) {
-      out["Content-Type"] = params.contentType;
+    if (safeContentType) {
+      out["Content-Type"] = safeContentType;
+    }
+    if (safeDisposition) {
+      out["Content-Disposition"] = safeDisposition;
     }
     return out;
   }
@@ -400,11 +434,14 @@ export class S3R2StorageAdapter implements StorageAdapter {
     const safeKey = normalizeStorageKey(input.key);
     const { url, canonicalUri } = this.buildObjectEndpoint(safeKey);
     const payloadHash = sha256Hex(input.body);
+    const contentDisposition =
+      input.purpose && ATTACHMENT_PURPOSES.has(input.purpose) ? "attachment" : undefined;
     const headers = this.signHeaders({
       method: "PUT",
       canonicalUri,
       payloadHash,
       contentType: input.contentType,
+      contentDisposition,
     });
 
     const res = await fetch(url, {
@@ -484,30 +521,58 @@ export class S3R2StorageAdapter implements StorageAdapter {
 
   async createPresignedUploadUrl(input: PresignUploadInput): Promise<PresignUploadResult> {
     const safeKey = normalizeStorageKey(input.key);
+    const safeContentType = assertSafeHeaderValue(input.contentType, "contentType");
+    if (!Number.isInteger(input.sizeBytes) || input.sizeBytes <= 0) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "sizeBytes must be a positive integer",
+      );
+    }
+    const contentLength = String(input.sizeBytes);
+    const rawDisposition =
+      input.contentDisposition ??
+      (input.purpose && ATTACHMENT_PURPOSES.has(input.purpose) ? "attachment" : undefined);
+    const safeDisposition = rawDisposition
+      ? assertSafeHeaderValue(rawDisposition, "contentDisposition")
+      : undefined;
+
     const { url, canonicalUri } = this.buildObjectEndpoint(safeKey);
     const expires = Math.max(60, Math.min(3600, input.expiresInSeconds ?? 600));
     const { amzDate, dateStamp } = toAmzDate(new Date());
     const credentialScope = `${dateStamp}/${this.region}/s3/aws4_request`;
+
+    const signedHeaderMap: Record<string, string> = {
+      "content-length": contentLength,
+      "content-type": safeContentType,
+      host: this.endpointUrl.host,
+    };
+    if (safeDisposition) {
+      signedHeaderMap["content-disposition"] = safeDisposition;
+    }
+
+    const sortedHeaderKeys = Object.keys(signedHeaderMap).sort();
+    const signedHeaders = sortedHeaderKeys.join(";");
+    const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${signedHeaderMap[k]}\n`).join("");
 
     const queryPairs: Array<[string, string]> = [
       ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
       ["X-Amz-Credential", `${this.accessKeyId}/${credentialScope}`],
       ["X-Amz-Date", amzDate],
       ["X-Amz-Expires", String(expires)],
-      ["X-Amz-SignedHeaders", "content-type;host"],
+      ["X-Amz-SignedHeaders", signedHeaders],
     ].sort((a, b) => a[0]!.localeCompare(b[0]!)) as Array<[string, string]>;
 
     const canonicalQueryString = queryPairs
       .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
       .join("&");
 
-    const canonicalHeaders = `content-type:${input.contentType}\nhost:${this.endpointUrl.host}\n`;
     const canonicalRequest = [
       "PUT",
       canonicalUri,
       canonicalQueryString,
       canonicalHeaders,
-      "content-type;host",
+      signedHeaders,
       "UNSIGNED-PAYLOAD",
     ].join("\n");
 
@@ -523,14 +588,20 @@ export class S3R2StorageAdapter implements StorageAdapter {
 
     const signedUrl = `${url.origin}${canonicalUri}?${canonicalQueryString}&X-Amz-Signature=${signature}`;
 
+    const headers: Record<string, string> = {
+      "Content-Type": safeContentType,
+      "Content-Length": contentLength,
+    };
+    if (safeDisposition) {
+      headers["Content-Disposition"] = safeDisposition;
+    }
+
     return {
       storageBackend: "S3_R2",
       storageKey: safeKey,
       uploadUrl: signedUrl,
       method: "PUT",
-      headers: {
-        "Content-Type": input.contentType,
-      },
+      headers,
       publicUrl: this.buildPublicUrl(safeKey),
     };
   }

@@ -7,6 +7,7 @@ export const TOTAL_BPS = 10_000;
 export const MAX_DAG_DEPTH = 8;
 export const MAX_CURATOR_BPS = 200;
 export const MAX_UPSTREAM_BPS = 5_000;
+export const MIN_DIRECT_PARENT_BPS = 100;
 export const MAX_PROTOCOL_FEE_BPS = 500;
 export const USDC_BASE_UNIT = 1_000_000n;
 export const USDC_DECIMALS = 6;
@@ -161,6 +162,21 @@ function findRootEntry(
   return atRootDepth.length === 1 ? atRootDepth[0] : undefined;
 }
 
+export function computeRequiredUpstreamBps(
+  depth: number,
+  parentEffectiveMin: number,
+  rootFloor: number,
+): number {
+  let required = parentEffectiveMin;
+  if (depth >= 2 && rootFloor > 0) {
+    const rootPlusDirect = Math.min(MAX_UPSTREAM_BPS, rootFloor + MIN_DIRECT_PARENT_BPS);
+    if (rootPlusDirect > required) {
+      required = rootPlusDirect;
+    }
+  }
+  return required;
+}
+
 /**
  * Exact TypeScript mirror of `RevenueSplitDAG.sol` v2 flattened split calculation.
  * Guarantees:
@@ -233,6 +249,16 @@ export function computeFlattenedSplits(
     throw new Error(`Max DAG depth (${MAX_DAG_DEPTH}) exceeded at depth ${depth}`);
   }
 
+  if (
+    input.rootMinUpstreamBps !== undefined &&
+    (!Number.isInteger(input.rootMinUpstreamBps) ||
+      input.rootMinUpstreamBps < 0 ||
+      input.rootMinUpstreamBps > MAX_UPSTREAM_BPS)
+  ) {
+    throw new Error(`rootMinUpstreamBps must be an integer between 0 and ${MAX_UPSTREAM_BPS}`);
+  }
+
+  let parentEffectiveMin = 0;
   if (input.parentMinUpstreamBps !== undefined) {
     if (
       !Number.isInteger(input.parentMinUpstreamBps) ||
@@ -246,20 +272,16 @@ export function computeFlattenedSplits(
         `Insufficient minUpstreamBps (${input.minUpstreamBps}): parent requires at least ${input.parentMinUpstreamBps}`,
       );
     }
-    if (input.upstreamBps < input.parentMinUpstreamBps) {
-      throw new Error(
-        `Insufficient upstreamBps (${input.upstreamBps}): parent requires at least ${input.parentMinUpstreamBps}`,
-      );
-    }
+    parentEffectiveMin = input.parentMinUpstreamBps;
   }
 
-  if (
-    input.rootMinUpstreamBps !== undefined &&
-    (!Number.isInteger(input.rootMinUpstreamBps) ||
-      input.rootMinUpstreamBps < 0 ||
-      input.rootMinUpstreamBps > MAX_UPSTREAM_BPS)
-  ) {
-    throw new Error(`rootMinUpstreamBps must be an integer between 0 and ${MAX_UPSTREAM_BPS}`);
+  const rootFloor =
+    input.rootMinUpstreamBps ?? (parentDepth === 0 ? (input.parentMinUpstreamBps ?? 0) : 0);
+  const requiredUpstream = computeRequiredUpstreamBps(depth, parentEffectiveMin, rootFloor);
+  if (input.upstreamBps < requiredUpstream) {
+    throw new Error(
+      `Insufficient upstreamBps (${input.upstreamBps}): requires at least ${requiredUpstream}`,
+    );
   }
 
   const parentSum = parentSource.reduce((acc, s) => acc + s.bps, 0);
@@ -303,16 +325,31 @@ export function computeFlattenedSplits(
     if (pinRoot) {
       const pinnedRoot = Math.min(rootFloor, input.upstreamBps);
       const remainingUpstream = input.upstreamBps - pinnedRoot;
+      const directParentEntry = parentSource[0];
+      const directParentFloor =
+        directParentEntry !== undefined && directParentEntry !== rootEntry
+          ? Math.min(remainingUpstream, MIN_DIRECT_PARENT_BPS)
+          : 0;
+      const distributableNonRoot = remainingUpstream - directParentFloor;
       const nonRootParentSum = TOTAL_BPS - rootParentBps;
 
       for (const pEntry of parentSource) {
         const parentRecipient = normalizeValidAddress(pEntry.recipient);
-        const scaled =
-          pEntry === rootEntry
-            ? pinnedRoot
-            : nonRootParentSum > 0
-              ? Math.floor((pEntry.bps * remainingUpstream) / nonRootParentSum)
+        let scaled: number;
+        if (pEntry === rootEntry) {
+          scaled = pinnedRoot;
+        } else if (pEntry === directParentEntry) {
+          const extra =
+            nonRootParentSum > 0
+              ? Math.floor((pEntry.bps * distributableNonRoot) / nonRootParentSum)
               : 0;
+          scaled = directParentFloor + extra;
+        } else {
+          scaled =
+            nonRootParentSum > 0
+              ? Math.floor((pEntry.bps * distributableNonRoot) / nonRootParentSum)
+              : 0;
+        }
         if (scaled > 0) {
           allocated += scaled;
           internalSplits.push({
@@ -423,7 +460,7 @@ export function buildFlattenedSplitsFromChain(
       rootMinUpstreamBps,
     });
 
-    effectiveParentMin = nodeMin;
+    effectiveParentMin = Math.max(effectiveParentMin, nodeMin);
   }
 
   const stripSynthetic = (entries: FlattenedSplitEntry[]): FlattenedSplitEntry[] =>

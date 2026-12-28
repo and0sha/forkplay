@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { and, eq, gt, inArray } from "drizzle-orm";
+import { z } from "zod";
 import {
   ApiErrorCode,
   DirectUploadJsonRequestSchema,
@@ -36,6 +37,23 @@ const INLINE_SAFE_MEDIA_MIMES = new Set([
   "video/mp4",
   "video/webm",
 ]);
+
+const SafeMimeTypeSchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(120)
+  .refine(
+    (val) =>
+      // eslint-disable-next-line no-control-regex
+      !/[\u0000-\u001f\u007f]/.test(val) &&
+      /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+(?:\s*;\s*[^\r\n]*)?$/.test(val),
+    { message: "Invalid or unsafe MIME type" },
+  );
+
+const AssetIdParamsSchema = z.object({
+  assetId: z.string().uuid(),
+});
 
 function stripBase64DataUrlPrefix(raw: string): string {
   const trimmed = raw.trim();
@@ -129,8 +147,10 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
         if (fields.filename?.trim()) {
           filename = fields.filename.trim();
         }
-        if (fields.mimeType?.trim()) {
-          mimeType = fields.mimeType.trim();
+        if (fields.mimeType !== undefined && fields.mimeType.trim()) {
+          mimeType = SafeMimeTypeSchema.parse(fields.mimeType);
+        } else {
+          mimeType = SafeMimeTypeSchema.parse(mimeType);
         }
         if (fields.purpose) {
           purpose = UploadPurposeSchema.parse(fields.purpose);
@@ -141,7 +161,7 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
       } else {
         const body = DirectUploadJsonRequestSchema.parse(request.body);
         filename = body.filename;
-        mimeType = body.mimeType;
+        mimeType = SafeMimeTypeSchema.parse(body.mimeType);
         purpose = body.purpose;
         projectSlug = body.projectSlug;
         const cleanB64 = stripBase64DataUrlPrefix(body.dataBase64);
@@ -177,7 +197,7 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
         purpose,
       });
 
-      if (scan.status === "INFECTED") {
+      if (scan.status === "INFECTED" || scan.status === "FAILED") {
         // Ensure nothing remains on storage and record quarantined metadata
         await storage.deleteObject(storageKey).catch(() => undefined);
         const [blockedRow] = await db
@@ -192,7 +212,7 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
             mimeType,
             sizeBytes: scan.sizeBytes,
             sha256: scan.sha256,
-            scanStatus: "INFECTED",
+            scanStatus: scan.status,
             scanEngine: scan.engine,
             scanDetailJson: {
               reasons: scan.reasons,
@@ -202,13 +222,13 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
           .returning();
 
         throw new AppError(
-          422,
-          ApiErrorCode.UNSAFE_LINK,
+          scan.status === "INFECTED" ? 422 : 502,
+          scan.status === "INFECTED" ? ApiErrorCode.UNSAFE_LINK : ApiErrorCode.INTERNAL_ERROR,
           scan.reasons.join("; ") || "Uploaded file blocked by malware scanner",
           {
             assetId: blockedRow?.id,
             sha256: scan.sha256,
-            scanStatus: "INFECTED",
+            scanStatus: scan.status,
             reasons: scan.reasons,
           },
         );
@@ -218,6 +238,7 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
         key: storageKey,
         body: bytes,
         contentType: mimeType,
+        purpose,
       });
 
       const [asset] = await db
@@ -247,6 +268,7 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/uploads/presign", async (request) => {
     const user = await requireAuth(request);
     const body = PresignUploadRequestSchema.parse(request.body);
+    const safeMimeType = SafeMimeTypeSchema.parse(body.mimeType);
 
     if (body.sizeBytes > env.MAX_UPLOAD_BYTES) {
       throw new AppError(
@@ -265,15 +287,194 @@ export async function uploadRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
-    await resolveProjectAccessForUpload(body.projectSlug, user.id, Boolean(user.isModerator));
+    const projectId = await resolveProjectAccessForUpload(
+      body.projectSlug,
+      user.id,
+      Boolean(user.isModerator),
+    );
+
+    const safeFilename = sanitizeUploadFilename(body.filename);
+    const storage = getStorageAdapter();
+    const storageKey = buildStorageKey(body.purpose, safeFilename);
+    const presigned = await storage.createPresignedUploadUrl({
+      key: storageKey,
+      contentType: safeMimeType,
+      sizeBytes: body.sizeBytes,
+      purpose: body.purpose,
+    });
+
+    const [pendingAsset] = await db
+      .insert(uploadedAssets)
+      .values({
+        uploaderId: user.id,
+        projectId,
+        storageBackend: presigned.storageBackend,
+        storageKey: presigned.storageKey,
+        publicUrl: presigned.publicUrl,
+        originalFilename: safeFilename,
+        mimeType: safeMimeType,
+        sizeBytes: body.sizeBytes,
+        sha256: body.sha256 ?? "",
+        scanStatus: "PENDING",
+        scanEngine: "pending",
+        scanDetailJson: {
+          expectedSizeBytes: body.sizeBytes,
+          purpose: body.purpose,
+        },
+      })
+      .returning();
+
+    return {
+      ...presigned,
+      assetId: pendingAsset!.id,
+    };
+  });
+
+  app.post("/api/uploads/presign/:assetId/complete", async (request) => {
+    const user = await requireAuth(request);
+    const { assetId } = AssetIdParamsSchema.parse(request.params);
+
+    const [asset] = await db
+      .select()
+      .from(uploadedAssets)
+      .where(eq(uploadedAssets.id, assetId))
+      .limit(1);
+
+    if (!asset) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, "Presigned upload asset not found");
+    }
+
+    if (asset.uploaderId !== user.id && !user.isModerator) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "Only the uploader or a moderator can finalize this upload",
+      );
+    }
+
+    if (asset.scanStatus === "CLEAN") {
+      return { asset: toUploadedAssetSummary(asset) };
+    }
+    if (asset.scanStatus === "INFECTED") {
+      throw new AppError(422, ApiErrorCode.UNSAFE_LINK, "Upload was blocked by malware scanner");
+    }
 
     const storage = getStorageAdapter();
-    const storageKey = buildStorageKey(body.purpose, body.filename);
-    return storage.createPresignedUploadUrl({
-      key: storageKey,
-      contentType: body.mimeType,
-      sizeBytes: body.sizeBytes,
+    const obj = await storage.getObjectStream(asset.storageKey);
+    if (!obj) {
+      await db
+        .update(uploadedAssets)
+        .set({
+          scanStatus: "FAILED",
+          scanEngine: "presign-complete",
+          scanDetailJson: { reason: "Uploaded object not found in storage" },
+        })
+        .where(eq(uploadedAssets.id, asset.id));
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, "Uploaded object not found in storage");
+    }
+
+    const detail = (asset.scanDetailJson ?? {}) as {
+      expectedSizeBytes?: number;
+      purpose?: UploadPurpose;
+    };
+    const expectedSizeBytes =
+      typeof detail.expectedSizeBytes === "number" ? detail.expectedSizeBytes : asset.sizeBytes;
+
+    if (obj.buffer.length > env.MAX_UPLOAD_BYTES) {
+      await storage.deleteObject(asset.storageKey).catch(() => undefined);
+      await db
+        .update(uploadedAssets)
+        .set({
+          scanStatus: "FAILED",
+          publicUrl: `quarantined://${asset.storageKey}`,
+          sizeBytes: obj.buffer.length,
+          scanEngine: "presign-complete",
+          scanDetailJson: { reason: `File exceeds MAX_UPLOAD_BYTES (${env.MAX_UPLOAD_BYTES})` },
+        })
+        .where(eq(uploadedAssets.id, asset.id));
+      throw new AppError(
+        413,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Uploaded object exceeds maximum size (${env.MAX_UPLOAD_BYTES} bytes)`,
+      );
+    }
+
+    if (expectedSizeBytes > 0 && obj.buffer.length > expectedSizeBytes) {
+      await storage.deleteObject(asset.storageKey).catch(() => undefined);
+      await db
+        .update(uploadedAssets)
+        .set({
+          scanStatus: "FAILED",
+          publicUrl: `quarantined://${asset.storageKey}`,
+          sizeBytes: obj.buffer.length,
+          scanEngine: "presign-complete",
+          scanDetailJson: {
+            reason: `Actual object size (${obj.buffer.length}) exceeds declared sizeBytes (${expectedSizeBytes})`,
+          },
+        })
+        .where(eq(uploadedAssets.id, asset.id));
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Uploaded object size exceeds declared presigned sizeBytes",
+      );
+    }
+
+    const purposeParse = UploadPurposeSchema.safeParse(detail.purpose);
+    const purpose: UploadPurpose = purposeParse.success ? purposeParse.data : "BUILD_BINARY";
+
+    const scan = await defaultMalwareScanner.scan({
+      bytes: obj.buffer,
+      filename: asset.originalFilename,
+      mimeType: asset.mimeType,
+      purpose,
     });
+
+    if (scan.status === "INFECTED" || scan.status === "FAILED") {
+      await storage.deleteObject(asset.storageKey).catch(() => undefined);
+      await db
+        .update(uploadedAssets)
+        .set({
+          scanStatus: scan.status,
+          publicUrl: `quarantined://${asset.storageKey}`,
+          sizeBytes: scan.sizeBytes,
+          sha256: scan.sha256,
+          scanEngine: scan.engine,
+          scanDetailJson: {
+            reasons: scan.reasons,
+            ...scan.details,
+          },
+        })
+        .where(eq(uploadedAssets.id, asset.id));
+
+      throw new AppError(
+        scan.status === "INFECTED" ? 422 : 502,
+        scan.status === "INFECTED" ? ApiErrorCode.UNSAFE_LINK : ApiErrorCode.INTERNAL_ERROR,
+        scan.reasons.join("; ") || "Uploaded file blocked by malware scanner",
+        {
+          assetId: asset.id,
+          sha256: scan.sha256,
+          scanStatus: scan.status,
+          reasons: scan.reasons,
+        },
+      );
+    }
+
+    const [updated] = await db
+      .update(uploadedAssets)
+      .set({
+        sizeBytes: scan.sizeBytes,
+        sha256: scan.sha256,
+        scanStatus: "CLEAN",
+        scanEngine: scan.engine,
+        scanDetailJson: scan.details,
+      })
+      .where(eq(uploadedAssets.id, asset.id))
+      .returning();
+
+    return {
+      asset: toUploadedAssetSummary(updated!),
+    };
   });
 
   app.get("/api/uploads/files/*", async (request, reply) => {

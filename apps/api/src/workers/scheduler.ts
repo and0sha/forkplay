@@ -1,11 +1,24 @@
 import { Queue, Worker } from "bullmq";
 import { Redis } from "ioredis";
-import { eq } from "drizzle-orm";
+import { and, eq, isNotNull, lte } from "drizzle-orm";
+import type { Hex } from "viem";
 import { OctokitClient } from "@forkplay/provenance";
 import { env } from "../config/env.js";
-import { bounties, bountySubmissions, db, projects } from "../db/index.js";
 import {
+  bounties,
+  bountySubmissions,
+  curationEntries,
+  db,
+  pendingSplitAttachments,
+  projects,
+} from "../db/index.js";
+import {
+  applyUpstreamSplitAttachedTx,
   contractAddresses,
+  executeFinalizeBountyClaim,
+  executePendingUpstreamSplitOnChain,
+  executeSetCurationLock,
+  executeSetListingBondLock,
   executeSubmitBountyClaimWithSig,
   isRpcAvailable,
   pollChainEvents,
@@ -19,6 +32,7 @@ import {
   type ExternalNotificationJobData,
 } from "../services/notifications/dispatcher.js";
 import { evaluateProjectUnlocks, revokeExpiredSubscriptions } from "../services/unlocks.js";
+import { runVisualEmbeddingBackfillBatch } from "../services/visual-search.js";
 
 export interface WorkerRuntimeStatus {
   mode: "bullmq" | "in-process" | "disabled";
@@ -101,6 +115,190 @@ export async function runIndexerPollJob(): Promise<void> {
   }
 }
 
+export async function runScheduledSplitAttachmentsJob(): Promise<number> {
+  const now = new Date();
+  const dueRows = await db
+    .select()
+    .from(pendingSplitAttachments)
+    .where(
+      and(
+        eq(pendingSplitAttachments.status, "SCHEDULED"),
+        lte(pendingSplitAttachments.executeAfter, now),
+      ),
+    )
+    .limit(50);
+
+  if (dueRows.length === 0) return 0;
+
+  const rpc = await isRpcAvailable();
+  if (!rpc.ok) return 0;
+
+  let executedCount = 0;
+
+  for (const row of dueRows) {
+    try {
+      const execRes = await executePendingUpstreamSplitOnChain(row.onChainChildId as Hex);
+
+      await db.transaction(async (tx) => {
+        const [childProj] = await tx
+          .select()
+          .from(projects)
+          .where(eq(projects.id, row.childProjectId))
+          .limit(1);
+        const [parentProj] = await tx
+          .select()
+          .from(projects)
+          .where(eq(projects.id, row.parentProjectId))
+          .limit(1);
+
+        await recordIndexedEventTx(tx, {
+          chainId: env.CHAIN_ID,
+          contractAddress: contractAddresses.revenueSplitDag,
+          eventName: "UpstreamSplitAttached",
+          txHash: execRes.txHash,
+          logIndex: execRes.logIndex,
+          blockNumber: execRes.blockNumber,
+          payloadJson: {
+            childId: row.onChainChildId,
+            parentId: execRes.parentId ?? row.onChainParentId,
+            upstreamBps: execRes.upstreamBps ?? row.upstreamBps,
+          },
+        });
+
+        if (childProj && parentProj) {
+          await applyUpstreamSplitAttachedTx(tx, {
+            childProj,
+            parentProj,
+            upstreamBps: execRes.upstreamBps ?? row.upstreamBps,
+            txHash: execRes.txHash,
+          });
+        } else {
+          await tx
+            .update(pendingSplitAttachments)
+            .set({
+              status: "EXECUTED",
+              executeTxHash: execRes.txHash.toLowerCase(),
+              executedAt: new Date(),
+              lastError: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(pendingSplitAttachments.id, row.id));
+        }
+      });
+
+      const [childProjAfter] = await db
+        .select({
+          onChainProjectId: projects.onChainProjectId,
+          listingBondStatus: projects.listingBondStatus,
+        })
+        .from(projects)
+        .where(eq(projects.id, row.childProjectId))
+        .limit(1);
+
+      if (childProjAfter?.onChainProjectId && childProjAfter.listingBondStatus === "BONDED") {
+        await executeSetListingBondLock(childProjAfter.onChainProjectId as Hex, false).catch(
+          () => undefined,
+        );
+      }
+
+      const activeStakes = await db
+        .select({ onChainStakeId: curationEntries.onChainStakeId })
+        .from(curationEntries)
+        .where(
+          and(
+            eq(curationEntries.projectId, row.childProjectId),
+            eq(curationEntries.status, "ACTIVE"),
+          ),
+        );
+      for (const stake of activeStakes) {
+        if (stake.onChainStakeId) {
+          await executeSetCurationLock(stake.onChainStakeId as Hex, false).catch(() => undefined);
+        }
+      }
+
+      executedCount += 1;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await db
+        .update(pendingSplitAttachments)
+        .set({
+          lastError: msg.slice(0, 1000),
+          updatedAt: new Date(),
+        })
+        .where(eq(pendingSplitAttachments.id, row.id));
+    }
+  }
+
+  return executedCount;
+}
+
+export async function runBountyFinalizationJob(): Promise<number> {
+  const now = new Date();
+  const dueBounties = await db
+    .select()
+    .from(bounties)
+    .where(
+      and(
+        eq(bounties.status, "PENDING_SETTLEMENT"),
+        isNotNull(bounties.executableAt),
+        lte(bounties.executableAt, now),
+        isNotNull(bounties.onChainBountyId),
+      ),
+    )
+    .limit(50);
+
+  if (dueBounties.length === 0) return 0;
+
+  const rpc = await isRpcAvailable();
+  if (!rpc.ok) return 0;
+
+  let finalizedCount = 0;
+
+  for (const bounty of dueBounties) {
+    if (!bounty.onChainBountyId) continue;
+    try {
+      const res = await executeFinalizeBountyClaim(bounty.onChainBountyId as Hex);
+      if (!res) continue;
+
+      await db.transaction(async (tx) => {
+        if (!res.alreadyClaimed && res.txHash) {
+          await recordIndexedEventTx(tx, {
+            chainId: env.CHAIN_ID,
+            contractAddress: contractAddresses.bountyEscrow,
+            eventName: "BountyClaimed",
+            txHash: res.txHash,
+            logIndex: res.logIndex,
+            blockNumber: res.blockNumber,
+            payloadJson: {
+              bountyId: bounty.onChainBountyId,
+            },
+          });
+        }
+
+        await tx
+          .update(bounties)
+          .set({
+            status: "CLAIMED",
+            executableAt: null,
+            ...(res.txHash ? { payoutTxHash: res.txHash.toLowerCase() } : {}),
+            updatedAt: new Date(),
+          })
+          .where(eq(bounties.id, bounty.id));
+      });
+
+      finalizedCount += 1;
+    } catch {
+      // Leave PENDING_SETTLEMENT for next scheduler tick
+    }
+  }
+
+  return finalizedCount;
+}
+
+export async function runVisualEmbeddingBackfillJob(): Promise<void> {
+  await runVisualEmbeddingBackfillBatch(50);
+}
+
 export async function runBountyPayoutRetryJob(data: BountyPayoutRetryJobData): Promise<void> {
   const [bounty] = await db.select().from(bounties).where(eq(bounties.id, data.bountyId)).limit(1);
 
@@ -179,6 +377,11 @@ export class BackgroundScheduler {
   };
   private intervals: NodeJS.Timeout[] = [];
   private runningIntervals = new Set<string>();
+  private inProcessRetryQueue: Array<{
+    data: BountyPayoutRetryJobData;
+    attempts: number;
+    nextRunAt: number;
+  }> = [];
   private queue: Queue | null = null;
   private worker: Worker | null = null;
   private queueConnection: Redis | null = null;
@@ -186,6 +389,10 @@ export class BackgroundScheduler {
 
   getStatus(): WorkerRuntimeStatus {
     return { ...this.status };
+  }
+
+  getInProcessRetryQueueSize(): number {
+    return this.inProcessRetryQueue.length;
   }
 
   private scheduleSafeInterval(name: string, fn: () => Promise<void>, everyMs: number): void {
@@ -212,7 +419,52 @@ export class BackgroundScheduler {
       });
       return true;
     }
-    return false;
+    const alreadyQueued = this.inProcessRetryQueue.some(
+      (item) => item.data.bountyId === data.bountyId,
+    );
+    if (!alreadyQueued && this.inProcessRetryQueue.length < 200) {
+      this.inProcessRetryQueue.push({
+        data,
+        attempts: 0,
+        nextRunAt: Date.now() + 5_000,
+      });
+    }
+    return true;
+  }
+
+  async processInProcessBountyRetries(nowMs = Date.now()): Promise<number> {
+    if (this.inProcessRetryQueue.length === 0) return 0;
+
+    let succeeded = 0;
+    const remaining: typeof this.inProcessRetryQueue = [];
+
+    for (const item of this.inProcessRetryQueue) {
+      if (item.nextRunAt > nowMs) {
+        remaining.push(item);
+        continue;
+      }
+      try {
+        await runBountyPayoutRetryJob(item.data);
+        succeeded += 1;
+      } catch (err) {
+        const nextAttempts = item.attempts + 1;
+        if (nextAttempts < 5) {
+          remaining.push({
+            data: item.data,
+            attempts: nextAttempts,
+            nextRunAt: nowMs + 5_000 * 2 ** nextAttempts,
+          });
+        } else {
+          console.error(
+            `[scheduler] Dropping in-process bounty-payout-retry for ${item.data.bountyId} after 5 attempts:`,
+            err,
+          );
+        }
+      }
+    }
+
+    this.inProcessRetryQueue = remaining;
+    return succeeded;
   }
 
   async start(): Promise<WorkerRuntimeStatus> {
@@ -248,6 +500,12 @@ export class BackgroundScheduler {
               await runGithubSyncJob();
             } else if (job.name === "indexer-poll") {
               await runIndexerPollJob();
+            } else if (job.name === "split-attachment") {
+              await runScheduledSplitAttachmentsJob();
+            } else if (job.name === "bounty-finalization") {
+              await runBountyFinalizationJob();
+            } else if (job.name === "visual-embedding-backfill") {
+              await runVisualEmbeddingBackfillJob();
             } else if (job.name === "notification-dispatch") {
               await deliverExternalNotification(job.data as ExternalNotificationJobData);
             } else if (job.name === "bounty-payout-retry") {
@@ -279,6 +537,21 @@ export class BackgroundScheduler {
           { every: 10_000 },
           { name: "indexer-poll", data: {} },
         );
+        await this.queue.upsertJobScheduler(
+          "split-attachment-scheduler",
+          { every: 30_000 },
+          { name: "split-attachment", data: {} },
+        );
+        await this.queue.upsertJobScheduler(
+          "bounty-finalization-scheduler",
+          { every: 30_000 },
+          { name: "bounty-finalization", data: {} },
+        );
+        await this.queue.upsertJobScheduler(
+          "visual-embedding-backfill-scheduler",
+          { every: 60_000 },
+          { name: "visual-embedding-backfill", data: {} },
+        );
 
         registerNotificationJobEnqueuer(async (jobData) => {
           if (!this.queue) return false;
@@ -300,6 +573,28 @@ export class BackgroundScheduler {
     this.scheduleSafeInterval("time-unlock", runTimeUnlockJob, 30_000);
     this.scheduleSafeInterval("github-sync", runGithubSyncJob, 120_000);
     this.scheduleSafeInterval("indexer-poll", runIndexerPollJob, 10_000);
+    this.scheduleSafeInterval(
+      "split-attachment",
+      async () => {
+        await runScheduledSplitAttachmentsJob();
+      },
+      30_000,
+    );
+    this.scheduleSafeInterval(
+      "bounty-finalization",
+      async () => {
+        await runBountyFinalizationJob();
+      },
+      30_000,
+    );
+    this.scheduleSafeInterval("visual-embedding-backfill", runVisualEmbeddingBackfillJob, 60_000);
+    this.scheduleSafeInterval(
+      "bounty-payout-retry-in-process",
+      async () => {
+        await this.processInProcessBountyRetries();
+      },
+      10_000,
+    );
 
     this.status = {
       mode: "in-process",
@@ -317,6 +612,7 @@ export class BackgroundScheduler {
     }
     this.intervals = [];
     this.runningIntervals.clear();
+    this.inProcessRetryQueue = [];
 
     if (this.worker) {
       await this.worker.close().catch(() => undefined);

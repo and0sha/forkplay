@@ -277,6 +277,7 @@ export const users = pgTable("users", {
   isVerifiedCreator: boolean("is_verified_creator").default(false).notNull(),
   isVerifiedCurator: boolean("is_verified_curator").default(false).notNull(),
   isModerator: boolean("is_moderator").default(false).notNull(),
+  tokenVersion: integer("token_version").default(0).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
@@ -1551,5 +1552,74 @@ export const multiplayerRooms = pgTable(
       "multiplayer_rooms_max_players_range",
       sql`${table.maxPlayers} >= 2 AND ${table.maxPlayers} <= 16`,
     ),
+  ],
+);
+
+// ==============================================================================
+// Wave 2 Security Tables (Subscription Payments Ledger & Pending Split Attachments)
+// ==============================================================================
+
+// 52. subscription_payments
+export const subscriptionPayments = pgTable(
+  "subscription_payments",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    subscriptionId: uuid("subscription_id")
+      .references(() => subscriptions.id, { onDelete: "cascade" })
+      .notNull(),
+    projectId: uuid("project_id")
+      .references(() => projects.id, { onDelete: "cascade" })
+      .notNull(),
+    tierId: uuid("tier_id")
+      .references(() => projectTiers.id, { onDelete: "cascade" })
+      .notNull(),
+    subscriberId: uuid("subscriber_id")
+      .references(() => users.id, { onDelete: "cascade" })
+      .notNull(),
+    paymentRail: varchar("payment_rail", { length: 32 }).notNull(),
+    amountUsdc: numeric("amount_usdc", { precision: 18, scale: 6 }).notNull(),
+    curatorRefId: uuid("curator_ref_id").references(() => users.id, { onDelete: "set null" }),
+    txHash: varchar("tx_hash", { length: 128 }).unique(),
+    externalPaymentId: varchar("external_payment_id", { length: 128 }).unique(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("subscription_payments_project_idx").on(table.projectId),
+    index("subscription_payments_subscriber_idx").on(table.subscriberId),
+    index("subscription_payments_curator_ref_idx").on(table.curatorRefId),
+    index("subscription_payments_created_idx").on(table.createdAt),
+  ],
+);
+
+// 53. pending_split_attachments
+export const pendingSplitAttachments = pgTable(
+  "pending_split_attachments",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    disputeId: uuid("dispute_id").references(() => disputes.id, { onDelete: "set null" }),
+    childProjectId: uuid("child_project_id")
+      .references(() => projects.id, { onDelete: "cascade" })
+      .notNull(),
+    parentProjectId: uuid("parent_project_id")
+      .references(() => projects.id, { onDelete: "cascade" })
+      .notNull(),
+    onChainChildId: varchar("on_chain_child_id", { length: 66 }).notNull(),
+    onChainParentId: varchar("on_chain_parent_id", { length: 66 }).notNull(),
+    upstreamBps: integer("upstream_bps").notNull(),
+    executeAfter: timestamp("execute_after", { withTimezone: true }).notNull(),
+    scheduleTxHash: varchar("schedule_tx_hash", { length: 128 }),
+    executeTxHash: varchar("execute_tx_hash", { length: 128 }),
+    status: varchar("status", { length: 32 }).default("SCHEDULED").notNull(),
+    lastError: text("last_error"),
+    executedAt: timestamp("executed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("pending_split_attachments_status_execute_after_idx").on(
+      table.status,
+      table.executeAfter,
+    ),
+    index("pending_split_attachments_child_idx").on(table.childProjectId),
   ],
 );

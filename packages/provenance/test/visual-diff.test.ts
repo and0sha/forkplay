@@ -5,6 +5,9 @@ import {
   computeDeterministicForkDiff,
   computeVisualEmbeddingFromBytes,
   computeVisualVectorFromPixels,
+  MAX_PNG_DIMENSION,
+  MAX_PNG_PIXELS,
+  tryDecodePng,
   VISUAL_EMBEDDING_DIM,
   visualCosineSimilarity,
 } from "../src/index.js";
@@ -199,5 +202,53 @@ describe("Visual Embeddings & Deterministic Fork Diff", () => {
     expect(diff.summaryText).toContain("Changed 3 file(s)");
     expect(diff.summaryText).toContain("onBoostRingEnter");
     expect(diff.summaryText).toContain("feat: add turbo boost rings");
+  });
+
+  it("HIGH-07: rejects >4MP PNGs, >4096 dimensions, and zlib decompression bombs cleanly without OOM", () => {
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const makeIhdr = (w: number, h: number) => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 6;
+      return ihdr;
+    };
+
+    // 1. >4MP pixel area (2049 x 2049 = 4,198,401 > 4,194,304) rejected before decompression
+    expect(MAX_PNG_PIXELS).toBe(4_194_304);
+    expect(MAX_PNG_DIMENSION).toBe(4096);
+    const over4MpPng = Buffer.concat([
+      sig,
+      pngChunk("IHDR", makeIhdr(2049, 2049)),
+      pngChunk("IDAT", deflateSync(Buffer.alloc(64))),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(tryDecodePng(over4MpPng)).toBeNull();
+    expect(computeVisualEmbeddingFromBytes(over4MpPng, "image/png").vector).toHaveLength(
+      VISUAL_EMBEDDING_DIM,
+    );
+
+    // 2. Single dimension > 4096 (4097 x 2) rejected before decompression
+    const overWidthPng = Buffer.concat([
+      sig,
+      pngChunk("IHDR", makeIhdr(4097, 2)),
+      pngChunk("IDAT", deflateSync(Buffer.alloc(64))),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(tryDecodePng(overWidthPng)).toBeNull();
+
+    // 3. Decompression bomb: small 16x16 IHDR (expected = 16 * (1 + 16*4) = 1040 bytes)
+    //    whose IDAT inflates to 8 MiB of zeros -> maxOutputLength aborts inflateSync cleanly
+    const bombPayload = deflateSync(Buffer.alloc(8 * 1024 * 1024));
+    const bombPng = Buffer.concat([
+      sig,
+      pngChunk("IHDR", makeIhdr(16, 16)),
+      pngChunk("IDAT", bombPayload),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(tryDecodePng(bombPng)).toBeNull();
+    const fallbackVec = computeVisualEmbeddingFromBytes(bombPng, "image/png");
+    expect(fallbackVec.vector).toHaveLength(VISUAL_EMBEDDING_DIM);
   });
 });

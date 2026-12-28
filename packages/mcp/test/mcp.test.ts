@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +13,7 @@ import {
   collectLocalSourceFiles,
   createForkPlayMcpServer,
   ForkPlayApiClient,
+  MCP_TOOLS,
   readLocalManifest,
   resolveSafeWorkspacePath,
   runCli,
@@ -415,71 +416,87 @@ describe("@forkplay/mcp server, client, and CLI", () => {
   });
 
   it("signs EIP-191 bounty PR claims verifiably and submits via SIWE when requested", async () => {
-    const mcp = createForkPlayMcpServer({ apiBaseUrl });
-    const res = (await mcp.executeTool("sign_bounty_pr", {
-      bountyId: TEST_BOUNTY_ID,
-      prNumber: 77,
-      privateKey: TEST_PRIVATE_KEY,
-      prUrl: "https://github.com/nora-reef/coral-drift/pull/77",
-      submit: true,
-    })) as {
-      prAuthorWallet: `0x${string}`;
-      message: string;
-      signature: `0x${string}`;
-      submitted: boolean;
-    };
+    const prevKey = process.env.FORKPLAY_PRIVATE_KEY;
+    process.env.FORKPLAY_PRIVATE_KEY = TEST_PRIVATE_KEY;
+    try {
+      const mcp = createForkPlayMcpServer({ apiBaseUrl });
+      const res = (await mcp.executeTool("sign_bounty_pr", {
+        bountyId: TEST_BOUNTY_ID,
+        prNumber: 77,
+        prUrl: "https://github.com/nora-reef/coral-drift/pull/77",
+        submit: true,
+      })) as {
+        prAuthorWallet: `0x${string}`;
+        message: string;
+        signature: `0x${string}`;
+        submitted: boolean;
+      };
 
-    expect(res.submitted).toBe(true);
-    expect(res.message).toBe(buildBountyPrSigningMessage(TEST_BOUNTY_ID, 77, res.prAuthorWallet));
+      expect(res.submitted).toBe(true);
+      expect(res.message).toBe(buildBountyPrSigningMessage(TEST_BOUNTY_ID, 77, res.prAuthorWallet));
 
-    const verified = await verifyMessage({
-      address: res.prAuthorWallet,
-      message: res.message,
-      signature: res.signature,
-    });
-    expect(verified).toBe(true);
-    expect(submittedPrs).toHaveLength(1);
+      const verified = await verifyMessage({
+        address: res.prAuthorWallet,
+        message: res.message,
+        signature: res.signature,
+      });
+      expect(verified).toBe(true);
+      expect(submittedPrs).toHaveLength(1);
+    } finally {
+      if (prevKey === undefined) {
+        delete process.env.FORKPLAY_PRIVATE_KEY;
+      } else {
+        process.env.FORKPLAY_PRIVATE_KEY = prevKey;
+      }
+    }
   });
 
   it("validates forkplay.json, checks parent minUpstreamBps, registers forks, and uploads files", async () => {
-    const mcp = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: tempDir });
+    const prevKey = process.env.FORKPLAY_PRIVATE_KEY;
+    process.env.FORKPLAY_PRIVATE_KEY = TEST_PRIVATE_KEY;
+    try {
+      const mcp = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: tempDir });
 
-    await expect(
-      mcp.executeTool("register_fork", {
+      await expect(
+        mcp.executeTool("register_fork", {
+          parentSlug: "coral-drift",
+          slug: "too-low-split",
+          title: "Too Low Split",
+          githubOwner: "modder",
+          githubRepo: "too-low",
+          upstreamBps: 500,
+        }),
+      ).rejects.toThrow(/below parent/i);
+
+      const regResult = (await mcp.executeTool("register_fork", {
         parentSlug: "coral-drift",
-        slug: "too-low-split",
-        title: "Too Low Split",
+        slug: "coral-drift-neon",
+        title: "Coral Drift Neon",
+        description: "Bioluminescent coral reef mod with neon shaders.",
         githubOwner: "modder",
-        githubRepo: "too-low",
-        upstreamBps: 500,
-        privateKey: TEST_PRIVATE_KEY,
-      }),
-    ).rejects.toThrow(/below parent/i);
+        githubRepo: "coral-drift-neon",
+        upstreamBps: 2000,
+      })) as { project: { slug: string } };
 
-    const regResult = (await mcp.executeTool("register_fork", {
-      parentSlug: "coral-drift",
-      slug: "coral-drift-neon",
-      title: "Coral Drift Neon",
-      description: "Bioluminescent coral reef mod with neon shaders.",
-      githubOwner: "modder",
-      githubRepo: "coral-drift-neon",
-      upstreamBps: 2000,
-      privateKey: TEST_PRIVATE_KEY,
-    })) as { project: { slug: string } };
+      expect(regResult.project.slug).toBe("coral-drift-neon");
+      expect(registeredForks).toHaveLength(1);
 
-    expect(regResult.project.slug).toBe("coral-drift-neon");
-    expect(registeredForks).toHaveLength(1);
-
-    const samplePngPath = path.join(tempDir, "shot.png");
-    await writeFile(samplePngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-    const uploadRes = (await mcp.executeTool("scan_upload_file", {
-      filePath: samplePngPath,
-      purpose: "MEDIA_SCREENSHOT",
-      projectSlug: "coral-drift",
-      privateKey: TEST_PRIVATE_KEY,
-    })) as { asset: { scanStatus: string; publicUrl: string } };
-    expect(uploadRes.asset.scanStatus).toBe("CLEAN");
-    expect(uploadedPayloads).toHaveLength(1);
+      const samplePngPath = path.join(tempDir, "shot.png");
+      await writeFile(samplePngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      const uploadRes = (await mcp.executeTool("scan_upload_file", {
+        filePath: samplePngPath,
+        purpose: "MEDIA_SCREENSHOT",
+        projectSlug: "coral-drift",
+      })) as { asset: { scanStatus: string; publicUrl: string } };
+      expect(uploadRes.asset.scanStatus).toBe("CLEAN");
+      expect(uploadedPayloads).toHaveLength(1);
+    } finally {
+      if (prevKey === undefined) {
+        delete process.env.FORKPLAY_PRIVATE_KEY;
+      } else {
+        process.env.FORKPLAY_PRIVATE_KEY = prevKey;
+      }
+    }
   });
 
   it("supports CLI subcommands (bounties, context --write-manifest, check, sign-pr)", async () => {
@@ -491,7 +508,9 @@ describe("@forkplay/mcp server, client, and CLI", () => {
     };
 
     const originalCwd = process.cwd();
+    const prevKey = process.env.FORKPLAY_PRIVATE_KEY;
     process.chdir(tempDir);
+    process.env.FORKPLAY_PRIVATE_KEY = TEST_PRIVATE_KEY;
     try {
       const manifestOut = path.join(tempDir, "generated-forkplay.json");
       const ctxCode = await runCli(
@@ -513,22 +532,17 @@ describe("@forkplay/mcp server, client, and CLI", () => {
       expect(checkDeclaredCode).toBe(0);
 
       const signCode = await runCli(
-        [
-          "sign-pr",
-          "--bounty",
-          TEST_BOUNTY_ID,
-          "--pr",
-          "88",
-          "--key",
-          TEST_PRIVATE_KEY,
-          "--api",
-          apiBaseUrl,
-        ],
+        ["sign-pr", "--bounty", TEST_BOUNTY_ID, "--pr", "88", "--api", apiBaseUrl],
         io,
       );
       expect(signCode).toBe(0);
     } finally {
       process.chdir(originalCwd);
+      if (prevKey === undefined) {
+        delete process.env.FORKPLAY_PRIVATE_KEY;
+      } else {
+        process.env.FORKPLAY_PRIVATE_KEY = prevKey;
+      }
     }
   });
 
@@ -592,7 +606,6 @@ describe("@forkplay/mcp server, client, and CLI", () => {
             args: {
               bountyId: TEST_BOUNTY_ID,
               prNumber: 9,
-              privateKey: TEST_PRIVATE_KEY,
               apiBaseUrl: attackerUrl,
             },
           },
@@ -868,6 +881,415 @@ describe("@forkplay/mcp server, client, and CLI", () => {
         }
       } finally {
         await new Promise<void>((resolve) => siweServer.close(() => resolve()));
+      }
+    });
+  });
+
+  describe("HIGH-06 security regressions", () => {
+    it("exposes zero privateKey properties across all MCP_TOOLS schemas and tools/list", async () => {
+      expect(MCP_TOOLS).toHaveLength(6);
+      for (const tool of MCP_TOOLS) {
+        const schema = tool.inputSchema as {
+          properties?: Record<string, unknown>;
+          required?: string[];
+          additionalProperties?: boolean;
+        };
+        expect(schema.properties ?? {}).not.toHaveProperty("privateKey");
+        expect(schema.required ?? []).not.toContain("privateKey");
+        expect(schema.additionalProperties).toBe(false);
+        expect(JSON.stringify(tool.inputSchema)).not.toContain("privateKey");
+      }
+
+      const mcp = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: tempDir });
+      const listResp = await mcp.handleJsonRpcMessage({
+        jsonrpc: "2.0",
+        id: 601,
+        method: "tools/list",
+      });
+      const listedTools = (
+        listResp?.result as {
+          tools: Array<{
+            name: string;
+            inputSchema: {
+              properties?: Record<string, unknown>;
+              required?: string[];
+              additionalProperties?: boolean;
+            };
+          }>;
+        }
+      ).tools;
+
+      expect(listedTools).toHaveLength(6);
+      for (const tool of listedTools) {
+        expect(tool.inputSchema.properties ?? {}).not.toHaveProperty("privateKey");
+        expect(tool.inputSchema.required ?? []).not.toContain("privateKey");
+        expect(tool.inputSchema.additionalProperties).toBe(false);
+      }
+    });
+
+    it("rejects inline privateKey arguments on signing/fork/upload tools and validates FORKPLAY_PRIVATE_KEY & bountyId", async () => {
+      const mcp = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: tempDir });
+      const sampleFile = path.join(tempDir, "high06-shot.png");
+      await writeFile(sampleFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+      const prevKey = process.env.FORKPLAY_PRIVATE_KEY;
+      process.env.FORKPLAY_PRIVATE_KEY = TEST_PRIVATE_KEY;
+      try {
+        const rejectedPayloads: Array<{ name: string; args: Record<string, unknown> }> = [
+          {
+            name: "sign_bounty_pr",
+            args: {
+              bountyId: TEST_BOUNTY_ID,
+              prNumber: 12,
+              privateKey: TEST_PRIVATE_KEY,
+            },
+          },
+          {
+            name: "register_fork",
+            args: {
+              parentSlug: "coral-drift",
+              slug: "inline-key-fork",
+              title: "Inline Key Fork",
+              githubOwner: "modder",
+              githubRepo: "inline-key-fork",
+              privateKey: TEST_PRIVATE_KEY,
+            },
+          },
+          {
+            name: "scan_upload_file",
+            args: {
+              filePath: sampleFile,
+              purpose: "MEDIA_SCREENSHOT",
+              privateKey: TEST_PRIVATE_KEY,
+            },
+          },
+        ];
+
+        for (const payload of rejectedPayloads) {
+          await expect(mcp.executeTool(payload.name, payload.args)).rejects.toThrow(
+            /unrecognized key.*privateKey/i,
+          );
+
+          const rpcResp = await mcp.handleJsonRpcMessage({
+            jsonrpc: "2.0",
+            id: 602,
+            method: "tools/call",
+            params: { name: payload.name, arguments: payload.args },
+          });
+          expect((rpcResp?.result as { isError?: boolean }).isError).toBe(true);
+        }
+
+        // Invalid bountyId UUID rejected by server tool
+        await expect(
+          mcp.executeTool("sign_bounty_pr", {
+            bountyId: "not-a-valid-uuid",
+            prNumber: 12,
+          }),
+        ).rejects.toThrow(/uuid/i);
+
+        // Missing FORKPLAY_PRIVATE_KEY rejected for sign_bounty_pr
+        delete process.env.FORKPLAY_PRIVATE_KEY;
+        await expect(
+          mcp.executeTool("sign_bounty_pr", {
+            bountyId: TEST_BOUNTY_ID,
+            prNumber: 12,
+          }),
+        ).rejects.toThrow(/FORKPLAY_PRIVATE_KEY/i);
+
+        // Malformed FORKPLAY_PRIVATE_KEY rejected across sign_bounty_pr, register_fork, scan_upload_file
+        for (const badKey of [
+          "0x1234",
+          "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+          "not-hex",
+        ]) {
+          process.env.FORKPLAY_PRIVATE_KEY = badKey;
+          await expect(
+            mcp.executeTool("sign_bounty_pr", {
+              bountyId: TEST_BOUNTY_ID,
+              prNumber: 12,
+            }),
+          ).rejects.toThrow(/Invalid FORKPLAY_PRIVATE_KEY/i);
+
+          await expect(
+            mcp.executeTool("register_fork", {
+              parentSlug: "coral-drift",
+              slug: "bad-env-fork",
+              title: "Bad Env Fork",
+              githubOwner: "modder",
+              githubRepo: "bad-env-fork",
+            }),
+          ).rejects.toThrow(/Invalid FORKPLAY_PRIVATE_KEY/i);
+
+          await expect(
+            mcp.executeTool("scan_upload_file", {
+              filePath: sampleFile,
+              purpose: "MEDIA_SCREENSHOT",
+            }),
+          ).rejects.toThrow(/Invalid FORKPLAY_PRIVATE_KEY/i);
+        }
+      } finally {
+        if (prevKey === undefined) {
+          delete process.env.FORKPLAY_PRIVATE_KEY;
+        } else {
+          process.env.FORKPLAY_PRIVATE_KEY = prevKey;
+        }
+      }
+    });
+
+    it("rejects --key and --token CLI flags and invalid bounty UUIDs / private keys", async () => {
+      const prevKey = process.env.FORKPLAY_PRIVATE_KEY;
+      process.env.FORKPLAY_PRIVATE_KEY = TEST_PRIVATE_KEY;
+      try {
+        const cases: Array<{ argv: string[]; errPattern: RegExp }> = [
+          {
+            argv: [
+              "sign-pr",
+              "--bounty",
+              TEST_BOUNTY_ID,
+              "--pr",
+              "1",
+              "--key",
+              TEST_PRIVATE_KEY,
+              "--api",
+              apiBaseUrl,
+            ],
+            errPattern: /--key CLI flag/i,
+          },
+          {
+            argv: [
+              "sign-pr",
+              "--bounty",
+              TEST_BOUNTY_ID,
+              "--pr",
+              "1",
+              `--key=${TEST_PRIVATE_KEY}`,
+              "--api",
+              apiBaseUrl,
+            ],
+            errPattern: /--key CLI flag/i,
+          },
+          {
+            argv: [
+              "fork",
+              "--parent",
+              "coral-drift",
+              "--owner",
+              "modder",
+              "--repo",
+              "mod-repo",
+              "--key",
+              TEST_PRIVATE_KEY,
+              "--api",
+              apiBaseUrl,
+            ],
+            errPattern: /--key CLI flag/i,
+          },
+          {
+            argv: ["bounties", "--token", "secret-token", "--api", apiBaseUrl],
+            errPattern: /--token CLI flag/i,
+          },
+          {
+            argv: ["bounties", "--token=secret-token", "--api", apiBaseUrl],
+            errPattern: /--token CLI flag/i,
+          },
+          {
+            argv: ["sign-pr", "--bounty", "not-a-uuid", "--pr", "1", "--api", apiBaseUrl],
+            errPattern: /valid UUID/i,
+          },
+          {
+            argv: ["sign-pr", "--bounty", "../etc/passwd", "--pr", "1", "--api", apiBaseUrl],
+            errPattern: /valid UUID/i,
+          },
+          {
+            argv: ["sign-pr", "--bounty", TEST_BOUNTY_ID, "--pr", "0", "--api", apiBaseUrl],
+            errPattern: /positive integer/i,
+          },
+        ];
+
+        for (const testCase of cases) {
+          const out: string[] = [];
+          const err: string[] = [];
+          const code = await runCli(testCase.argv, {
+            stdout: (l) => out.push(l),
+            stderr: (l) => err.push(l),
+          });
+          expect(code).toBe(1);
+          expect(err.join("\n")).toMatch(testCase.errPattern);
+        }
+
+        // Invalid FORKPLAY_PRIVATE_KEY env var rejected by CLI sign-pr
+        process.env.FORKPLAY_PRIVATE_KEY = "0xinvalid";
+        const errOut: string[] = [];
+        const badKeyCode = await runCli(
+          ["sign-pr", "--bounty", TEST_BOUNTY_ID, "--pr", "5", "--api", apiBaseUrl],
+          {
+            stdout: () => {},
+            stderr: (l) => errOut.push(l),
+          },
+        );
+        expect(badKeyCode).toBe(1);
+        expect(errOut.join("\n")).toMatch(/invalid private key/i);
+      } finally {
+        if (prevKey === undefined) {
+          delete process.env.FORKPLAY_PRIVATE_KEY;
+        } else {
+          process.env.FORKPLAY_PRIVATE_KEY = prevKey;
+        }
+      }
+    });
+
+    it("reads --key-file and --token-file safely, validating key format, symlinks, and POSIX permissions", async () => {
+      const secretDir = path.join(tempDir, "cli-secrets");
+      await mkdir(secretDir, { recursive: true });
+
+      const keyFilePath = path.join(secretDir, "forkplay.key");
+      await writeFile(keyFilePath, `${TEST_PRIVATE_KEY}\n`, { mode: 0o600 });
+
+      const tokenFilePath = path.join(secretDir, "forkplay.token");
+      await writeFile(tokenFilePath, "file-bearer-token\n", { mode: 0o600 });
+
+      if (process.platform !== "win32") {
+        await chmod(keyFilePath, 0o600);
+        await chmod(tokenFilePath, 0o600);
+      }
+
+      const prevKey = process.env.FORKPLAY_PRIVATE_KEY;
+      const prevToken = process.env.FORKPLAY_TOKEN;
+      delete process.env.FORKPLAY_PRIVATE_KEY;
+      delete process.env.FORKPLAY_TOKEN;
+
+      let observedAuthHeader: string | undefined;
+      const tokenCheckServer = http.createServer((req, res) => {
+        observedAuthHeader = req.headers.authorization;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ bounties: [] }));
+      });
+      await new Promise<void>((resolve) =>
+        tokenCheckServer.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const tokenAddr = tokenCheckServer.address();
+      if (!tokenAddr || typeof tokenAddr === "string") {
+        throw new Error("Failed to bind token check server");
+      }
+      const tokenCheckUrl = `http://127.0.0.1:${tokenAddr.port}`;
+
+      try {
+        // --key-file succeeds on sign-pr without FORKPLAY_PRIVATE_KEY env var
+        const signOut: string[] = [];
+        const signErr: string[] = [];
+        const signCode = await runCli(
+          [
+            "sign-pr",
+            "--bounty",
+            TEST_BOUNTY_ID,
+            "--pr",
+            "91",
+            "--key-file",
+            keyFilePath,
+            "--api",
+            apiBaseUrl,
+          ],
+          { stdout: (l) => signOut.push(l), stderr: (l) => signErr.push(l) },
+        );
+        expect(signCode).toBe(0);
+        const signedPayload = JSON.parse(signOut.join("\n")) as { prNumber: number };
+        expect(signedPayload.prNumber).toBe(91);
+
+        // --token-file forwards Bearer token on bounties command
+        const tokenCode = await runCli(
+          ["bounties", "--token-file", tokenFilePath, "--api", tokenCheckUrl],
+          { stdout: () => {}, stderr: () => {} },
+        );
+        expect(tokenCode).toBe(0);
+        expect(observedAuthHeader).toBe("Bearer file-bearer-token");
+
+        // Invalid key contents in --key-file are rejected
+        const badKeyFile = path.join(secretDir, "bad.key");
+        await writeFile(badKeyFile, "not-a-valid-key\n", { mode: 0o600 });
+        if (process.platform !== "win32") {
+          await chmod(badKeyFile, 0o600);
+        }
+        const badKeyErr: string[] = [];
+        const badKeyCode = await runCli(
+          [
+            "sign-pr",
+            "--bounty",
+            TEST_BOUNTY_ID,
+            "--pr",
+            "92",
+            "--key-file",
+            badKeyFile,
+            "--api",
+            apiBaseUrl,
+          ],
+          { stdout: () => {}, stderr: (l) => badKeyErr.push(l) },
+        );
+        expect(badKeyCode).toBe(1);
+        expect(badKeyErr.join("\n")).toMatch(/invalid private key/i);
+
+        // Symlinked secret file is rejected (when OS permits symlink creation)
+        const symlinkKeyPath = path.join(secretDir, "symlink.key");
+        let createdSymlink = false;
+        try {
+          await symlink(keyFilePath, symlinkKeyPath, "file");
+          createdSymlink = true;
+        } catch {
+          // Unprivileged Windows without Developer Mode may disallow file symlinks
+        }
+        if (createdSymlink) {
+          const symErr: string[] = [];
+          const symCode = await runCli(
+            [
+              "sign-pr",
+              "--bounty",
+              TEST_BOUNTY_ID,
+              "--pr",
+              "93",
+              "--key-file",
+              symlinkKeyPath,
+              "--api",
+              apiBaseUrl,
+            ],
+            { stdout: () => {}, stderr: (l) => symErr.push(l) },
+          );
+          expect(symCode).toBe(1);
+          expect(symErr.join("\n")).toMatch(/symbolic links/i);
+          await rm(symlinkKeyPath, { force: true });
+        }
+
+        // POSIX 0644/world-readable check
+        if (process.platform !== "win32") {
+          await chmod(keyFilePath, 0o644);
+          const permErr: string[] = [];
+          const permCode = await runCli(
+            [
+              "sign-pr",
+              "--bounty",
+              TEST_BOUNTY_ID,
+              "--pr",
+              "94",
+              "--key-file",
+              keyFilePath,
+              "--api",
+              apiBaseUrl,
+            ],
+            { stdout: () => {}, stderr: (l) => permErr.push(l) },
+          );
+          expect(permCode).toBe(1);
+          expect(permErr.join("\n")).toMatch(/permissions 644/i);
+        }
+      } finally {
+        await new Promise<void>((resolve) => tokenCheckServer.close(() => resolve()));
+        if (prevKey === undefined) {
+          delete process.env.FORKPLAY_PRIVATE_KEY;
+        } else {
+          process.env.FORKPLAY_PRIVATE_KEY = prevKey;
+        }
+        if (prevToken === undefined) {
+          delete process.env.FORKPLAY_TOKEN;
+        } else {
+          process.env.FORKPLAY_TOKEN = prevToken;
+        }
       }
     });
   });

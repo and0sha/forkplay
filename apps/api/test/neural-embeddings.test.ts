@@ -18,6 +18,7 @@ import {
   embedImageGemini,
   embedTextGemini,
   shutdownNeuralWorker,
+  STARTUP_TIMEOUT_MS,
   validateSvgSafety,
 } from "../src/services/neural-embeddings.js";
 import {
@@ -97,6 +98,7 @@ describe("Milestone 1: Multimodal Neural Embeddings (BGE-M3 + SigLIP + Gemini)",
     });
     expect(explicitNeural.EMBEDDING_PROVIDER).toBe("neural-local");
     expect(explicitNeural.VISUAL_EMBEDDING_PROVIDER).toBe("neural-local");
+    expect(STARTUP_TIMEOUT_MS).toBeGreaterThanOrEqual(150_000);
 
     const geminiCfg = loadEnv({
       NODE_ENV: "test",
@@ -442,5 +444,5 @@ describe("Milestone 1: Multimodal Neural Embeddings (BGE-M3 + SigLIP + Gemini)",
     } finally {
       restoreEnv();
     }
-  }, 90_000);
+  }, 180_000);
 });

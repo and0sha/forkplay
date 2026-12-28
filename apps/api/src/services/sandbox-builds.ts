@@ -1,11 +1,14 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { inflateRawSync } from "node:zlib";
+import { promisify } from "node:util";
+import { inflateRaw, inflateRawSync } from "node:zlib";
 import { ApiErrorCode, type SandboxRuntimeType } from "@forkplay/shared";
 import { DANGEROUS_EXECUTABLE_EXTENSIONS } from "@forkplay/provenance";
 import { env } from "../config/env.js";
 import { AppError } from "../utils/errors.js";
+
+const inflateRawAsync = promisify(inflateRaw);
 
 export const MAX_SANDBOX_ZIP_ENTRIES = 200;
 
@@ -136,10 +139,17 @@ export function normalizeSandboxAssetPath(
   return normalized;
 }
 
-export function extractZipEntriesSafe(
+interface ParsedZipMetaEntry {
+  normalizedName: string;
+  compressionMethod: number;
+  uncompressedSize: number;
+  payload: Buffer;
+}
+
+function parseZipMetaForSandbox(
   zipBuffer: Buffer,
   options?: { maxEntries?: number; maxTotalBytes?: number },
-): Map<string, Buffer> {
+): { metaEntries: ParsedZipMetaEntry[]; maxTotalBytes: number } {
   const maxEntries = options?.maxEntries ?? MAX_SANDBOX_ZIP_ENTRIES;
   const maxTotalBytes = options?.maxTotalBytes ?? env.MAX_UPLOAD_BYTES * 2;
 
@@ -181,9 +191,17 @@ export function extractZipEntriesSafe(
     );
   }
 
-  const files = new Map<string, Buffer>();
+  if (entryCount === 0 && (centralDirOffset !== 0 || centralDirSize !== 0)) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      "Unexpected preamble bytes before empty ZIP archive",
+    );
+  }
+
+  const metaEntries: ParsedZipMetaEntry[] = [];
   let cursor = centralDirOffset;
-  let totalUncompressedBytes = 0;
+  let minLocalOffset = Number.POSITIVE_INFINITY;
 
   for (let idx = 0; idx < entryCount; idx += 1) {
     if (cursor + 46 > centralDirOffset + centralDirSize) {
@@ -208,6 +226,10 @@ export function extractZipEntriesSafe(
       throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Truncated ZIP entry metadata");
     }
 
+    if (localHeaderOffset < minLocalOffset) {
+      minLocalOffset = localHeaderOffset;
+    }
+
     const rawName = zipBuffer.subarray(nameStart, nameEnd).toString("utf8");
     cursor = nameEnd + extraLen + commentLen;
 
@@ -222,17 +244,6 @@ export function extractZipEntriesSafe(
     }
 
     const normalizedName = normalizeSandboxAssetPath(rawName, { decodeUri: false });
-
-    if (
-      uncompressedSize > maxTotalBytes ||
-      totalUncompressedBytes + uncompressedSize > maxTotalBytes
-    ) {
-      throw new AppError(
-        400,
-        ApiErrorCode.VALIDATION_ERROR,
-        `Sandbox ZIP exceeds uncompressed byte limit (${maxTotalBytes} bytes)`,
-      );
-    }
 
     if (localHeaderOffset + 30 > zipBuffer.length) {
       throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Corrupt ZIP local header offset");
@@ -250,27 +261,64 @@ export function extractZipEntriesSafe(
       throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Truncated ZIP compressed payload");
     }
 
-    const payload = zipBuffer.subarray(dataStart, dataEnd);
-    let content: Buffer;
+    metaEntries.push({
+      normalizedName,
+      compressionMethod,
+      uncompressedSize,
+      payload: zipBuffer.subarray(dataStart, dataEnd),
+    });
+  }
 
-    if (compressionMethod === 0) {
-      content = Buffer.from(payload);
-    } else if (compressionMethod === 8) {
+  if (entryCount > 0 && minLocalOffset !== 0) {
+    throw new AppError(
+      400,
+      ApiErrorCode.VALIDATION_ERROR,
+      "Unexpected preamble bytes before ZIP local file header",
+    );
+  }
+
+  return { metaEntries, maxTotalBytes };
+}
+
+export function extractZipEntriesSafe(
+  zipBuffer: Buffer,
+  options?: { maxEntries?: number; maxTotalBytes?: number },
+): Map<string, Buffer> {
+  const { metaEntries, maxTotalBytes } = parseZipMetaForSandbox(zipBuffer, options);
+  const files = new Map<string, Buffer>();
+  let totalUncompressedBytes = 0;
+
+  for (const entry of metaEntries) {
+    if (
+      entry.uncompressedSize > maxTotalBytes ||
+      totalUncompressedBytes + entry.uncompressedSize > maxTotalBytes
+    ) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Sandbox ZIP exceeds uncompressed byte limit (${maxTotalBytes} bytes)`,
+      );
+    }
+
+    let content: Buffer;
+    if (entry.compressionMethod === 0) {
+      content = Buffer.from(entry.payload);
+    } else if (entry.compressionMethod === 8) {
       const remaining = maxTotalBytes - totalUncompressedBytes;
       try {
-        content = inflateRawSync(payload, { maxOutputLength: remaining });
+        content = inflateRawSync(entry.payload, { maxOutputLength: remaining });
       } catch {
         throw new AppError(
           400,
           ApiErrorCode.VALIDATION_ERROR,
-          `Failed to extract ZIP entry "${normalizedName}" or entry exceeded size limit`,
+          `Failed to extract ZIP entry "${entry.normalizedName}" or entry exceeded size limit`,
         );
       }
     } else {
       throw new AppError(
         400,
         ApiErrorCode.VALIDATION_ERROR,
-        `Unsupported ZIP compression method (${compressionMethod}) for "${normalizedName}"`,
+        `Unsupported ZIP compression method (${entry.compressionMethod}) for "${entry.normalizedName}"`,
       );
     }
 
@@ -283,10 +331,139 @@ export function extractZipEntriesSafe(
       );
     }
 
-    files.set(normalizedName, content);
+    files.set(entry.normalizedName, content);
   }
 
   return files;
+}
+
+export async function extractZipEntriesSafeAsync(
+  zipBuffer: Buffer,
+  options?: { maxEntries?: number; maxTotalBytes?: number },
+): Promise<Map<string, Buffer>> {
+  const { metaEntries, maxTotalBytes } = parseZipMetaForSandbox(zipBuffer, options);
+  const files = new Map<string, Buffer>();
+  let totalUncompressedBytes = 0;
+
+  for (const entry of metaEntries) {
+    if (
+      entry.uncompressedSize > maxTotalBytes ||
+      totalUncompressedBytes + entry.uncompressedSize > maxTotalBytes
+    ) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Sandbox ZIP exceeds uncompressed byte limit (${maxTotalBytes} bytes)`,
+      );
+    }
+
+    let content: Buffer;
+    if (entry.compressionMethod === 0) {
+      content = Buffer.from(entry.payload);
+    } else if (entry.compressionMethod === 8) {
+      const remaining = maxTotalBytes - totalUncompressedBytes;
+      try {
+        content = await inflateRawAsync(entry.payload, { maxOutputLength: remaining });
+      } catch {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          `Failed to extract ZIP entry "${entry.normalizedName}" or entry exceeded size limit`,
+        );
+      }
+    } else {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Unsupported ZIP compression method (${entry.compressionMethod}) for "${entry.normalizedName}"`,
+      );
+    }
+
+    totalUncompressedBytes += content.length;
+    if (totalUncompressedBytes > maxTotalBytes) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `Sandbox ZIP exceeds uncompressed byte limit (${maxTotalBytes} bytes)`,
+      );
+    }
+
+    files.set(entry.normalizedName, content);
+  }
+
+  return files;
+}
+
+const SANDBOX_ZIP_CACHE_MAX_ENTRIES = 32;
+const SANDBOX_ZIP_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+const SANDBOX_ZIP_CACHE_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
+
+interface SandboxZipCacheEntry {
+  entries: Map<string, Buffer>;
+  totalBytes: number;
+}
+
+const sandboxZipCache = new Map<string, SandboxZipCacheEntry>();
+let sandboxZipCacheBytes = 0;
+
+export function clearSandboxZipCache(): void {
+  sandboxZipCache.clear();
+  sandboxZipCacheBytes = 0;
+}
+
+function setSandboxZipCacheEntry(key: string, entries: Map<string, Buffer>): void {
+  let entryBytes = 0;
+  for (const buf of entries.values()) {
+    entryBytes += buf.length;
+  }
+  if (entryBytes > SANDBOX_ZIP_CACHE_MAX_BUNDLE_BYTES) {
+    return;
+  }
+
+  const existing = sandboxZipCache.get(key);
+  if (existing) {
+    sandboxZipCacheBytes -= existing.totalBytes;
+    sandboxZipCache.delete(key);
+  }
+
+  while (
+    sandboxZipCache.size >= SANDBOX_ZIP_CACHE_MAX_ENTRIES ||
+    sandboxZipCacheBytes + entryBytes > SANDBOX_ZIP_CACHE_MAX_BYTES
+  ) {
+    const oldestKey = sandboxZipCache.keys().next().value;
+    if (!oldestKey) break;
+    const evicted = sandboxZipCache.get(oldestKey);
+    if (evicted) {
+      sandboxZipCacheBytes -= evicted.totalBytes;
+    }
+    sandboxZipCache.delete(oldestKey);
+  }
+
+  sandboxZipCache.set(key, { entries, totalBytes: entryBytes });
+  sandboxZipCacheBytes += entryBytes;
+}
+
+export async function getCachedSandboxZipEntries(params: {
+  projectId: string;
+  updatedAt: Date;
+  bundleStorageKey: string;
+}): Promise<Map<string, Buffer> | null> {
+  const cacheKey = `${params.projectId}:${params.updatedAt.toISOString()}:${params.bundleStorageKey}`;
+  const cached = sandboxZipCache.get(cacheKey);
+  if (cached) {
+    sandboxZipCache.delete(cacheKey);
+    sandboxZipCache.set(cacheKey, cached);
+    return cached.entries;
+  }
+
+  const zipBuf = await readSandboxBundleBuffer(params.bundleStorageKey);
+  if (!zipBuf) {
+    return null;
+  }
+
+  const entries = await extractZipEntriesSafeAsync(zipBuf);
+  setSandboxZipCacheEntry(cacheKey, entries);
+  return entries;
 }
 
 function sha256Hex(data: string | Buffer): string {
@@ -357,6 +534,7 @@ async function readS3BundleBuffer(key: string): Promise<Buffer | null> {
       "x-amz-content-sha256": payloadHash,
       Authorization: authorization,
     },
+    signal: AbortSignal.timeout(15_000),
   });
 
   if (!res.ok) {
