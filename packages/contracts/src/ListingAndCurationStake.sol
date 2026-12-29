@@ -21,8 +21,10 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     uint16 public constant TOTAL_BPS = 10_000;
+    uint16 public constant MAX_SLASHER_BPS = 5000;
     uint64 public constant UNBONDING_PERIOD = 7 days;
     uint64 public constant BOND_CLEAN_PERIOD = 30 days;
+    uint64 public constant SLASH_LOCK_DELAY = 1 days;
 
     struct ListingBond {
         address depositor;
@@ -53,7 +55,9 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     mapping(address => bool) public authorizedLockers;
     mapping(address => bool) public authorizedSlashers;
     mapping(bytes32 => ListingBond) public listingBonds;
+    mapping(bytes32 => uint64) public listingBondLockedAt;
     mapping(bytes32 => CurationStake) public curationStakes;
+    mapping(bytes32 => uint64) public curationStakeLockedAt;
     mapping(bytes32 => mapping(address => uint256)) public activeCuratorProjectStakeCount;
     mapping(address => uint256) public withdrawableRefunds;
 
@@ -67,11 +71,14 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
     error BondNotActive();
     error BondNotSlashed();
     error BondLocked();
+    error BondNotLocked();
     error BondCleanPeriodActive();
     error StakeAlreadyActive();
     error StakeSlashed();
     error StakeNotActive();
     error StakeLocked();
+    error StakeNotLocked();
+    error SlashDelayActive();
     error UnstakeAlreadyRequested();
     error UnstakeNotRequested();
     error UnbondingPeriodActive();
@@ -195,7 +202,11 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         if (address(splitDag) != address(0)) {
             address registeredPayout = splitDag.getPayout(projectId);
             bool isPrivileged = msg.sender == owner() || authorizedLockers[msg.sender];
-            if (!isPrivileged && (registeredPayout == address(0) || registeredPayout != msg.sender)) {
+            if (
+                !isPrivileged &&
+                (registeredPayout == address(0) ||
+                    (registeredPayout != msg.sender && depositor != registeredPayout))
+            ) {
                 revert Unauthorized();
             }
         }
@@ -219,6 +230,11 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         if (msg.sender != owner() && !authorizedLockers[msg.sender]) revert Unauthorized();
         ListingBond storage bond = listingBonds[projectId];
         if (!bond.active) revert BondNotActive();
+        if (locked && !bond.locked) {
+            listingBondLockedAt[projectId] = uint64(block.timestamp);
+        } else if (!locked) {
+            listingBondLockedAt[projectId] = 0;
+        }
         bond.locked = locked;
         emit ListingBondLockUpdated(projectId, locked);
     }
@@ -235,7 +251,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         if (!bond.active) revert BondNotActive();
         if (bond.locked) revert BondLocked();
 
-        if (msg.sender != owner() && !authorizedSlashers[msg.sender]) {
+        if (msg.sender != owner()) {
             if (msg.sender != bond.depositor) revert Unauthorized();
             if (block.timestamp < bond.postedAt + BOND_CLEAN_PERIOD) revert BondCleanPeriodActive();
         }
@@ -245,6 +261,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         bond.active = false;
         bond.amount = 0;
         bond.postedAt = 0;
+        listingBondLockedAt[projectId] = 0;
         totalAccountedUsdc -= amount;
 
         usdc.safeTransfer(depositor, amount);
@@ -262,6 +279,22 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         ListingBond storage bond = listingBonds[projectId];
         if (!bond.active) revert BondNotActive();
 
+        if (msg.sender != owner()) {
+            if (!bond.locked) revert BondNotLocked();
+            uint64 lockedAt = listingBondLockedAt[projectId];
+            if (lockedAt == 0 || block.timestamp < lockedAt + SLASH_LOCK_DELAY) {
+                revert SlashDelayActive();
+            }
+            address projectPayout =
+                address(splitDag) != address(0) ? splitDag.getPayout(projectId) : address(0);
+            if (
+                target != protocolTreasury &&
+                (projectPayout == address(0) || target != projectPayout)
+            ) {
+                revert Unauthorized();
+            }
+        }
+
         address depositor = bond.depositor;
         uint256 amount = bond.amount;
         bond.active = false;
@@ -269,6 +302,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         bond.slashed = true;
         bond.amount = 0;
         bond.postedAt = 0;
+        listingBondLockedAt[projectId] = 0;
         totalAccountedUsdc -= amount;
 
         usdc.safeTransfer(target, amount);
@@ -324,6 +358,11 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         if (msg.sender != owner() && !authorizedLockers[msg.sender]) revert Unauthorized();
         CurationStake storage stake = curationStakes[stakeId];
         if (!stake.active) revert StakeNotActive();
+        if (locked && !stake.locked) {
+            curationStakeLockedAt[stakeId] = uint64(block.timestamp);
+        } else if (!locked) {
+            curationStakeLockedAt[stakeId] = 0;
+        }
         stake.locked = locked;
         emit CurationLockUpdated(stakeId, locked);
     }
@@ -374,6 +413,23 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         if (!stake.active) revert StakeNotActive();
 
         bytes32 projectId = stake.projectId;
+        if (msg.sender != owner()) {
+            if (slashBps > MAX_SLASHER_BPS) revert InvalidSlashBps(slashBps);
+            if (!stake.locked) revert StakeNotLocked();
+            uint64 lockedAt = curationStakeLockedAt[stakeId];
+            if (lockedAt == 0 || block.timestamp < lockedAt + SLASH_LOCK_DELAY) {
+                revert SlashDelayActive();
+            }
+            address projectPayout =
+                address(splitDag) != address(0) ? splitDag.getPayout(projectId) : address(0);
+            if (
+                target != protocolTreasury &&
+                (projectPayout == address(0) || target != projectPayout)
+            ) {
+                revert Unauthorized();
+            }
+        }
+
         address curator = stake.curator;
         uint256 totalAmount = stake.amount;
         bool wasUnbonding = stake.unbondingEndsAt != 0;
@@ -383,6 +439,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
         stake.slashed = true;
         stake.amount = 0;
         stake.unbondingEndsAt = 0;
+        curationStakeLockedAt[stakeId] = 0;
         if (!wasUnbonding) {
             activeCuratorProjectStakeCount[projectId][curator] -= 1;
         }

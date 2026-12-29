@@ -270,17 +270,24 @@ contract PatronageVault is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
         uint64 currentExpiry = subscriptionExpiry[projectId][msg.sender];
         uint256 currentTier = subscriptionTier[projectId][msg.sender];
+        uint256 prevAmount = subscriptionLastAmount[projectId][msg.sender];
+        uint64 prevDuration = subscriptionLastDuration[projectId][msg.sender];
         uint64 nowTs = uint64(block.timestamp);
         uint64 base;
 
         if (currentExpiry <= nowTs || currentTier == 0) {
             base = nowTs;
-        } else if (currentTier == tierId) {
+        } else if (
+            currentTier == tierId
+                && (
+                    prevAmount == 0 || prevDuration == 0
+                        || uint256(unitPrice) * uint256(prevDuration)
+                            <= uint256(prevAmount) * uint256(durationSeconds)
+                )
+        ) {
             base = currentExpiry;
         } else {
             uint64 remaining = currentExpiry - nowTs;
-            uint256 prevAmount = subscriptionLastAmount[projectId][msg.sender];
-            uint64 prevDuration = subscriptionLastDuration[projectId][msg.sender];
             uint64 converted = 0;
             if (prevAmount > 0 && prevDuration > 0 && unitPrice > 0) {
                 uint256 rawConverted = (uint256(remaining) * prevAmount * uint256(durationSeconds))

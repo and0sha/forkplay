@@ -26,7 +26,9 @@ export interface CheckoutSessionInput {
   kind: "SUBSCRIPTION" | "DONATION";
   provider?: "FIAT_ADAPTER" | "TELEGRAM_TRIBUTE";
   customCheckoutUrl?: string;
+  externalPaymentId?: string;
   projectId: string;
+  projectSlug?: string;
   tierId?: string;
   amountUsdc: string;
   buyerId: string;
@@ -308,7 +310,10 @@ export class StripePaymentAdapter implements PaymentProviderAdapter {
       "success_url",
       `${env.WEB_PUBLIC_URL}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
     );
-    form.set("cancel_url", `${env.WEB_PUBLIC_URL}/checkout/cancel`);
+    const cancelUrl = input.projectSlug
+      ? `${env.WEB_PUBLIC_URL}/checkout/cancel?slug=${encodeURIComponent(input.projectSlug)}`
+      : `${env.WEB_PUBLIC_URL}/checkout/cancel`;
+    form.set("cancel_url", cancelUrl);
     form.set("client_reference_id", input.buyerId);
     form.set("metadata[projectId]", input.projectId);
     form.set("metadata[kind]", input.kind);
@@ -573,23 +578,22 @@ export class MockStripeAdapter implements PaymentProviderAdapter {
 
     const numericAmount = Number(input.amountUsdc);
     const amountMinor = Math.round(numericAmount * 100);
-    if (
-      provider === "FIAT_ADAPTER" &&
-      (!Number.isFinite(numericAmount) || numericAmount < 0.5 || amountMinor < 50)
-    ) {
+    if (!Number.isFinite(numericAmount) || numericAmount < 0.5 || amountMinor < 50) {
       throw new AppError(
         400,
         ApiErrorCode.VALIDATION_ERROR,
-        "Minimum fiat checkout amount is 0.50 USDC",
+        `Minimum ${provider === "TELEGRAM_TRIBUTE" ? "Telegram Tribute" : "fiat"} checkout amount is 0.50 USDC`,
       );
     }
     const idPrefix = provider === "TELEGRAM_TRIBUTE" ? "tribute" : "mock_stripe";
-    const externalPaymentId = `${idPrefix}_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    const externalPaymentId =
+      input.externalPaymentId?.trim() ||
+      `${idPrefix}_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
     const checkoutUrl =
       input.customCheckoutUrl ||
       (provider === "TELEGRAM_TRIBUTE"
-        ? `${env.TRIBUTE_APP_URL}?startapp=${input.kind === "SUBSCRIPTION" ? "s" : "d"}_${externalPaymentId}`
+        ? `${env.TRIBUTE_APP_URL}?startapp=${input.kind === "SUBSCRIPTION" ? "s" : "d"}_${externalPaymentId}&external_id=${encodeURIComponent(externalPaymentId)}`
         : `${env.WEB_PUBLIC_URL}/checkout/mock/${externalPaymentId}`);
 
     await db.insert(checkoutSessions).values({

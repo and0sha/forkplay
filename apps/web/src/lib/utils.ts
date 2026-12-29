@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { getDictionary } from "@forkplay/shared/i18n";
 import type {
   BountyStatus,
   CiStatus,
@@ -86,25 +87,36 @@ export function formatBps(bps: number): string {
 }
 
 export function formatPlaytime(seconds: number, locale?: string | null): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return "0m";
+  const unitH = locale === "ru" ? "ч" : locale === "ja" ? "時間" : "h";
+  const unitM = locale === "ru" ? "м" : locale === "ja" ? "分" : "m";
+  if (!Number.isFinite(seconds) || seconds <= 0) return `0${unitM}`;
   const hours = Math.floor(seconds / 3600);
   const mins = Math.floor((seconds % 3600) / 60);
-  if (hours === 0) return `${Math.max(1, mins)}m`;
+  if (hours === 0) return `${Math.max(1, mins)}${unitM}`;
   const formattedHours = hours.toLocaleString(resolveIntlLocale(locale));
-  return mins > 0 ? `${formattedHours}h ${mins}m` : `${formattedHours}h`;
+  return mins > 0 ? `${formattedHours}${unitH} ${mins}${unitM}` : `${formattedHours}${unitH}`;
 }
 
-export function formatCountdown(targetIso: string | null | undefined, nowMs: number): string {
+export function formatCountdown(
+  targetIso: string | null | undefined,
+  nowMs: number,
+  locale?: string | null,
+): string {
   if (!targetIso) return "—";
   const diff = new Date(targetIso).getTime() - nowMs;
-  if (diff <= 0) return "Unlocked";
+  const dict = getDictionary(locale);
+  if (diff <= 0) return dict.status.unlocked;
   const totalSeconds = Math.floor(diff / 1000);
   const days = Math.floor(totalSeconds / 86400);
   const hours = Math.floor((totalSeconds % 86400) / 3600);
   const mins = Math.floor((totalSeconds % 3600) / 60);
   const secs = totalSeconds % 60;
-  if (days > 0) return `${days}d ${hours}h ${mins}m`;
-  return `${hours.toString().padStart(2, "0")}h ${mins.toString().padStart(2, "0")}m ${secs.toString().padStart(2, "0")}s`;
+  const unitD = locale === "ru" ? "д" : locale === "ja" ? "日" : "d";
+  const unitH = locale === "ru" ? "ч" : locale === "ja" ? "時間" : "h";
+  const unitM = locale === "ru" ? "м" : locale === "ja" ? "分" : "m";
+  const unitS = locale === "ru" ? "с" : locale === "ja" ? "秒" : "s";
+  if (days > 0) return `${days}${unitD} ${hours}${unitH} ${mins}${unitM}`;
+  return `${hours.toString().padStart(2, "0")}${unitH} ${mins.toString().padStart(2, "0")}${unitM} ${secs.toString().padStart(2, "0")}${unitS}`;
 }
 
 export function formatRelativeDate(iso: string | null | undefined, locale?: string | null): string {
@@ -120,97 +132,102 @@ export function formatRelativeDate(iso: string | null | undefined, locale?: stri
   });
 }
 
-export function formatReleaseKind(kind: string): string {
+export function formatReleaseKind(kind: string, locale?: string | null): string {
+  const dict = getDictionary(locale);
   switch (kind) {
     case "BUILD_BINARY":
-      return "Build";
+      return dict.status.build;
     case "DEV_BRANCH":
-      return "Dev Branch";
+      return dict.status.devBranch;
     case "SOURCE_ARCHIVE":
-      return "Source";
+      return dict.status.source;
     case "ASSET_PACK":
-      return "Assets";
+      return dict.status.assets;
     default:
       return kind;
   }
 }
 
-export function formatUnlockStatus(status: string): string {
+export function formatUnlockStatus(status: string, locale?: string | null): string {
+  const dict = getDictionary(locale);
   switch (status) {
     case "PUBLIC_FORKABLE":
-      return "Public Source";
+      return dict.status.publicSource;
     case "GATED":
-      return "Patrons Only";
+      return dict.status.patronsOnly;
     default:
       return status;
   }
 }
 
-export function formatVotingMode(mode: string): string {
+export function formatVotingMode(mode: string, locale?: string | null): string {
+  const dict = getDictionary(locale);
   switch (mode) {
     case "ONE_PATRON_ONE_VOTE":
-      return "1 vote / patron";
+      return dict.status.oneVotePerPatron;
     case "TIER_WEIGHTED":
-      return "Weighted by tier";
+      return dict.status.weightedByTier;
     default:
       return mode;
   }
 }
 
-export function formatNotificationType(type: string): string {
+export function formatNotificationType(type: string, locale?: string | null): string {
+  const dict = getDictionary(locale);
   switch (type) {
     case "GITHUB_FORK_CREATED":
-      return "GitHub Fork";
+      return dict.notifications.types.githubForkCreated;
     case "FORK_REGISTERED":
-      return "New Fork";
+      return dict.notifications.types.forkRegistered;
     case "PARASITE_ALERT":
-      return "Lineage Alert";
+      return dict.notifications.types.parasiteAlert;
     case "MALWARE_FREEZE":
-      return "Safety Hold";
+      return dict.notifications.types.malwareFreeze;
     case "BOUNTY_PR_OPENED":
-      return "Bounty PR";
+      return dict.notifications.types.bountyPrOpened;
     case "BOUNTY_PR_MERGED":
-      return "Bounty Merged";
+      return dict.notifications.types.bountyPrMerged;
     case "SUBSCRIPTION_CREATED":
-      return "New Patron";
+      return dict.notifications.types.subscriptionCreated;
     case "RELEASE_UNLOCKED":
-      return "Release Open";
+      return dict.notifications.types.releaseUnlocked;
     case "DISPUTE_RESOLVED":
-      return "Dispute Resolved";
+      return dict.notifications.types.disputeResolved;
     case "CRYPTO_TRANSFER_SENT":
-      return "Crypto Transfer Sent";
+      return dict.notifications.types.cryptoTransferSent;
     case "CRYPTO_TRANSFER_RECEIVED":
-      return "Crypto Transfer Received";
+      return dict.notifications.types.cryptoTransferReceived;
     default:
       return type.replaceAll("_", " ");
   }
 }
 
-export function getDiscoveryStatusMeta(status: DiscoveryStatus | string) {
+export function getDiscoveryStatusMeta(status: DiscoveryStatus | string, locale?: string | null) {
+  const dict = getDictionary(locale);
   switch (status) {
     case "PUBLIC":
       return {
-        label: "Public",
+        label: dict.status.public,
         className: "bg-[#d4e8da] text-[#114429] border-[#78a68a]",
       };
     case "PENDING_BOND":
       return {
-        label: "Pending",
+        label: dict.status.pending,
         className: "bg-[#fff1b8] text-[#5c3d00] border-[#c9a32a]",
       };
     case "SUSPECTED_PARASITE":
       return {
-        label: "Under Review",
+        label: dict.status.review,
         className: "bg-[#fde2e6] text-[#841426] border-[#d67a8a]",
       };
     case "FROZEN":
       return {
-        label: "Suspended",
+        label: dict.status.frozen,
         className: "bg-[#b81d35] text-white border-[#841426]",
       };
     case "BANNED":
       return {
-        label: "Removed",
+        label: dict.status.banned,
         className: "bg-[#25282c] text-[#ffb3be] border-[#181a1d]",
       };
     default:
@@ -221,26 +238,27 @@ export function getDiscoveryStatusMeta(status: DiscoveryStatus | string) {
   }
 }
 
-export function getTrustTierMeta(tier: TrustTier | string) {
+export function getTrustTierMeta(tier: TrustTier | string, locale?: string | null) {
+  const dict = getDictionary(locale);
   switch (tier) {
     case "TRUSTED_OFFICIAL":
       return {
-        label: "Official",
+        label: dict.status.official,
         className: "bg-[#d4e8da] text-[#114429] border-[#78a68a]",
       };
     case "COMMUNITY_VERIFIED":
       return {
-        label: "Verified",
+        label: dict.status.verified,
         className: "bg-[#d7edf5] text-[#094359] border-[#7cb0c4]",
       };
     case "UNVERIFIED_WARNING":
       return {
-        label: "External Mirror",
+        label: dict.status.external,
         className: "bg-[#fff1b8] text-[#5c3d00] border-[#c9a32a]",
       };
     case "BLOCKED":
       return {
-        label: "Blocked",
+        label: dict.status.blocked,
         className: "bg-[#fde2e6] text-[#841426] border-[#d67a8a]",
       };
     default:
@@ -251,68 +269,79 @@ export function getTrustTierMeta(tier: TrustTier | string) {
   }
 }
 
-export function getLineageBadgeMeta(badge: LineageBadge | string) {
+export function getLineageBadgeMeta(badge: LineageBadge | string, locale?: string | null) {
+  const dict = getDictionary(locale);
   switch (badge) {
     case "OFFICIAL_FORK":
       return {
-        label: "Official Fork",
+        label: dict.forks.officialFork,
         className: "bg-[#ffe5d6] text-[#8c2b00] border-[#df9470]",
       };
     case "VERIFIED_LINEAGE":
       return {
-        label: "Verified",
+        label: dict.forks.verifiedLineage,
         className: "bg-[#d7edf5] text-[#094359] border-[#7cb0c4]",
       };
     case "SPLIT_COMPLIANT":
       return {
-        label: "Royalty Fork",
+        label: dict.forks.royaltyFork,
         className: "bg-[#fff1b8] text-[#5c3d00] border-[#c9a32a]",
       };
     default:
       return {
-        label: "Unverified",
+        label: dict.forks.unverified,
         className: "bg-[#e5e5de] text-[#3a3e44] border-[#a8a89f]",
       };
   }
 }
 
-export function getForkTypeLabel(forkType: ForkType | string) {
+export function getForkTypeLabel(forkType: ForkType | string, locale?: string | null) {
+  const dict = getDictionary(locale);
   switch (forkType) {
     case "MOD":
-      return "Mod";
+      return dict.forks.mod;
     case "PLUGIN":
-      return "Plugin";
+      return dict.forks.plugin;
     case "TOTAL_CONVERSION":
-      return "Total Conversion";
+      return dict.forks.totalConversion;
     case "FORK":
-      return "Fork";
+      return dict.forks.fork;
     default:
       return forkType;
   }
 }
 
-export function getBountyStatusMeta(status: BountyStatus | string) {
+export function getBountyStatusMeta(status: BountyStatus | string, locale?: string | null) {
+  const dict = getDictionary(locale);
   switch (status) {
     case "OPEN":
       return {
-        label: "Open",
+        label: dict.status.open,
         className: "bg-[#d4e8da] text-[#114429] border-[#78a68a]",
       };
     case "PENDING_SETTLEMENT":
       return {
-        label: "Pending Settlement",
+        label: dict.status.pendingSettlement,
         className: "bg-[#fff1b8] text-[#5c3d00] border-[#c9a32a]",
       };
     case "CLAIMED":
       return {
-        label: "Paid",
+        label: dict.status.claimed,
         className: "bg-[#d7edf5] text-[#094359] border-[#7cb0c4]",
       };
     case "REFUNDABLE":
+      return {
+        label: dict.status.refundable,
+        className: "bg-[#fff1b8] text-[#5c3d00] border-[#c9a32a]",
+      };
     case "CANCELLED":
+      return {
+        label: dict.status.cancelled,
+        className: "bg-[#fff1b8] text-[#5c3d00] border-[#c9a32a]",
+      };
     case "EXPIRED":
       return {
-        label: status.charAt(0) + status.slice(1).toLowerCase(),
+        label: dict.status.expired,
         className: "bg-[#fff1b8] text-[#5c3d00] border-[#c9a32a]",
       };
     default:
@@ -323,26 +352,27 @@ export function getBountyStatusMeta(status: BountyStatus | string) {
   }
 }
 
-export function getCurationStatusMeta(status: CurationStatus | string) {
+export function getCurationStatusMeta(status: CurationStatus | string, locale?: string | null) {
+  const dict = getDictionary(locale);
   switch (status) {
     case "ACTIVE":
       return {
-        label: "Active",
+        label: dict.status.active,
         className: "bg-[#d4e8da] text-[#114429] border-[#78a68a]",
       };
     case "UNBONDING":
       return {
-        label: "Unbonding",
+        label: dict.status.unbonding,
         className: "bg-[#fff1b8] text-[#5c3d00] border-[#c9a32a]",
       };
     case "UNSTAKED":
       return {
-        label: "Unstaked",
+        label: dict.status.unstaked,
         className: "bg-[#e5e5de] text-[#3a3e44] border-[#a8a89f]",
       };
     case "SLASHED":
       return {
-        label: "Slashed",
+        label: dict.status.slashed,
         className: "bg-[#fde2e6] text-[#841426] border-[#d67a8a]",
       };
     default:
@@ -353,21 +383,22 @@ export function getCurationStatusMeta(status: CurationStatus | string) {
   }
 }
 
-export function getCiStatusMeta(status: CiStatus | string) {
+export function getCiStatusMeta(status: CiStatus | string, locale?: string | null) {
+  const dict = getDictionary(locale);
   switch (status) {
     case "PASSING":
       return {
-        label: "Checks Passed",
+        label: dict.status.passing,
         className: "bg-[#d4e8da] text-[#114429] border-[#78a68a]",
       };
     case "FAILING":
       return {
-        label: "Checks Failed",
+        label: dict.status.failing,
         className: "bg-[#fde2e6] text-[#841426] border-[#d67a8a]",
       };
     default:
       return {
-        label: "Checks Pending",
+        label: dict.status.checksPending,
         className: "bg-[#fff1b8] text-[#5c3d00] border-[#c9a32a]",
       };
   }

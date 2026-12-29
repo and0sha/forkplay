@@ -91,7 +91,7 @@ export function RetentionCohortChart({ retention }: { retention: RetentionAnalyt
           {dict.analytics.retention}
         </h3>
         <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
-          VERIFIED PLAYERS: {numberFmt.format(retention.totalVerifiedPlayers)}
+          {dict.analytics.verifiedPlayers}: {numberFmt.format(retention.totalVerifiedPlayers)}
         </span>
       </div>
 
@@ -103,7 +103,7 @@ export function RetentionCohortChart({ retention }: { retention: RetentionAnalyt
           sublabel={
             d1Point && d1Point.eligible > 0
               ? `${d1Point.retained}/${d1Point.eligible}`
-              : "No cohort"
+              : dict.analytics.noCohort
           }
           ledColor={d1Point?.rate !== null && d1Point !== undefined ? "green" : undefined}
         />
@@ -113,7 +113,7 @@ export function RetentionCohortChart({ retention }: { retention: RetentionAnalyt
           sublabel={
             d7Point && d7Point.eligible > 0
               ? `${d7Point.retained}/${d7Point.eligible}`
-              : "No cohort"
+              : dict.analytics.noCohort
           }
           ledColor={d7Point?.rate !== null && d7Point !== undefined ? "yellow" : undefined}
         />
@@ -123,17 +123,17 @@ export function RetentionCohortChart({ retention }: { retention: RetentionAnalyt
           sublabel={
             d30Point && d30Point.eligible > 0
               ? `${d30Point.retained}/${d30Point.eligible}`
-              : "No cohort"
+              : dict.analytics.noCohort
           }
           ledColor={d30Point?.rate !== null && d30Point !== undefined ? "orange" : undefined}
         />
       </div>
 
       {/* Responsive SVG Retention Curve */}
-      <div className="hw-well mt-4 overflow-hidden p-2">
+      <div className="hw-well mt-4 overflow-x-auto p-2">
         <svg
           viewBox={`0 0 ${chart.width} ${chart.height}`}
-          className="block h-auto w-full"
+          className="block h-auto min-w-[480px] w-full"
           role="img"
           aria-label="Verified player retention curve D0 through D30"
         >
@@ -241,25 +241,25 @@ export function RetentionCohortChart({ retention }: { retention: RetentionAnalyt
             <strong>{activePoint.label}</strong>:{" "}
             {activePoint.rate !== null
               ? `${formatPct(activePoint.rate)} (${activePoint.retained}/${activePoint.eligible})`
-              : "No eligible cohort"}
+              : dict.analytics.noEligibleCohort}
           </span>
           <span className="text-[10px] uppercase text-[#4e5258]">
-            verified = true &amp; duration &gt; 0s
+            {dict.analytics.verifiedPlaySessions}
           </span>
         </div>
       ) : null}
 
       {/* Cohort Breakdown Table */}
       {retention.cohorts.length > 0 ? (
-        <div className="table-wrapper mt-3">
+        <div className="table-wrapper mt-3 overflow-x-auto">
           <table>
             <thead>
               <tr className="text-left font-mono text-[10px] font-bold uppercase tracking-wider text-[#2d3138]">
-                <th scope="col" className="px-3 py-2">
-                  Cohort
+                <th scope="col" className="whitespace-nowrap px-3 py-2">
+                  {dict.analytics.cohort}
                 </th>
                 <th scope="col" className="px-3 py-2">
-                  Players
+                  {dict.analytics.players}
                 </th>
                 <th scope="col" className="px-3 py-2">
                   D1
@@ -275,13 +275,16 @@ export function RetentionCohortChart({ retention }: { retention: RetentionAnalyt
             <tbody className="divide-y divide-[#d4d4cc] font-mono text-xs">
               {retention.cohorts.slice(0, 6).map((row) => (
                 <tr key={row.cohortDate}>
-                  <th scope="row" className="px-3 py-2 text-left font-semibold text-[#181a1d]">
+                  <th
+                    scope="row"
+                    className="whitespace-nowrap px-3 py-2 text-left font-semibold text-[#181a1d]"
+                  >
                     {row.cohortDate}
                   </th>
                   <td className="px-3 py-2 text-[#45494f]">{row.players}</td>
                   <td className="px-3 py-2 font-bold text-[#0b6b49]">{formatPct(row.d1Rate)}</td>
                   <td className="px-3 py-2 font-bold text-[#5c3d00]">{formatPct(row.d7Rate)}</td>
-                  <td className="px-3 py-2 font-bold text-[#b83600]">{formatPct(row.d30Rate)}</td>
+                  <td className="px-3 py-2 font-bold text-[#a33000]">{formatPct(row.d30Rate)}</td>
                 </tr>
               ))}
             </tbody>

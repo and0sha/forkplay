@@ -5358,6 +5358,32 @@ export const listingAndCurationStakeAbi = [
   },
   {
     "type": "function",
+    "name": "MAX_SLASHER_BPS",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint16",
+        "internalType": "uint16"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "SLASH_LOCK_DELAY",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint64",
+        "internalType": "uint64"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "TOTAL_BPS",
     "inputs": [],
     "outputs": [
@@ -5508,6 +5534,25 @@ export const listingAndCurationStakeAbi = [
   },
   {
     "type": "function",
+    "name": "curationStakeLockedAt",
+    "inputs": [
+      {
+        "name": "",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint64",
+        "internalType": "uint64"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "curationStakes",
     "inputs": [
       {
@@ -5575,6 +5620,25 @@ export const listingAndCurationStakeAbi = [
         "name": "",
         "type": "bool",
         "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "listingBondLockedAt",
+    "inputs": [
+      {
+        "name": "",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint64",
+        "internalType": "uint64"
       }
     ],
     "stateMutability": "view"
@@ -6579,6 +6643,11 @@ export const listingAndCurationStakeAbi = [
   },
   {
     "type": "error",
+    "name": "BondNotLocked",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "BondNotSlashed",
     "inputs": []
   },
@@ -6695,6 +6764,11 @@ export const listingAndCurationStakeAbi = [
   },
   {
     "type": "error",
+    "name": "SlashDelayActive",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "StakeAlreadyActive",
     "inputs": []
   },
@@ -6706,6 +6780,11 @@ export const listingAndCurationStakeAbi = [
   {
     "type": "error",
     "name": "StakeNotActive",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "StakeNotLocked",
     "inputs": []
   },
   {

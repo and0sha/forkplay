@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
   ApiErrorCode,
   computeOnChainProjectId,
+  computeRequiredUpstreamBps,
   CreateDisputeRequestSchema,
   formatBaseUnitsToUsdc,
   listingAndCurationStakeAbi,
@@ -58,6 +59,7 @@ import {
   getProjectBySlugOrThrow,
   getProjectPayoutAddress,
   recomputeDescendantSplits,
+  resolveRootInfoForProject,
 } from "./helpers.js";
 
 async function wouldCreateCycle(childId: string, parentId: string): Promise<boolean> {
@@ -87,6 +89,7 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
     const user = await requireAuth(request);
     const body = ProvenanceScanRequestSchema.parse(request.body);
     const candidate = await getProjectBySlugOrThrow(body.candidateProjectSlug);
+    assertProjectVisibleToCaller(candidate, user);
 
     const canSubmitInlineFiles =
       user.isModerator ||
@@ -827,6 +830,20 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
           );
         }
 
+        const rootInfo = await resolveRootInfoForProject(parentProject.id);
+        const requiredUpstreamBps = computeRequiredUpstreamBps(
+          rootInfo.depth + 1,
+          rootInfo.effectiveMinUpstreamBps,
+          rootInfo.rootMinUpstreamBps,
+        );
+        if (body.upstreamBps < requiredUpstreamBps) {
+          throw new AppError(
+            400,
+            ApiErrorCode.VALIDATION_ERROR,
+            `upstreamBps (${body.upstreamBps}) is below required minimum (${requiredUpstreamBps}) for fork depth ${rootInfo.depth + 1}`,
+          );
+        }
+
         const childPayout = await getProjectPayoutAddress(project.id, project.creatorId);
         const effectiveChildMin = Math.max(
           project.defaultMinUpstreamBps,
@@ -1097,22 +1114,47 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       }
 
       // Unlock bond/stakes when dispute is resolved as split attached (not scheduled) or dismissed
+      // and no other OPEN/UNDER_REVIEW disputes or SCHEDULED split attachments remain on the project.
       if (body.outcome !== "RESOLVED_PARASITE" && !scheduledAttachment) {
-        if (project.onChainProjectId && project.listingBondStatus === "BONDED") {
-          await executeSetListingBondLock(project.onChainProjectId as `0x${string}`, false);
-        }
-        const activeStakes = await db
-          .select({ onChainStakeId: curationEntries.onChainStakeId })
-          .from(curationEntries)
+        const [remainingDispute] = await db
+          .select({ id: disputes.id })
+          .from(disputes)
           .where(
             and(
-              eq(curationEntries.projectId, project.id),
-              inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+              eq(disputes.projectId, project.id),
+              inArray(disputes.status, ["OPEN", "UNDER_REVIEW"]),
             ),
-          );
-        for (const stake of activeStakes) {
-          if (stake.onChainStakeId) {
-            await executeSetCurationLock(stake.onChainStakeId as `0x${string}`, false);
+          )
+          .limit(1);
+
+        const [remainingScheduled] = await db
+          .select({ id: pendingSplitAttachments.id })
+          .from(pendingSplitAttachments)
+          .where(
+            and(
+              eq(pendingSplitAttachments.childProjectId, project.id),
+              eq(pendingSplitAttachments.status, "SCHEDULED"),
+            ),
+          )
+          .limit(1);
+
+        if (!remainingDispute && !remainingScheduled) {
+          if (project.onChainProjectId && project.listingBondStatus === "BONDED") {
+            await executeSetListingBondLock(project.onChainProjectId as `0x${string}`, false);
+          }
+          const activeStakes = await db
+            .select({ onChainStakeId: curationEntries.onChainStakeId })
+            .from(curationEntries)
+            .where(
+              and(
+                eq(curationEntries.projectId, project.id),
+                inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+              ),
+            );
+          for (const stake of activeStakes) {
+            if (stake.onChainStakeId) {
+              await executeSetCurationLock(stake.onChainStakeId as `0x${string}`, false);
+            }
           }
         }
       }

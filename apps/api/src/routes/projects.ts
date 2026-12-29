@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, desc, eq, gt, ilike, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -8,6 +8,7 @@ import {
   CheckoutSessionRequestSchema,
   computeFlattenedSplits,
   computeOnChainProjectId,
+  computeRequiredUpstreamBps,
   CreateProjectRequestSchema,
   CreateTierRequestSchema,
   DonateRequestSchema,
@@ -25,6 +26,7 @@ import {
   revenueSplitDagAbi,
   SplitPreviewQuerySchema,
   SubscribeRequestSchema,
+  SubscriptionQuoteRequestSchema,
   UpdateProjectRequestSchema,
   VouchProjectRequestSchema,
   ZERO_ADDRESS,
@@ -40,6 +42,7 @@ import {
   db,
   donations,
   forkEdges,
+  indexedEvents,
   patronAccessRequests,
   processedWebhookDeliveries,
   projects,
@@ -53,11 +56,13 @@ import {
   splitRecipients,
   subscriptionPayments,
   subscriptions,
+  userInteractions,
   users,
 } from "../db/index.js";
 import { optionalAuth, requireAuth, toUserSummary } from "../services/auth/session.js";
 import {
   contractAddresses,
+  executeSetPatronageTierConfig,
   isRpcAvailable,
   publicClient,
   readOnChainListingBond,
@@ -71,10 +76,13 @@ import { dispatchNotification } from "../services/notifications/dispatcher.js";
 import { defaultPaymentAdapter, recordSplitLedgerEntries } from "../services/payments/adapter.js";
 import { scanProjectProvenance, upsertProjectFingerprint } from "../services/provenance.js";
 import { recordServerInteractionBestEffort } from "../services/recommendations.js";
-import { upsertProjectEmbedding } from "../services/semantic-search.js";
-import { evaluateProjectUnlocks } from "../services/unlocks.js";
+import {
+  evaluateProjectUnlocks,
+  revokePatronPrivateRepoAccessIfIneligible,
+} from "../services/unlocks.js";
 import { AppError } from "../utils/errors.js";
 import {
+  acquireSubscriptionLock,
   assertProjectVisibleToCaller,
   computeSubscriptionExpiryMs,
   getFlattenedSplitsForProject,
@@ -82,6 +90,8 @@ import {
   getProjectPayoutAddress,
   isProjectVisibleToCaller,
   loadProjectCardMetaMap,
+  resolveRootInfoForProject,
+  upsertProjectEmbeddingBounded,
 } from "./helpers.js";
 
 const SLUG_RESERVATION_TTL_MS = 30 * 60 * 1000;
@@ -484,6 +494,13 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Project cannot fork itself");
       }
       const parentProject = await getProjectBySlugOrThrow(params.parentSlug);
+      assertProjectVisibleToCaller(parentProject, user);
+      const rootInfo = await resolveRootInfoForProject(parentProject.id);
+      const requiredUpstreamBps = computeRequiredUpstreamBps(
+        rootInfo.depth + 1,
+        rootInfo.effectiveMinUpstreamBps,
+        rootInfo.rootMinUpstreamBps,
+      );
       if (params.upstreamBps > MAX_UPSTREAM_BPS || minUpstreamBps > MAX_UPSTREAM_BPS) {
         throw new AppError(
           400,
@@ -491,18 +508,18 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           `upstreamBps and minUpstreamBps cannot exceed ${MAX_UPSTREAM_BPS} bps`,
         );
       }
-      if (minUpstreamBps < parentProject.defaultMinUpstreamBps) {
+      if (minUpstreamBps < rootInfo.effectiveMinUpstreamBps) {
         throw new AppError(
           400,
           ApiErrorCode.VALIDATION_ERROR,
-          `minUpstreamBps (${minUpstreamBps}) must be >= parent defaultMinUpstreamBps (${parentProject.defaultMinUpstreamBps})`,
+          `minUpstreamBps (${minUpstreamBps}) must be >= parent effective minUpstreamBps (${rootInfo.effectiveMinUpstreamBps})`,
         );
       }
-      if (params.upstreamBps < parentProject.defaultMinUpstreamBps) {
+      if (params.upstreamBps < requiredUpstreamBps) {
         throw new AppError(
           400,
           ApiErrorCode.VALIDATION_ERROR,
-          `upstreamBps (${params.upstreamBps}) is below parent minimum (${parentProject.defaultMinUpstreamBps})`,
+          `upstreamBps (${params.upstreamBps}) is below required upstream minimum (${requiredUpstreamBps})`,
         );
       }
       parentId = (parentProject.onChainProjectId ??
@@ -829,7 +846,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     }
 
     await recalculateProjectDiscoveryScore(db, createdProject.id);
-    await upsertProjectEmbedding(db, createdProject.id).catch(() => undefined);
+    await upsertProjectEmbeddingBounded(createdProject.id);
 
     return reply.status(201).send({ project: createdProject });
   });
@@ -1012,6 +1029,56 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const cardMetaMap = await loadProjectCardMetaMap([project.id]);
     const cardMeta = cardMetaMap.get(project.id);
 
+    let liked = false;
+    let bookmarked = false;
+    if (caller) {
+      const interactions = await db
+        .select({ eventType: userInteractions.eventType })
+        .from(userInteractions)
+        .where(
+          and(
+            eq(userInteractions.userId, caller.id),
+            eq(userInteractions.projectId, project.id),
+            inArray(userInteractions.eventType, ["LIKE", "BOOKMARK"]),
+          ),
+        );
+      liked = interactions.some((i) => i.eventType === "LIKE");
+      bookmarked = interactions.some((i) => i.eventType === "BOOKMARK");
+    }
+
+    let bondReleaseEligibleAt: string | null = null;
+    if (project.listingBondStatus === "BONDED") {
+      let postedAtMs: number | null = null;
+      if (project.onChainProjectId && (await isRpcAvailable()).ok) {
+        try {
+          const liveBond = await readOnChainListingBond(project.onChainProjectId as `0x${string}`);
+          if (liveBond.active && liveBond.postedAt > 0n) {
+            postedAtMs = Number(liveBond.postedAt) * 1000;
+          }
+        } catch {
+          // Fallback to indexed event / project timestamp
+        }
+      }
+      if (postedAtMs === null) {
+        const expectedProjectId = (
+          project.onChainProjectId ?? computeOnChainProjectId(project.slug)
+        ).toLowerCase();
+        const [bondEvt] = await db
+          .select({ processedAt: indexedEvents.processedAt })
+          .from(indexedEvents)
+          .where(
+            and(
+              eq(indexedEvents.eventName, "ListingBondPosted"),
+              sql`lower(COALESCE(${indexedEvents.payloadJson}->>'projectId', '')) = ${expectedProjectId}`,
+            ),
+          )
+          .orderBy(desc(indexedEvents.processedAt))
+          .limit(1);
+        postedAtMs = (bondEvt?.processedAt ?? project.updatedAt ?? project.createdAt).getTime();
+      }
+      bondReleaseEligibleAt = new Date(postedAtMs + 30 * 86400_000).toISOString();
+    }
+
     return {
       project: {
         ...project,
@@ -1048,7 +1115,13 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         isCreator: Boolean(caller && caller.id === project.creatorId),
         isModerator: Boolean(caller?.isModerator),
         isActivePatron: Boolean(activeSubscription),
+        hasActiveSubscription: Boolean(activeSubscription),
+        activeTierId: activeSubscription?.tierId ?? null,
+        subscriptionExpiresAt: activeSubscription?.expiresAt.toISOString() ?? null,
         activeSubscription,
+        liked,
+        bookmarked,
+        bondReleaseEligibleAt,
       },
     };
   });
@@ -1199,7 +1272,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       .returning();
 
     if (updated) {
-      await upsertProjectEmbedding(db, updated.id).catch(() => undefined);
+      await upsertProjectEmbeddingBounded(updated.id);
     }
 
     return { project: updated };
@@ -1419,7 +1492,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       .returning();
 
     if (updated) {
-      await upsertProjectEmbedding(db, updated.id).catch(() => undefined);
+      await upsertProjectEmbeddingBounded(updated.id);
     }
 
     return { project: updated };
@@ -1716,7 +1789,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       .returning();
 
     if (published) {
-      await upsertProjectEmbedding(db, published.id).catch(() => undefined);
+      await upsertProjectEmbeddingBounded(published.id);
     }
 
     return { project: published, provenanceScan: scan };
@@ -1744,6 +1817,24 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     try {
       if (body.id) {
         const updated = await db.transaction(async (tx) => {
+          const [existingTier] = await tx
+            .select()
+            .from(projectTiers)
+            .where(and(eq(projectTiers.id, body.id!), eq(projectTiers.projectId, project.id)))
+            .for("update");
+
+          if (!existingTier) {
+            throw new AppError(404, ApiErrorCode.NOT_FOUND, "Tier not found for project");
+          }
+
+          if (sortOrderProvided && body.sortOrder !== existingTier.sortOrder) {
+            throw new AppError(
+              409,
+              ApiErrorCode.CONFLICT,
+              "Tier sortOrder is immutable after creation",
+            );
+          }
+
           const [row] = await tx
             .update(projectTiers)
             .set({
@@ -1754,17 +1845,24 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
               voteWeight: body.voteWeight,
               grantsPrivateBranch: body.grantsPrivateBranch,
               grantsGatedBuilds: body.grantsGatedBuilds,
-              ...(sortOrderProvided ? { sortOrder: body.sortOrder } : {}),
               isActive: body.isActive,
             })
             .where(and(eq(projectTiers.id, body.id!), eq(projectTiers.projectId, project.id)))
             .returning();
+
+          if (row && project.onChainProjectId) {
+            await executeSetPatronageTierConfig({
+              onChainProjectId: project.onChainProjectId as `0x${string}`,
+              tierId: BigInt(row.sortOrder + 1),
+              minAmount: parseUsdcToBaseUnits(row.priceUsdc),
+              durationSeconds: BigInt(row.billingPeriodDays * 86400),
+              active: row.isActive,
+            });
+          }
+
           return row;
         });
 
-        if (!updated) {
-          throw new AppError(404, ApiErrorCode.NOT_FOUND, "Tier not found for project");
-        }
         return { tier: updated };
       }
 
@@ -1801,6 +1899,17 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             isActive: body.isActive,
           })
           .returning();
+
+        if (created && project.onChainProjectId) {
+          await executeSetPatronageTierConfig({
+            onChainProjectId: project.onChainProjectId as `0x${string}`,
+            tierId: BigInt(created.sortOrder + 1),
+            minAmount: parseUsdcToBaseUnits(created.priceUsdc),
+            durationSeconds: BigInt(created.billingPeriodDays * 86400),
+            active: created.isActive,
+          });
+        }
+
         return created;
       });
 
@@ -1835,13 +1944,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Project is missing onChainProjectId");
     }
 
-    const body = z
-      .object({
-        tierId: z.string().uuid(),
-        sigExpiry: z.coerce.bigint().optional(),
-        nonce: z.coerce.bigint().optional(),
-      })
-      .parse(request.body ?? {});
+    const body = SubscriptionQuoteRequestSchema.parse(request.body ?? {});
 
     const [tier] = await db
       .select()
@@ -1864,8 +1967,6 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       tierId: BigInt(tier.sortOrder + 1),
       minAmount: parseUsdcToBaseUnits(tier.priceUsdc),
       durationSeconds: BigInt(tier.billingPeriodDays * 24 * 60 * 60),
-      sigExpiry: body.sigExpiry,
-      nonce: body.nonce,
     });
 
     return {
@@ -1997,18 +2098,20 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       buyerId = caller?.id ?? "anonymous";
     }
 
-    if (body.provider === "FIAT_ADAPTER" && Number(amountUsdc) < 0.5) {
+    if (Number(amountUsdc) < 0.5) {
       throw new AppError(
         400,
         ApiErrorCode.VALIDATION_ERROR,
-        "Minimum FIAT_ADAPTER payment is 0.50 USDC",
+        `Minimum ${body.provider === "TELEGRAM_TRIBUTE" ? "Telegram Tribute" : "FIAT_ADAPTER"} payment is 0.50 USDC`,
       );
     }
 
     const curator = await resolveCuratorForPayment(project.id, body.curatorRefId, caller);
 
     let customCheckoutUrl: string | undefined;
+    let explicitExternalPaymentId: string | undefined;
     if (body.provider === "TELEGRAM_TRIBUTE") {
+      explicitExternalPaymentId = `tribute_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
       const [creatorProfile] = await db
         .select({
           tributeUrl: creatorProfiles.tributeUrl,
@@ -2019,19 +2122,24 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         .limit(1);
 
       const safeSlug = project.slug.replace(/[^a-zA-Z0-9_]/g, "_");
-      customCheckoutUrl =
+      const baseTributeUrl =
         body.kind === "SUBSCRIPTION"
           ? (creatorProfile?.tributeUrl ?? `${env.TRIBUTE_APP_URL}?startapp=s_${safeSlug}`)
           : (creatorProfile?.tributeDonateUrl ??
             creatorProfile?.tributeUrl ??
             `${env.TRIBUTE_APP_URL}?startapp=d_${safeSlug}`);
+      const parsedTributeUrl = new URL(baseTributeUrl);
+      parsedTributeUrl.searchParams.set("external_id", explicitExternalPaymentId);
+      customCheckoutUrl = parsedTributeUrl.toString();
     }
 
     const session = await defaultPaymentAdapter.createCheckoutSession({
       kind: body.kind,
       provider: body.provider,
       customCheckoutUrl,
+      externalPaymentId: explicitExternalPaymentId,
       projectId: project.id,
+      projectSlug: project.slug,
       tierId,
       amountUsdc,
       buyerId,
@@ -2042,7 +2150,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/api/checkout-sessions/:externalPaymentId", async (request) => {
-    const user = await requireAuth(request);
+    const caller = await optionalAuth(request);
     const { externalPaymentId } = request.params as { externalPaymentId: string };
 
     const [row] = await db
@@ -2059,8 +2167,25 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Checkout session not found");
     }
 
-    if (row.session.buyerId !== user.id && !user.isModerator) {
-      throw new AppError(403, ApiErrorCode.FORBIDDEN, "Not authorized to inspect checkout session");
+    if (row.session.buyerId === "anonymous") {
+      if (row.session.kind !== "DONATION") {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Not authorized to inspect checkout session",
+        );
+      }
+    } else {
+      if (!caller) {
+        throw new AppError(401, ApiErrorCode.UNAUTHORIZED, "Authentication required");
+      }
+      if (row.session.buyerId !== caller.id && !caller.isModerator) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Not authorized to inspect checkout session",
+        );
+      }
     }
 
     return {
@@ -2231,8 +2356,20 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         return { ok: true, completedSessionId: sessionObj.id };
       }
 
-      const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId);
-      const { splitConfig } = await getFlattenedSplitsForProject(project.id, payoutAddr);
+      if (
+        project.discoveryStatus === "FROZEN" ||
+        project.discoveryStatus === "BANNED" ||
+        project.discoveryStatus === "SUSPECTED_PARASITE"
+      ) {
+        throw new AppError(
+          403,
+          ApiErrorCode.PROJECT_FROZEN,
+          `Project "${project.slug}" is ${project.discoveryStatus} and cannot accept payments`,
+        );
+      }
+
+      const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId, tx);
+      const { splitConfig } = await getFlattenedSplitsForProject(project.id, payoutAddr, tx);
       let curator: Awaited<ReturnType<typeof resolveCuratorForPayment>> = null;
       try {
         curator = await resolveCuratorForPayment(
@@ -2246,6 +2383,14 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       const amountUsdc = existingSession.amountUsdc;
 
       if (existingSession.kind === "SUBSCRIPTION" && existingSession.tierId) {
+        if (project.discoveryStatus !== "PUBLIC") {
+          throw new AppError(
+            403,
+            ApiErrorCode.FORBIDDEN,
+            `Project "${project.slug}" is ${project.discoveryStatus} and cannot accept subscriptions`,
+          );
+        }
+
         const [tier] = await tx
           .select()
           .from(projectTiers)
@@ -2253,16 +2398,23 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             and(
               eq(projectTiers.id, existingSession.tierId),
               eq(projectTiers.projectId, project.id),
+              eq(projectTiers.isActive, true),
             ),
           )
           .limit(1);
+        if (!tier) {
+          throw new AppError(404, ApiErrorCode.NOT_FOUND, "Active subscription tier not found");
+        }
+
         const [buyer] = await tx
           .select()
           .from(users)
           .where(eq(users.id, existingSession.buyerId))
           .limit(1);
 
-        if (tier && buyer) {
+        if (buyer) {
+          await acquireSubscriptionLock(tx, project.id, buyer.id);
+
           const [existingPayment] = await tx
             .select({ id: subscriptionPayments.id })
             .from(subscriptionPayments)
@@ -2280,20 +2432,29 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
                   eq(subscriptions.status, "ACTIVE"),
                 ),
               )
-              .limit(1);
+              .for("update");
 
-            let oldTier: { priceUsdc: string; billingPeriodDays: number } | null = null;
+            let oldTier: {
+              priceUsdc: string;
+              billingPeriodDays: number;
+              grantsPrivateBranch: boolean;
+            } | null = null;
             if (existingActive && existingActive.tierId !== tier.id) {
               const [foundOldTier] = await tx
                 .select({
                   priceUsdc: projectTiers.priceUsdc,
                   billingPeriodDays: projectTiers.billingPeriodDays,
+                  grantsPrivateBranch: projectTiers.grantsPrivateBranch,
                 })
                 .from(projectTiers)
                 .where(eq(projectTiers.id, existingActive.tierId))
                 .limit(1);
               oldTier = foundOldTier ?? null;
             }
+
+            const downgradedFromPrivateBranch = Boolean(
+              oldTier?.grantsPrivateBranch && !tier.grantsPrivateBranch,
+            );
 
             const expiresAt = new Date(
               computeSubscriptionExpiryMs({
@@ -2303,6 +2464,8 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
                       tierId: existingActive.tierId,
                       expiresAt: existingActive.expiresAt,
                       amountUsdc: existingActive.amountUsdc,
+                      paidRateUsdc: existingActive.paidRateUsdc,
+                      paidPeriodDays: existingActive.paidPeriodDays,
                     }
                   : null,
                 newTier: tier,
@@ -2317,6 +2480,8 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
                 .set({
                   tierId: tier.id,
                   amountUsdc,
+                  paidRateUsdc: tier.priceUsdc,
+                  paidPeriodDays: tier.billingPeriodDays,
                   paymentRail: "FIAT_ADAPTER",
                   curatorRefId: curator?.curatorUserId ?? existingActive.curatorRefId,
                   externalSubscriptionId: existingSession.externalPaymentId,
@@ -2336,6 +2501,8 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
                   subscriberWallet: buyer.walletAddress ?? null,
                   paymentRail: "FIAT_ADAPTER",
                   amountUsdc,
+                  paidRateUsdc: tier.priceUsdc,
+                  paidPeriodDays: tier.billingPeriodDays,
                   curatorRefId: curator?.curatorUserId ?? null,
                   externalSubscriptionId: existingSession.externalPaymentId,
                   status: "ACTIVE",
@@ -2402,6 +2569,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
                 tier,
                 buyer,
                 amountUsdc,
+                downgradedFromPrivateBranch,
               };
             }
           }
@@ -2536,6 +2704,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         } catch {
           // Best-effort collaborator grant
         }
+      } else if (result.downgradedFromPrivateBranch) {
+        await revokePatronPrivateRepoAccessIfIneligible(db, result.project, result.buyer.id).catch(
+          () => undefined,
+        );
       }
       return { ok: true, completedSessionId: result.completedSessionId };
     }
@@ -2666,6 +2838,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           "txHash is required for USDC_ONCHAIN subscriptions",
         );
       }
+      const expectedOnChainTierId = tier.sortOrder + 1;
       verifiedOnChain = await verifyTxEvent({
         txHash: body.txHash as `0x${string}`,
         contractAddress: contractAddresses.patronageVault,
@@ -2679,7 +2852,9 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           const matchesSubscriber =
             typeof args.subscriber === "string" &&
             args.subscriber.toLowerCase() === user.walletAddress!.toLowerCase();
-          return matchesProject && matchesSubscriber;
+          const matchesTier =
+            args.tierId === undefined || Number(args.tierId) === expectedOnChainTierId;
+          return matchesProject && matchesSubscriber && matchesTier;
         },
       });
       const eventProjectId =
@@ -2843,7 +3018,12 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           const [existingPayment] = await tx
             .select()
             .from(subscriptionPayments)
-            .where(eq(subscriptionPayments.txHash, txHashLower))
+            .where(
+              and(
+                eq(subscriptionPayments.txHash, txHashLower),
+                eq(subscriptionPayments.logIndex, verifiedOnChain.logIndex),
+              ),
+            )
             .limit(1);
 
           const [existingSub] = existingPayment
@@ -2861,7 +3041,8 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           if (
             existingSub &&
             existingSub.projectId === project.id &&
-            existingSub.subscriberId === user.id
+            existingSub.subscriberId === user.id &&
+            existingPayment
           ) {
             const ledger = await tx
               .select()
@@ -2876,16 +3057,19 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
               duplicate: true,
               subscription: existingSub,
               ledgerEntries: ledger,
+              downgradedFromPrivateBranch: false,
             };
           }
 
           throw new AppError(
             409,
             ApiErrorCode.CONFLICT,
-            `Transaction ${body.txHash} has already been processed`,
+            `Transaction ${body.txHash} (logIndex ${verifiedOnChain.logIndex}) has already been processed`,
           );
         }
       }
+
+      await acquireSubscriptionLock(tx, project.id, user.id);
 
       const [existingActive] = await tx
         .select()
@@ -2897,20 +3081,29 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             eq(subscriptions.status, "ACTIVE"),
           ),
         )
-        .limit(1);
+        .for("update");
 
-      let oldTier: { priceUsdc: string; billingPeriodDays: number } | null = null;
+      let oldTier: {
+        priceUsdc: string;
+        billingPeriodDays: number;
+        grantsPrivateBranch: boolean;
+      } | null = null;
       if (existingActive && existingActive.tierId !== tier.id) {
         const [foundOldTier] = await tx
           .select({
             priceUsdc: projectTiers.priceUsdc,
             billingPeriodDays: projectTiers.billingPeriodDays,
+            grantsPrivateBranch: projectTiers.grantsPrivateBranch,
           })
           .from(projectTiers)
           .where(eq(projectTiers.id, existingActive.tierId))
           .limit(1);
         oldTier = foundOldTier ?? null;
       }
+
+      const downgradedFromPrivateBranch = Boolean(
+        oldTier?.grantsPrivateBranch && !tier.grantsPrivateBranch,
+      );
 
       const expiresAt = new Date(
         computeSubscriptionExpiryMs({
@@ -2920,6 +3113,8 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
                 tierId: existingActive.tierId,
                 expiresAt: existingActive.expiresAt,
                 amountUsdc: existingActive.amountUsdc,
+                paidRateUsdc: existingActive.paidRateUsdc,
+                paidPeriodDays: existingActive.paidPeriodDays,
               }
             : null,
           newTier: tier,
@@ -2934,6 +3129,8 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           .set({
             tierId: tier.id,
             amountUsdc,
+            paidRateUsdc: tier.priceUsdc,
+            paidPeriodDays: tier.billingPeriodDays,
             paymentRail: body.paymentRail,
             curatorRefId: curator?.curatorUserId ?? existingActive.curatorRefId,
             txHash: body.txHash?.toLowerCase() ?? existingActive.txHash,
@@ -2954,6 +3151,8 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             subscriberWallet: user.walletAddress ?? null,
             paymentRail: body.paymentRail,
             amountUsdc,
+            paidRateUsdc: tier.priceUsdc,
+            paidPeriodDays: tier.billingPeriodDays,
             curatorRefId: curator?.curatorUserId ?? null,
             txHash: body.txHash?.toLowerCase() ?? null,
             externalSubscriptionId,
@@ -2978,6 +3177,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         amountUsdc,
         curatorRefId: curator?.curatorUserId ?? null,
         txHash: body.txHash?.toLowerCase() ?? null,
+        logIndex: verifiedOnChain?.logIndex ?? 0,
         externalPaymentId: body.externalPaymentId ?? null,
       });
 
@@ -3026,6 +3226,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         duplicate: false,
         subscription: subRow,
         ledgerEntries: ledger,
+        downgradedFromPrivateBranch,
       };
     });
 
@@ -3089,6 +3290,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         } catch {
           // Best-effort collaborator grant
         }
+      } else if (txResult.downgradedFromPrivateBranch) {
+        await revokePatronPrivateRepoAccessIfIneligible(db, project, user.id).catch(
+          () => undefined,
+        );
       }
     }
 

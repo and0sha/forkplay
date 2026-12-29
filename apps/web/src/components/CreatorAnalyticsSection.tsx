@@ -27,10 +27,12 @@ export function CreatorAnalyticsSection({
   projectSlug,
   creatorHandleOrId,
   defaultWindow = "30d",
+  layout = "hub",
 }: {
   projectSlug?: string;
   creatorHandleOrId?: string;
   defaultWindow?: AnalyticsWindow;
+  layout?: "hub" | "full";
 }) {
   const { locale, dict } = useT();
   const pctFmt = new Intl.NumberFormat(resolveIntlLocale(locale), {
@@ -75,7 +77,7 @@ export function CreatorAnalyticsSection({
     <section className="space-y-4" aria-labelledby="creator-analytics-heading">
       <div className="hw-plate flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5">
         <div className="flex items-center gap-2">
-          <BarChart3 className="h-5 w-5 text-[#b83600]" aria-hidden="true" />
+          <BarChart3 className="h-5 w-5 text-[#a33000]" aria-hidden="true" />
           <h2
             id="creator-analytics-heading"
             className="font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]"
@@ -121,7 +123,7 @@ export function CreatorAnalyticsSection({
       ) : data ? (
         <>
           {/* Exact Micro-USDC KPI Telemetry Strip */}
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className={cn("grid gap-3 sm:grid-cols-2", layout === "full" && "lg:grid-cols-4")}>
             <LcdReadout
               label="Creator Net"
               value={formatUsdc(data.summary.totalCreatorNetUsdc, 2, locale)}
@@ -149,7 +151,7 @@ export function CreatorAnalyticsSection({
           </div>
 
           {/* Sankey Revenue Graph + D1/D7/D30 Retention Cohorts */}
-          <div className="grid gap-4 xl:grid-cols-2">
+          <div className={cn("grid gap-4", layout === "full" ? "xl:grid-cols-2" : "grid-cols-1")}>
             <RevenueSankeyChart
               sankey={data.sankey}
               curatorReferredGrossUsdc={data.summary.curatorReferredGrossUsdc}
@@ -174,7 +176,7 @@ export function CreatorAnalyticsSection({
                         <div className="min-w-0">
                           <Link
                             href={`/projects/${encodeURIComponent(f.slug)}`}
-                            className="truncate font-bold text-[#181a1d] hover:text-[#b83600]"
+                            className="truncate font-bold text-[#181a1d] hover:text-[#a33000]"
                           >
                             {f.title}
                           </Link>
@@ -197,17 +199,27 @@ export function CreatorAnalyticsSection({
                     Rails
                   </h3>
                   <ul className="mt-2.5 space-y-2 text-xs">
-                    {data.railBreakdown.map((r) => (
-                      <li
-                        key={r.rail}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-[#bdbdb4] bg-[#f7f7f4] px-3 py-2 font-mono"
-                      >
-                        <span className="font-bold text-[#181a1d]">{r.rail}</span>
-                        <span className="font-bold text-[#0b6b49]">
-                          {formatUsdc(r.amountUsdc, 2, locale)} ({pctFmt.format(r.sharePct)}%)
-                        </span>
-                      </li>
-                    ))}
+                    {data.railBreakdown.map((r) => {
+                      const railLabel =
+                        r.rail === "USDC_ONCHAIN"
+                          ? dict.modals.usdc
+                          : r.rail === "FIAT_ADAPTER"
+                            ? dict.modals.card
+                            : r.rail === "TELEGRAM_TRIBUTE"
+                              ? dict.modals.tribute
+                              : r.rail;
+                      return (
+                        <li
+                          key={r.rail}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-[#bdbdb4] bg-[#f7f7f4] px-3 py-2 font-mono"
+                        >
+                          <span className="font-bold text-[#181a1d]">{railLabel}</span>
+                          <span className="font-bold text-[#0b6b49]">
+                            {formatUsdc(r.amountUsdc, 2, locale)} ({pctFmt.format(r.sharePct)}%)
+                          </span>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               ) : null}

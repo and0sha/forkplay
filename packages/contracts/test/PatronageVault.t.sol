@@ -532,6 +532,73 @@ contract PatronageVaultTest is Test {
         vault.subscribeWithSig(GAME_A, 5, 10e6, 10e6, 30 days, address(0), 0, sigExpiry, 9102, sig2);
         assertEq(vault.subscriptionTier(GAME_A, patron), 5);
     }
+
+    function test_R3SecLow01_SameTierPriceIncreaseConvertsRemainingTimeProportionally() public {
+        uint256 startTs = 1_700_000_000;
+        vm.warp(startTs);
+
+        // Tier 1 initially $10 / 30 days
+        vm.prank(creatorA);
+        vault.setTierConfig(GAME_A, 1, 10e6, 30 days, true);
+
+        usdc.mint(patron, 200e6);
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 200e6);
+        vault.subscribe(GAME_A, 1, 10e6, 30 days, address(0), 0);
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(startTs) + 30 days);
+        vm.stopPrank();
+
+        // Creator doubles Tier 1 price in-place to $20 / 30 days
+        vm.prank(creatorA);
+        vault.setTierConfig(GAME_A, 1, 20e6, 30 days, true);
+
+        // At day 10 (20 days remaining @ $10/30d), patron renews same Tier 1 at $20/30d
+        vm.warp(startTs + 10 days);
+        vm.prank(patron);
+        vault.subscribe(GAME_A, 1, 20e6, 30 days, address(0), 0);
+
+        // 20 days @ $10/30d converts to 10 days @ $20/30d + 30 days new = 40 days from nowTs (day 50)
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(startTs) + 50 days);
+        assertEq(vault.subscriptionLastAmount(GAME_A, patron), 20e6);
+
+        // Decreasing price ($20 -> $10) preserves remaining time without artificial inflation
+        vm.prank(creatorA);
+        vault.setTierConfig(GAME_A, 1, 10e6, 30 days, true);
+
+        vm.warp(startTs + 20 days); // 30 days remaining
+        vm.prank(patron);
+        vault.subscribe(GAME_A, 1, 10e6, 30 days, address(0), 0);
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(startTs) + 80 days);
+    }
+
+    function test_Gate2_SameTierShortenedDurationInflatesRemainingCredit() public {
+        uint256 startTs = 1_700_000_000;
+        vm.warp(startTs);
+
+        // Tier 1 starts at $10 / 365 days; Tier 2 is $100 / 30 days
+        vm.startPrank(creatorA);
+        vault.setTierConfig(GAME_A, 1, 10e6, 365 days, true);
+        vault.setTierConfig(GAME_A, 2, 100e6, 30 days, true);
+        vm.stopPrank();
+
+        usdc.mint(patron, 200e6);
+        vm.startPrank(patron);
+        usdc.approve(address(vault), 200e6);
+        vault.subscribe(GAME_A, 1, 10e6, 365 days, address(0), 0);
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(startTs) + 365 days);
+        vm.stopPrank();
+
+        // Creator raises Tier 1 per-day rate 365x by keeping minAmount=$10 and shortening duration to 1 day
+        vm.prank(creatorA);
+        vault.setTierConfig(GAME_A, 1, 10e6, 1 days, true);
+
+        // Patron renews Tier 1 for $10 / 1 day:
+        // Remaining 365 days at $10/365d ($10 value) must convert to 1 day at $10/1d, + 1 new day = 2 days total,
+        // NOT 365 days + 1 day = 366 days!
+        vm.prank(patron);
+        vault.subscribe(GAME_A, 1, 10e6, 1 days, address(0), 0);
+        assertEq(vault.subscriptionExpiry(GAME_A, patron), uint64(startTs) + 2 days);
+    }
 }
 
 contract PatronageVaultDAGInvariantTest is Test {

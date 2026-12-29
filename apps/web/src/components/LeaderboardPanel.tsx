@@ -77,6 +77,8 @@ export function LeaderboardPanel({
   const [achDesc, setAchDesc] = useState("");
   const [achPoints, setAchPoints] = useState("25");
 
+  const scoresTabRef = useRef<HTMLButtonElement>(null);
+  const badgesTabRef = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -217,9 +219,9 @@ export function LeaderboardPanel({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           {activeTab === "scores" ? (
-            <Trophy className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+            <Trophy className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
           ) : (
-            <Award className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+            <Award className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
           )}
           <h2
             id="leaderboard-panel-heading"
@@ -231,13 +233,41 @@ export function LeaderboardPanel({
           </h2>
         </div>
 
-        <div className="flex items-center gap-1.5" role="tablist" aria-label="Scores and Badges">
+        <div
+          className="flex items-center gap-1.5"
+          role="tablist"
+          aria-label="Scores and Badges"
+          onKeyDown={(e) => {
+            if (
+              e.key === "ArrowLeft" ||
+              e.key === "ArrowRight" ||
+              e.key === "Home" ||
+              e.key === "End"
+            ) {
+              e.preventDefault();
+              const next: "scores" | "badges" =
+                e.key === "Home"
+                  ? "scores"
+                  : e.key === "End"
+                    ? "badges"
+                    : activeTab === "scores"
+                      ? "badges"
+                      : "scores";
+              playKeyClick();
+              setActiveTab(next);
+              if (next === "scores") scoresTabRef.current?.focus();
+              else badgesTabRef.current?.focus();
+            }
+          }}
+        >
           <button
+            ref={scoresTabRef}
             id={`${baseId}-tab-scores`}
             type="button"
             role="tab"
             aria-selected={activeTab === "scores"}
             aria-controls={`${baseId}-panel-scores`}
+            tabIndex={activeTab === "scores" ? 0 : -1}
             onClick={() => {
               playKeyClick();
               setActiveTab("scores");
@@ -250,11 +280,13 @@ export function LeaderboardPanel({
             {translate(locale, "project.scores")}
           </button>
           <button
+            ref={badgesTabRef}
             id={`${baseId}-tab-badges`}
             type="button"
             role="tab"
             aria-selected={activeTab === "badges"}
             aria-controls={`${baseId}-panel-badges`}
+            tabIndex={activeTab === "badges" ? 0 : -1}
             onClick={() => {
               playKeyClick();
               setActiveTab("badges");
@@ -303,7 +335,7 @@ export function LeaderboardPanel({
                   className={cn(
                     "inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 font-mono text-[11px] font-bold",
                     activeBoard?.boardKey === b.boardKey
-                      ? "border-[#b83600] bg-[#fff3ec] text-[#8c2b00]"
+                      ? "border-[#a33000] bg-[#fff3ec] text-[#8c2b00]"
                       : "border-[#bdbdb4] bg-[#f7f7f4] text-[#2d3138]",
                   )}
                 >

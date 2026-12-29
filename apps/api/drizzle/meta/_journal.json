@@ -78,6 +78,13 @@
       "when": 1798956400000,
       "tag": "0010_round2_security",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1799042800000,
+      "tag": "0011_round3_remediation",
+      "breakpoints": true
     }
   ]
 }

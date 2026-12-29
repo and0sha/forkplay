@@ -136,6 +136,9 @@ export async function runScheduledSplitAttachmentsJob(): Promise<number> {
 
   if (dueRows.length === 0) return 0;
 
+  const rpc = await isRpcAvailable();
+  if (!rpc.ok) return 0;
+
   let executedCount = 0;
 
   for (const row of dueRows) {
@@ -311,33 +314,57 @@ export async function runScheduledSplitAttachmentsJob(): Promise<number> {
         }
       });
 
-      const [childProjAfter] = await db
-        .select({
-          onChainProjectId: projects.onChainProjectId,
-          listingBondStatus: projects.listingBondStatus,
-        })
-        .from(projects)
-        .where(eq(projects.id, row.childProjectId))
-        .limit(1);
-
-      if (childProjAfter?.onChainProjectId && childProjAfter.listingBondStatus === "BONDED") {
-        await executeSetListingBondLock(childProjAfter.onChainProjectId as Hex, false).catch(
-          () => undefined,
-        );
-      }
-
-      const activeStakes = await db
-        .select({ onChainStakeId: curationEntries.onChainStakeId })
-        .from(curationEntries)
+      const [remainingDispute] = await db
+        .select({ id: disputes.id })
+        .from(disputes)
         .where(
           and(
-            eq(curationEntries.projectId, row.childProjectId),
-            inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+            eq(disputes.projectId, row.childProjectId),
+            inArray(disputes.status, ["OPEN", "UNDER_REVIEW"]),
           ),
-        );
-      for (const stake of activeStakes) {
-        if (stake.onChainStakeId) {
-          await executeSetCurationLock(stake.onChainStakeId as Hex, false).catch(() => undefined);
+        )
+        .limit(1);
+
+      const [remainingScheduled] = await db
+        .select({ id: pendingSplitAttachments.id })
+        .from(pendingSplitAttachments)
+        .where(
+          and(
+            eq(pendingSplitAttachments.childProjectId, row.childProjectId),
+            eq(pendingSplitAttachments.status, "SCHEDULED"),
+          ),
+        )
+        .limit(1);
+
+      if (!remainingDispute && !remainingScheduled) {
+        const [childProjAfter] = await db
+          .select({
+            onChainProjectId: projects.onChainProjectId,
+            listingBondStatus: projects.listingBondStatus,
+          })
+          .from(projects)
+          .where(eq(projects.id, row.childProjectId))
+          .limit(1);
+
+        if (childProjAfter?.onChainProjectId && childProjAfter.listingBondStatus === "BONDED") {
+          await executeSetListingBondLock(childProjAfter.onChainProjectId as Hex, false).catch(
+            () => undefined,
+          );
+        }
+
+        const activeStakes = await db
+          .select({ onChainStakeId: curationEntries.onChainStakeId })
+          .from(curationEntries)
+          .where(
+            and(
+              eq(curationEntries.projectId, row.childProjectId),
+              inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
+            ),
+          );
+        for (const stake of activeStakes) {
+          if (stake.onChainStakeId) {
+            await executeSetCurationLock(stake.onChainStakeId as Hex, false).catch(() => undefined);
+          }
         }
       }
 

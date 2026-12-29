@@ -25,7 +25,7 @@ import { optionalAuth, requireAuth, requireModerator } from "../services/auth/se
 import { dispatchNotification } from "../services/notifications/dispatcher.js";
 import { normalizeStorageKey } from "../services/storage/adapter.js";
 import { AppError } from "../utils/errors.js";
-import { getProjectBySlugOrThrow } from "./helpers.js";
+import { assertProjectVisibleToCaller, getProjectBySlugOrThrow } from "./helpers.js";
 import { trySignNativeReleaseManifest } from "./native-releases.js";
 
 const AUTO_FREEZE_UNIQUE_REPORTERS_THRESHOLD = 3;
@@ -469,11 +469,44 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError(403, ApiErrorCode.FORBIDDEN, "Creator or moderator required");
     }
 
-    if (project.discoveryStatus !== "PUBLIC" || project.githubRepoVerified !== true) {
+    if (project.githubRepoVerified !== true) {
       throw new AppError(
         403,
         ApiErrorCode.FORBIDDEN,
-        "GitHub repository ownership must be verified and project must be PUBLIC to revoke collaborator access",
+        "GitHub repository ownership must be verified to revoke collaborator access",
+      );
+    }
+
+    const [existingRequest] = await db
+      .select()
+      .from(patronAccessRequests)
+      .where(
+        and(eq(patronAccessRequests.id, requestId), eq(patronAccessRequests.projectId, project.id)),
+      )
+      .limit(1);
+
+    if (!existingRequest) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, "Patron access request not found");
+    }
+
+    let ghRemoved = true;
+    try {
+      const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
+      const res = await octokit.removeCollaborator(
+        project.githubOwner,
+        project.githubRepo,
+        existingRequest.githubUsername,
+      );
+      ghRemoved = res.ok;
+    } catch {
+      ghRemoved = false;
+    }
+
+    if (!ghRemoved) {
+      throw new AppError(
+        502,
+        ApiErrorCode.INTERNAL_ERROR,
+        "Failed to remove GitHub collaborator; access request remains APPROVED for retry",
       );
     }
 
@@ -489,21 +522,6 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
       )
       .returning();
 
-    if (!updated) {
-      throw new AppError(404, ApiErrorCode.NOT_FOUND, "Patron access request not found");
-    }
-
-    try {
-      const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
-      await octokit.removeCollaborator(
-        project.githubOwner,
-        project.githubRepo,
-        updated.githubUsername,
-      );
-    } catch {
-      // Non-fatal in offline mode
-    }
-
     return { accessRequest: updated };
   });
 
@@ -511,6 +529,7 @@ export async function releaseRoutes(app: FastifyInstance): Promise<void> {
     const user = await requireAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
+    assertProjectVisibleToCaller(project, user);
     const body = MalwareReportRequestSchema.parse(request.body);
 
     if (body.assetId) {

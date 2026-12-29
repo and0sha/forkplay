@@ -713,7 +713,7 @@ export async function getProjectAnalytics(params: {
     params.caller && (params.caller.id === project.creatorId || params.caller.isModerator),
   );
   if (project.discoveryStatus !== "PUBLIC" && !isCreatorOrMod) {
-    if (project.discoveryStatus === "DRAFT") {
+    if (project.discoveryStatus === "DRAFT" || project.discoveryStatus === "PENDING_BOND") {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${params.slug}" not found`);
     }
     throw new AppError(

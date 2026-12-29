@@ -14,6 +14,7 @@ export function HardwarePanel({
   className,
   rivets = false,
   header,
+  headingAs = "span",
   rightSlot,
   dots = true,
 }: {
@@ -21,9 +22,11 @@ export function HardwarePanel({
   className?: string;
   rivets?: boolean;
   header?: string;
+  headingAs?: "h2" | "h3" | "span";
   rightSlot?: ReactNode;
   dots?: boolean;
 }) {
+  const HeadingTag = headingAs;
   return (
     <div className={cn("hw-plate hw-plate-enter min-w-0 p-4 sm:p-5", className)}>
       {rivets ? (
@@ -37,9 +40,9 @@ export function HardwarePanel({
 
       {header ? (
         <div className={cn("mb-3.5 flex items-center justify-between gap-3", rivets && "px-3")}>
-          <span className="font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-[#3a3e44]">
+          <HeadingTag className="font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-[#3a3e44]">
             {header}
-          </span>
+          </HeadingTag>
           <div className="flex items-center gap-3">
             {rightSlot}
             {dots ? (
@@ -105,7 +108,7 @@ export function LcdReadout({
       </div>
       <div
         key={`val-${value}`}
-        className="hw-lcd-digits relative mt-1 font-mono text-2xl font-bold tracking-tight text-[#112418] sm:text-[26px]"
+        className="hw-lcd-digits relative mt-1 whitespace-nowrap font-mono text-xl font-bold tracking-tight text-[#112418] sm:text-2xl"
       >
         {value}
       </div>
@@ -153,7 +156,7 @@ export function GameCartridge({
     >
       {/* Top molded grip ribs */}
       <div className="mb-1.5 flex items-center justify-between gap-2 px-1.5">
-        <div className="flex gap-1">
+        <div className="hidden gap-1 xl:flex">
           <span className="h-1 w-5 rounded-full bg-[#1e2126] shadow-[0_1px_0_rgba(255,255,255,0.12)]" />
           <span className="h-1 w-5 rounded-full bg-[#1e2126] shadow-[0_1px_0_rgba(255,255,255,0.12)]" />
         </div>
@@ -162,7 +165,7 @@ export function GameCartridge({
             {badgeText}
           </span>
         ) : null}
-        <div className="flex gap-1">
+        <div className="hidden gap-1 xl:flex">
           <span className="h-1 w-5 rounded-full bg-[#1e2126] shadow-[0_1px_0_rgba(255,255,255,0.12)]" />
         </div>
       </div>

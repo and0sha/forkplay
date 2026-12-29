@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Lock, Plus, Radio, RefreshCw, Users } from "lucide-react";
+import { Check, Copy, Lock, Plus, Radio, RefreshCw, Users } from "lucide-react";
 import type {
   CreateOrJoinRoomResponse,
   MultiplayerRoomMode,
@@ -34,8 +34,10 @@ export function MultiplayerLobbyPanel({
   const [maxPlayers, setMaxPlayers] = useState("4");
   const [password, setPassword] = useState("");
   const [allowForks, setAllowForks] = useState(true);
+  const [isPrivate, setIsPrivate] = useState(false);
 
   const [activeSession, setActiveSession] = useState<CreateOrJoinRoomResponse | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
   const [joinPasswords, setJoinPasswords] = useState<Record<string, string>>({});
 
   const loadRooms = useCallback(async () => {
@@ -64,7 +66,7 @@ export function MultiplayerLobbyPanel({
         name: roomName.trim(),
         mode,
         maxPlayers: Math.max(2, Math.min(16, Number.parseInt(maxPlayers, 10) || 4)),
-        isPublic: true,
+        isPublic: !isPrivate,
         allowForks,
         ...(password.trim() ? { password: password.trim() } : {}),
         metadata: {},
@@ -121,6 +123,22 @@ export function MultiplayerLobbyPanel({
     }
   }
 
+  async function handleCopyRoomCode(roomCode: string) {
+    try {
+      await navigator.clipboard.writeText(roomCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      setError("Clipboard copy failed");
+    }
+  }
+
+  function formatTransportMode(m: MultiplayerRoomMode): string {
+    if (m === "WS_RELAY") return dict.sdk.relayNotice;
+    if (m === "WEBRTC_MESH") return dict.sdk.p2pNotice;
+    return "Hybrid";
+  }
+
   return (
     <section className="hw-plate min-w-0 p-5" aria-labelledby="multiplayer-lobby-heading">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -146,7 +164,7 @@ export function MultiplayerLobbyPanel({
             className="hw-btn-pill inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 font-mono text-[10px] font-bold uppercase"
           >
             <RefreshCw className="h-3 w-3" aria-hidden="true" />
-            Refresh
+            {dict.common.refresh}
           </button>
           <button
             type="button"
@@ -178,10 +196,26 @@ export function MultiplayerLobbyPanel({
               {activeSession.room.name} ({activeSession.room.roomCode})
             </div>
             <div className="text-[10px] text-[#1f422c]">
-              {activeSession.peerId} · {activeSession.room.mode}
+              {activeSession.peerId} · {formatTransportMode(activeSession.room.mode)}
+              {!activeSession.room.isPublic ? ` · ${dict.sdk.privateRoom}` : ""}
             </div>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                playKeyClick();
+                void handleCopyRoomCode(activeSession.room.roomCode);
+              }}
+              className="hw-btn-pill inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 font-mono text-[10px] font-bold uppercase"
+            >
+              {copiedCode ? (
+                <Check className="h-3 w-3 text-[#0b6b49]" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3 w-3" aria-hidden="true" />
+              )}
+              {copiedCode ? dict.common.copied : dict.sdk.copyCode}
+            </button>
             {canPlaySandbox ? (
               <button
                 type="button"
@@ -191,7 +225,7 @@ export function MultiplayerLobbyPanel({
                 }}
                 className="hw-btn-dark min-h-8 rounded-lg px-2.5 font-mono text-[10px] font-bold uppercase"
               >
-                Play
+                {dict.project.playNow}
               </button>
             ) : null}
             <button
@@ -229,9 +263,9 @@ export function MultiplayerLobbyPanel({
               onChange={(e) => setMode(e.target.value as MultiplayerRoomMode)}
               className="hw-input min-h-8 px-2.5 font-mono text-xs"
             >
-              <option value="HYBRID">HYBRID</option>
-              <option value="WEBRTC_MESH">WEBRTC_MESH</option>
-              <option value="WS_RELAY">WS_RELAY</option>
+              <option value="HYBRID">Hybrid ({dict.sdk.relayNotice})</option>
+              <option value="WS_RELAY">{dict.sdk.relayNotice}</option>
+              <option value="WEBRTC_MESH">{dict.sdk.p2pNotice}</option>
             </select>
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
@@ -255,20 +289,30 @@ export function MultiplayerLobbyPanel({
             />
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="flex items-center gap-1.5 font-mono text-[11px] text-[#2d3138]">
-              <input
-                type="checkbox"
-                checked={allowForks}
-                onChange={(e) => setAllowForks(e.target.checked)}
-              />
-              <span>Allow Forks</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-1.5 font-mono text-[11px] text-[#2d3138]">
+                <input
+                  type="checkbox"
+                  checked={allowForks}
+                  onChange={(e) => setAllowForks(e.target.checked)}
+                />
+                <span>Allow Forks</span>
+              </label>
+              <label className="flex items-center gap-1.5 font-mono text-[11px] text-[#2d3138]">
+                <input
+                  type="checkbox"
+                  checked={isPrivate}
+                  onChange={(e) => setIsPrivate(e.target.checked)}
+                />
+                <span>{dict.sdk.privateRoom}</span>
+              </label>
+            </div>
             <button
               type="submit"
               disabled={busy}
               className="hw-btn-orange min-h-8 rounded-lg px-3 font-mono text-[11px] font-bold uppercase"
             >
-              {busy ? "Creating…" : "Host Room"}
+              {busy ? dict.common.loading : dict.sdk.createRoom}
             </button>
           </div>
         </form>
@@ -276,7 +320,7 @@ export function MultiplayerLobbyPanel({
 
       <div className="mt-3">
         {loading ? (
-          <p className="font-mono text-xs text-[#45494f]">Loading…</p>
+          <p className="font-mono text-xs text-[#45494f]">{dict.common.loading}</p>
         ) : rooms.length === 0 ? (
           <div className="hw-well p-3 text-xs text-[#45494f]">
             No open multiplayer rooms right now.
@@ -303,7 +347,7 @@ export function MultiplayerLobbyPanel({
                       <Users className="h-3 w-3" aria-hidden="true" />
                       {room.activePlayers}/{room.maxPlayers}
                     </span>
-                    <span>{room.mode}</span>
+                    <span>{formatTransportMode(room.mode)}</span>
                     <span>{room.projectSlug}</span>
                   </div>
                 </div>

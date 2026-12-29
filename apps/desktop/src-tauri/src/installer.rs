@@ -882,6 +882,41 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 #[cfg(windows)]
 const DPAPI_KEY_PREFIX: &str = "dpapi:v1:";
+#[cfg(not(windows))]
+const KEYRING_KEY_PREFIX: &str = "keyring:v1:";
+#[cfg(not(windows))]
+const KEYRING_SERVICE_NAME: &str = "dev.forkplay.desktop";
+
+pub fn wipe_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: Every byte in `buf` is valid and exclusively borrowed for volatile zeroing.
+        unsafe {
+            std::ptr::write_volatile(b, 0u8);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn copy_raw_output_and_optionally_scrub(
+    ptr: *mut u8,
+    len: u32,
+    scrub_source: bool,
+) -> Option<Vec<u8>> {
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    let byte_len = len as usize;
+    // SAFETY: Caller guarantees `ptr` is non-null and points to `byte_len` valid bytes.
+    let out = unsafe { std::slice::from_raw_parts(ptr, byte_len) }.to_vec();
+    if scrub_source {
+        // SAFETY: Caller guarantees `ptr` is writable for `byte_len` bytes prior to freeing.
+        unsafe {
+            let raw_mut = std::slice::from_raw_parts_mut(ptr, byte_len);
+            wipe_bytes(raw_mut);
+        }
+    }
+    Some(out)
+}
 
 #[cfg(windows)]
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, DesktopError> {
@@ -891,12 +926,16 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, DesktopError> {
     };
 
     const ENTROPY: &[u8] = b"forkplay-desktop-receipt-hmac-v1";
+    let plain_len = u32::try_from(plain.len())
+        .map_err(|_| DesktopError::InvalidArgument("DPAPI plaintext length exceeds u32".into()))?;
+    let entropy_len = u32::try_from(ENTROPY.len())
+        .map_err(|_| DesktopError::InvalidArgument("DPAPI entropy length exceeds u32".into()))?;
     let data_in = CRYPT_INTEGER_BLOB {
-        cbData: plain.len() as u32,
+        cbData: plain_len,
         pbData: plain.as_ptr().cast_mut(),
     };
     let entropy_blob = CRYPT_INTEGER_BLOB {
-        cbData: ENTROPY.len() as u32,
+        cbData: entropy_len,
         pbData: ENTROPY.as_ptr().cast_mut(),
     };
     let mut data_out = CRYPT_INTEGER_BLOB {
@@ -916,19 +955,27 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, DesktopError> {
         )
     };
     if ok == 0 {
+        if !data_out.pbData.is_null() {
+            // SAFETY: Non-null pbData from CryptProtectData must be freed via LocalFree.
+            unsafe {
+                LocalFree(data_out.pbData.cast());
+            }
+        }
         return Err(DesktopError::IoError(format!(
             "DPAPI CryptProtectData failed: {}",
             std::io::Error::last_os_error()
         )));
     }
-    // SAFETY: CryptProtectData succeeded, so pbData points to cbData valid bytes allocated by LocalAlloc.
-    let encrypted =
-        unsafe { std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec() };
-    // SAFETY: CryptProtectData allocates data_out.pbData using LocalAlloc.
-    unsafe {
-        LocalFree(data_out.pbData.cast());
+    let encrypted = copy_raw_output_and_optionally_scrub(data_out.pbData, data_out.cbData, false);
+    if !data_out.pbData.is_null() {
+        // SAFETY: CryptProtectData allocates data_out.pbData using LocalAlloc.
+        unsafe {
+            LocalFree(data_out.pbData.cast());
+        }
     }
-    Ok(encrypted)
+    encrypted.ok_or_else(|| {
+        DesktopError::IoError("DPAPI CryptProtectData returned empty ciphertext".to_string())
+    })
 }
 
 #[cfg(windows)]
@@ -939,19 +986,25 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, DesktopError> {
     };
 
     const ENTROPY: &[u8] = b"forkplay-desktop-receipt-hmac-v1";
+    let cipher_len = u32::try_from(cipher.len()).map_err(|_| {
+        DesktopError::ProjectBlocked("DPAPI ciphertext length exceeds u32".to_string())
+    })?;
+    let entropy_len = u32::try_from(ENTROPY.len()).map_err(|_| {
+        DesktopError::ProjectBlocked("DPAPI entropy length exceeds u32".to_string())
+    })?;
     let data_in = CRYPT_INTEGER_BLOB {
-        cbData: cipher.len() as u32,
+        cbData: cipher_len,
         pbData: cipher.as_ptr().cast_mut(),
     };
     let entropy_blob = CRYPT_INTEGER_BLOB {
-        cbData: ENTROPY.len() as u32,
+        cbData: entropy_len,
         pbData: ENTROPY.as_ptr().cast_mut(),
     };
     let mut data_out = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
     };
-    // SAFETY: Input blobs point to valid slices for the duration of CryptUnprotectData; output is freed below via LocalFree.
+    // SAFETY: Input blobs point to valid slices for the duration of CryptUnprotectData; output is scrubbed & freed below.
     let ok = unsafe {
         CryptUnprotectData(
             &data_in,
@@ -964,19 +1017,282 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, DesktopError> {
         )
     };
     if ok == 0 {
+        if !data_out.pbData.is_null() {
+            // SAFETY: Non-null pbData from CryptUnprotectData must be freed via LocalFree.
+            unsafe {
+                LocalFree(data_out.pbData.cast());
+            }
+        }
         return Err(DesktopError::ProjectBlocked(format!(
             "DPAPI CryptUnprotectData failed: {}",
             std::io::Error::last_os_error()
         )));
     }
-    // SAFETY: CryptUnprotectData succeeded, so pbData points to cbData valid bytes.
-    let plain =
-        unsafe { std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec() };
-    // SAFETY: CryptUnprotectData allocates data_out.pbData using LocalAlloc.
-    unsafe {
-        LocalFree(data_out.pbData.cast());
+    let plain = copy_raw_output_and_optionally_scrub(data_out.pbData, data_out.cbData, true);
+    if !data_out.pbData.is_null() {
+        // SAFETY: CryptUnprotectData allocates data_out.pbData using LocalAlloc.
+        unsafe {
+            LocalFree(data_out.pbData.cast());
+        }
     }
-    Ok(plain)
+    plain.ok_or_else(|| {
+        DesktopError::ProjectBlocked(
+            "DPAPI CryptUnprotectData returned empty plaintext".to_string(),
+        )
+    })
+}
+
+#[cfg(not(windows))]
+trait SecretStorageBackend {
+    fn store_secret(&self, account: &str, secret_hex: &str) -> Result<(), DesktopError>;
+    fn load_secret(&self, account: &str) -> Result<String, DesktopError>;
+}
+
+#[cfg(not(windows))]
+struct OsSecretStorageBackend;
+
+#[cfg(not(windows))]
+fn validate_keyring_account(account: &str) -> Result<&str, DesktopError> {
+    let trimmed = account.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(DesktopError::ProjectBlocked(
+            "Invalid OS keyring account identifier".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+#[cfg(not(windows))]
+impl SecretStorageBackend for OsSecretStorageBackend {
+    fn store_secret(&self, account: &str, secret_hex: &str) -> Result<(), DesktopError> {
+        use std::process::{Command, Stdio};
+        let account = validate_keyring_account(account)?;
+
+        #[cfg(target_os = "macos")]
+        {
+            let security_bin = Path::new("/usr/bin/security");
+            if !security_bin.is_file() {
+                return Err(DesktopError::ProcessError(
+                    "/usr/bin/security not available".to_string(),
+                ));
+            }
+            let mut cmd = Command::new(security_bin);
+            cmd.env_clear();
+            for var in ["HOME", "USER", "TMPDIR", "PATH"] {
+                if let Ok(val) = std::env::var(var) {
+                    cmd.env(var, val);
+                }
+            }
+            let mut child = cmd
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| DesktopError::ProcessError(format!("security spawn failed: {e}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let mut cmd_line = format!(
+                    "add-generic-password -U -s {KEYRING_SERVICE_NAME} -a {account} -w {secret_hex}\n"
+                );
+                let write_res = stdin.write_all(cmd_line.as_bytes());
+                // SAFETY: cmd_line holds secret_hex in memory; overwrite before dropping.
+                unsafe {
+                    wipe_bytes(cmd_line.as_bytes_mut());
+                }
+                write_res?;
+            }
+            let output = child.wait_with_output()?;
+            if !output.status.success() {
+                return Err(DesktopError::ProjectBlocked(format!(
+                    "macOS Keychain store failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let secret_tool = Path::new("/usr/bin/secret-tool");
+            if !secret_tool.is_file() {
+                return Err(DesktopError::ProcessError(
+                    "/usr/bin/secret-tool not available".to_string(),
+                ));
+            }
+            let mut cmd = Command::new(secret_tool);
+            cmd.env_clear();
+            for var in [
+                "HOME",
+                "USER",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "PATH",
+            ] {
+                if let Ok(val) = std::env::var(var) {
+                    cmd.env(var, val);
+                }
+            }
+            let mut child = cmd
+                .args([
+                    "store",
+                    "--label=ForkPlay Desktop Receipt Key",
+                    "service",
+                    KEYRING_SERVICE_NAME,
+                    "account",
+                    account,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| {
+                    DesktopError::ProcessError(format!("secret-tool spawn failed: {e}"))
+                })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(secret_hex.as_bytes())?;
+            }
+            let output = child.wait_with_output()?;
+            if !output.status.success() {
+                return Err(DesktopError::ProjectBlocked(format!(
+                    "Linux Secret Service store failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    fn load_secret(&self, account: &str) -> Result<String, DesktopError> {
+        use std::process::{Command, Stdio};
+        let account = validate_keyring_account(account)?;
+
+        #[cfg(target_os = "macos")]
+        {
+            let security_bin = Path::new("/usr/bin/security");
+            if !security_bin.is_file() {
+                return Err(DesktopError::ProjectBlocked(
+                    "/usr/bin/security not available".to_string(),
+                ));
+            }
+            let mut cmd = Command::new(security_bin);
+            cmd.env_clear();
+            for var in ["HOME", "USER", "TMPDIR", "PATH"] {
+                if let Ok(val) = std::env::var(var) {
+                    cmd.env(var, val);
+                }
+            }
+            let output = cmd
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    KEYRING_SERVICE_NAME,
+                    "-a",
+                    account,
+                    "-w",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| DesktopError::ProjectBlocked(format!("security failed: {e}")))?;
+            if !output.status.success() {
+                return Err(DesktopError::ProjectBlocked(
+                    "macOS Keychain lookup failed".to_string(),
+                ));
+            }
+            let val = String::from_utf8(output.stdout)
+                .map_err(|_| DesktopError::ProjectBlocked("Invalid UTF-8 from Keychain".into()))?;
+            Ok(val.trim().to_string())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let secret_tool = Path::new("/usr/bin/secret-tool");
+            if !secret_tool.is_file() {
+                return Err(DesktopError::ProjectBlocked(
+                    "/usr/bin/secret-tool not available".to_string(),
+                ));
+            }
+            let mut cmd = Command::new(secret_tool);
+            cmd.env_clear();
+            for var in [
+                "HOME",
+                "USER",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "PATH",
+            ] {
+                if let Ok(val) = std::env::var(var) {
+                    cmd.env(var, val);
+                }
+            }
+            let output = cmd
+                .args([
+                    "lookup",
+                    "service",
+                    KEYRING_SERVICE_NAME,
+                    "account",
+                    account,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| DesktopError::ProjectBlocked(format!("secret-tool failed: {e}")))?;
+            if !output.status.success() {
+                return Err(DesktopError::ProjectBlocked(
+                    "Linux Secret Service lookup failed".to_string(),
+                ));
+            }
+            let val = String::from_utf8(output.stdout).map_err(|_| {
+                DesktopError::ProjectBlocked("Invalid UTF-8 from Secret Service".into())
+            })?;
+            Ok(val.trim().to_string())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn serialize_hmac_key_with_backend(
+    key: &[u8; 32],
+    backend: &dyn SecretStorageBackend,
+) -> Result<String, DesktopError> {
+    let account = format!("forkplay-receipt-hmac-{}", Uuid::new_v4().simple());
+    let mut secret_hex = hex::encode(key);
+    let stored = backend.store_secret(&account, &secret_hex);
+    if stored.is_ok() {
+        // SAFETY: secret_hex is immediately cleared after wiping.
+        unsafe {
+            wipe_bytes(secret_hex.as_bytes_mut());
+        }
+        return Ok(format!("{KEYRING_KEY_PREFIX}{account}"));
+    }
+    // Safe fallback when no OS keyring daemon is available (e.g. headless CI/container);
+    // caller enforces strict 0600 permissions on hmac.key inside 0700 .forkplay-private.
+    Ok(secret_hex)
+}
+
+#[cfg(not(windows))]
+fn deserialize_hmac_key_with_backend(
+    raw: &str,
+    backend: &dyn SecretStorageBackend,
+) -> Result<[u8; 32], DesktopError> {
+    let trimmed = raw.trim();
+    if let Some(account) = trimmed.strip_prefix(KEYRING_KEY_PREFIX) {
+        let mut secret_hex = backend.load_secret(account)?;
+        let res = validate_sha256_hex(&secret_hex);
+        // SAFETY: secret_hex is dropped immediately after wiping.
+        unsafe {
+            wipe_bytes(secret_hex.as_bytes_mut());
+        }
+        return res;
+    }
+    validate_sha256_hex(trimmed)
 }
 
 fn serialize_hmac_key_for_disk(key: &[u8; 32]) -> Result<String, DesktopError> {
@@ -990,7 +1306,7 @@ fn serialize_hmac_key_for_disk(key: &[u8; 32]) -> Result<String, DesktopError> {
     }
     #[cfg(not(windows))]
     {
-        Ok(hex::encode(key))
+        serialize_hmac_key_with_backend(key, &OsSecretStorageBackend)
     }
 }
 
@@ -1006,14 +1322,16 @@ fn deserialize_hmac_key_from_disk(raw: &str) -> Result<[u8; 32], DesktopError> {
         let cipher = BASE64_STANDARD.decode(b64).map_err(|e| {
             DesktopError::ProjectBlocked(format!("Corrupt DPAPI receipt HMAC key: {e}"))
         })?;
-        let plain = dpapi_unprotect(&cipher)?;
-        plain.try_into().map_err(|_| {
+        let mut plain = dpapi_unprotect(&cipher)?;
+        let res: Result<[u8; 32], DesktopError> = plain.as_slice().try_into().map_err(|_| {
             DesktopError::ProjectBlocked("Invalid decrypted receipt HMAC key length".to_string())
-        })
+        });
+        wipe_bytes(&mut plain);
+        res
     }
     #[cfg(not(windows))]
     {
-        validate_sha256_hex(trimmed)
+        deserialize_hmac_key_with_backend(trimmed, &OsSecretStorageBackend)
     }
 }
 
@@ -1036,7 +1354,13 @@ fn load_or_create_hmac_key(install_root: &Path) -> Result<[u8; 32], DesktopError
     let u2 = Uuid::new_v4();
     key[..16].copy_from_slice(u1.as_bytes());
     key[16..].copy_from_slice(u2.as_bytes());
-    let encoded = serialize_hmac_key_for_disk(&key)?;
+    let mut encoded = match serialize_hmac_key_for_disk(&key) {
+        Ok(val) => val,
+        Err(err) => {
+            wipe_bytes(&mut key);
+            return Err(err);
+        }
+    };
 
     let mut open_opts = OpenOptions::new();
     open_opts.write(true).create_new(true);
@@ -1048,14 +1372,35 @@ fn load_or_create_hmac_key(install_root: &Path) -> Result<[u8; 32], DesktopError
 
     match open_opts.open(&key_path) {
         Ok(mut file) => {
-            file.write_all(encoded.as_bytes())?;
-            file.sync_all()?;
+            let write_res = file
+                .write_all(encoded.as_bytes())
+                .and_then(|()| file.sync_all());
+            // SAFETY: encoded may contain hex fallback material; wipe before dropping.
+            unsafe {
+                wipe_bytes(encoded.as_bytes_mut());
+            }
+            if let Err(err) = write_res {
+                wipe_bytes(&mut key);
+                return Err(DesktopError::from(err));
+            }
             Ok(key)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // SAFETY: encoded may contain hex fallback material; wipe before dropping.
+            unsafe {
+                wipe_bytes(encoded.as_bytes_mut());
+            }
+            wipe_bytes(&mut key);
             load_existing_hmac_key(install_root)
         }
-        Err(err) => Err(DesktopError::from(err)),
+        Err(err) => {
+            // SAFETY: encoded may contain hex fallback material; wipe before dropping.
+            unsafe {
+                wipe_bytes(encoded.as_bytes_mut());
+            }
+            wipe_bytes(&mut key);
+            Err(DesktopError::from(err))
+        }
     }
 }
 
@@ -1069,8 +1414,13 @@ fn load_existing_hmac_key(install_root: &Path) -> Result<[u8; 32], DesktopError>
             "Invalid desktop receipt HMAC key file".to_string(),
         ));
     }
-    let raw = fs::read_to_string(&key_path)?;
-    deserialize_hmac_key_from_disk(&raw)
+    let mut raw = fs::read_to_string(&key_path)?;
+    let res = deserialize_hmac_key_from_disk(&raw);
+    // SAFETY: raw may contain hex fallback material; wipe before dropping.
+    unsafe {
+        wipe_bytes(raw.as_bytes_mut());
+    }
+    res
 }
 
 fn collect_manifest_recursive(
@@ -2911,5 +3261,102 @@ mod tests {
                 .code(),
             "PROJECT_BLOCKED"
         );
+    }
+
+    #[test]
+    fn wipe_bytes_and_raw_output_guards_prevent_empty_or_null_ub() {
+        // Null pointer or zero length must return None safely without dereferencing
+        assert!(copy_raw_output_and_optionally_scrub(std::ptr::null_mut(), 32, true).is_none());
+        let mut sentinel = [0xAAu8; 4];
+        assert!(copy_raw_output_and_optionally_scrub(sentinel.as_mut_ptr(), 0, true).is_none());
+        assert_eq!(sentinel, [0xAAu8; 4]);
+
+        // Valid buffer is copied and scrubbed in-place when scrub_source=true
+        let mut secret = [0x5Au8; 16];
+        let copied = copy_raw_output_and_optionally_scrub(secret.as_mut_ptr(), 16, true)
+            .expect("non-empty buffer copied");
+        assert_eq!(copied, vec![0x5Au8; 16]);
+        assert_eq!(secret, [0u8; 16]);
+
+        // Direct wipe_bytes zeros arbitrary slice
+        let mut extra = vec![0xFFu8; 32];
+        wipe_bytes(&mut extra);
+        assert!(extra.iter().all(|&b| b == 0));
+
+        // Windows DPAPI rejects empty/corrupt payloads cleanly without UB
+        #[cfg(windows)]
+        {
+            assert!(dpapi_unprotect(&[]).is_err());
+            assert!(deserialize_hmac_key_from_disk("dpapi:v1:not-base64!!!").is_err());
+            let protected = dpapi_protect(&[0x11u8; 32]).expect("dpapi protect");
+            let mut unprotected = dpapi_unprotect(&protected).expect("dpapi unprotect");
+            assert_eq!(unprotected, vec![0x11u8; 32]);
+            wipe_bytes(&mut unprotected);
+        }
+
+        // Non-Windows keyring backend stores/loads opaque reference and falls back on daemon failure
+        #[cfg(not(windows))]
+        {
+            use std::collections::HashMap;
+            use std::sync::Mutex;
+
+            struct MockKeyring {
+                fail: bool,
+                store: Mutex<HashMap<String, String>>,
+            }
+            impl SecretStorageBackend for MockKeyring {
+                fn store_secret(
+                    &self,
+                    account: &str,
+                    secret_hex: &str,
+                ) -> Result<(), DesktopError> {
+                    if self.fail {
+                        return Err(DesktopError::ProcessError("daemon unavailable".into()));
+                    }
+                    self.store
+                        .lock()
+                        .expect("lock")
+                        .insert(account.to_string(), secret_hex.to_string());
+                    Ok(())
+                }
+                fn load_secret(&self, account: &str) -> Result<String, DesktopError> {
+                    if self.fail {
+                        return Err(DesktopError::ProjectBlocked("daemon unavailable".into()));
+                    }
+                    self.store
+                        .lock()
+                        .expect("lock")
+                        .get(account)
+                        .cloned()
+                        .ok_or_else(|| DesktopError::ProjectBlocked("missing key".into()))
+                }
+            }
+
+            let key = [0x22u8; 32];
+            let working = MockKeyring {
+                fail: false,
+                store: Mutex::new(HashMap::new()),
+            };
+            let disk_ref = serialize_hmac_key_with_backend(&key, &working).expect("serialize");
+            assert!(disk_ref.starts_with(KEYRING_KEY_PREFIX));
+            assert!(!disk_ref.contains(&hex::encode(key)));
+            let loaded = deserialize_hmac_key_with_backend(&disk_ref, &working).expect("load");
+            assert_eq!(loaded, key);
+
+            // Unavailable keyring fails closed for existing keyring:v1: refs
+            let broken = MockKeyring {
+                fail: true,
+                store: Mutex::new(HashMap::new()),
+            };
+            assert!(deserialize_hmac_key_with_backend(&disk_ref, &broken).is_err());
+
+            // Unavailable keyring falls back cleanly on initial creation
+            let fallback = serialize_hmac_key_with_backend(&key, &broken).expect("fallback");
+            assert_eq!(fallback, hex::encode(key));
+            assert_eq!(
+                deserialize_hmac_key_with_backend(&fallback, &broken).expect("fallback load"),
+                key
+            );
+        }
     }
 }

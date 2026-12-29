@@ -83,9 +83,8 @@ test.describe("Scenario 7 — Telegram @wallet, Recommendations & Abstract Simil
     await expect(solPill).toBeVisible();
     await solPill.click();
 
-    // 4. Fill transfer details & submit
+    // 4. Fill transfer details & submit (omit unrelated projectSlug for non-creator P2P tip per R3-SEC-HIGH-04)
     await page.locator("#transfer-amount").fill("7.5");
-    await page.locator("#transfer-project").selectOption("coral-drift");
     await page.locator("#transfer-memo").fill("Scenario 7 E2E Telegram Wallet Tip");
 
     const sendBtn = page.getByRole("button", { name: /^Send$/i });
@@ -171,12 +170,12 @@ test.describe("Scenario 7 — Telegram @wallet, Recommendations & Abstract Simil
     await searchInput.fill("cozy pastel mini-planet builder");
     const catalogSection = page.locator("#catalog");
     await expect(catalogSection).toContainText(/Juniwick Planets/i, { timeout: 15_000 });
-    await expect(catalogSection).toContainText(/% MATCH/i);
+    await expect(catalogSection).toContainText(/%\s*(Visual\s+)?Match/i);
 
     // 3. Russian abstract query
     await searchInput.fill("лес глазами белки на python");
     await expect(catalogSection).toContainText(/Eyes of a Squirrel/i, { timeout: 15_000 });
-    await expect(catalogSection).toContainText(/% MATCH/i);
+    await expect(catalogSection).toContainText(/%\s*(Visual\s+)?Match/i);
 
     // 4. Switch back to KEYWORD mode and verify standard keyword filter still works
     await page.getByRole("button", { name: /^KEYWORD$/i }).click();
@@ -204,18 +203,15 @@ test.describe("Scenario 7 — Telegram @wallet, Recommendations & Abstract Simil
     await expect(similarPanel).toBeVisible();
     await expect(similarPanel).toContainText(/%/);
 
-    // Concise @wallet & Tribute CTAs
+    // Concise @wallet CTA (annotated Direct 0% split) & consolidated Tribute inside Checkout modal (UX-MED-04)
     const walletLink = page.getByRole("link", { name: /^@wallet$/i });
     await expect(walletLink).toBeVisible();
     const href = await walletLink.getAttribute("href");
     expect(href).toContain("/wallet?");
     expect(href).toContain("project=coral-drift");
+    await expect(page.locator("body")).toContainText(/Direct \(0% split\)/i);
 
-    const tributeLink = page.getByRole("link", { name: /^Tribute$/i }).first();
-    await expect(tributeLink).toBeVisible();
-    expect(await tributeLink.getAttribute("href")).toContain("t.me/tribute");
-
-    // Tribute donation via Checkout modal
+    // Tribute donation via consolidated Checkout modal
     await page.getByRole("button", { name: /^Donate$/i }).click();
     const dialog = page.locator("dialog[open]");
     await expect(dialog).toBeVisible();
@@ -225,20 +221,26 @@ test.describe("Scenario 7 — Telegram @wallet, Recommendations & Abstract Simil
     await expect(dialog).toBeHidden({ timeout: 15_000 });
     await expect(page.locator('[role="status"]').first()).toContainText(/via Tribute/i);
 
-    // Like & Save toggles
-    const likeBtn = page.getByRole("button", { name: /^Like$/i }).first();
+    // Like & Save toggles (handle already-active persistent state cleanly)
+    const likeBtn = page.getByRole("button", { name: /^Like(d)?$/i }).first();
+    const initialLiked = (await likeBtn.getAttribute("aria-pressed")) === "true";
     await likeBtn.click();
-    await expect(page.getByRole("button", { name: /^Liked$/i }).first()).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    await expect(likeBtn).toHaveAttribute("aria-pressed", initialLiked ? "false" : "true");
+    await expect(likeBtn).toHaveAccessibleName(initialLiked ? /^Like$/i : /^Liked$/i);
+    if (initialLiked) {
+      await likeBtn.click();
+      await expect(likeBtn).toHaveAttribute("aria-pressed", "true");
+    }
 
-    const saveBtn = page.getByRole("button", { name: /^Save$/i }).first();
+    const saveBtn = page.getByRole("button", { name: /^Save(d)?$/i }).first();
+    const initialSaved = (await saveBtn.getAttribute("aria-pressed")) === "true";
     await saveBtn.click();
-    await expect(page.getByRole("button", { name: /^Saved$/i }).first()).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    await expect(saveBtn).toHaveAttribute("aria-pressed", initialSaved ? "false" : "true");
+    await expect(saveBtn).toHaveAccessibleName(initialSaved ? /^Save$/i : /^Saved$/i);
+    if (initialSaved) {
+      await saveBtn.click();
+      await expect(saveBtn).toHaveAttribute("aria-pressed", "true");
+    }
 
     assertCleanTracker(tracker, "/projects/iron-hollow");
   });

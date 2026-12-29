@@ -9,15 +9,22 @@ import { cn, getProjectCoverUrl } from "@/lib/utils";
 import { playKeyClick } from "@/lib/sfx";
 import { useT } from "./I18nProvider";
 
-const PRESET_COVERS = [
+export interface VisualPresetCover {
+  slug: string;
+  label: string;
+  url: string;
+}
+
+const FALLBACK_PRESET_COVERS: readonly VisualPresetCover[] = [
   { slug: "coral-drift", label: "Coral", url: "/covers/coral-drift.jpg" },
   { slug: "whale-slam", label: "Whale", url: "/covers/whale-slam.jpg" },
   { slug: "juniwick-planets", label: "Planets", url: "/covers/juniwick-planets.jpg" },
   { slug: "eyes-of-a-squirrel", label: "Forest", url: "/covers/eyes-of-a-squirrel.jpg" },
-] as const;
+];
 
 interface VisualSearchDropzoneProps {
   limit?: number;
+  presetCovers?: VisualPresetCover[];
   onSelectProject?: (slug: string) => void;
   className?: string;
 }
@@ -33,11 +40,13 @@ function readFileAsDataUrl(file: File): Promise<string> {
 
 export function VisualSearchDropzone({
   limit = 6,
+  presetCovers,
   onSelectProject,
   className,
 }: VisualSearchDropzoneProps) {
   const { dict } = useT();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const presets = presetCovers && presetCovers.length > 0 ? presetCovers : FALLBACK_PRESET_COVERS;
 
   const [dragging, setDragging] = useState(false);
   const [imageUrlInput, setImageUrlInput] = useState("");
@@ -242,13 +251,13 @@ export function VisualSearchDropzone({
 
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                {PRESET_COVERS.map((preset) => (
+                {presets.map((preset) => (
                   <button
                     key={preset.slug}
                     type="button"
                     onClick={() => handlePresetClick(preset.url)}
                     data-active={imageUrlInput === preset.url}
-                    className="hw-btn-pill rounded px-2 py-1 font-mono text-[10px] font-bold uppercase"
+                    className="hw-btn-pill min-h-7 rounded px-2 py-1 font-mono text-[10px] font-bold uppercase"
                   >
                     {preset.label}
                   </button>
@@ -267,12 +276,13 @@ export function VisualSearchDropzone({
           </form>
         </div>
 
-        {/* Query Palette Chips & Mode Indicator */}
+        {/* Query Palette Chips */}
         {response ? (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#c4c4bb] pt-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]">
-                PALETTE
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]">
+                <Sparkles className="h-3 w-3 text-[#a33000]" aria-hidden="true" />
+                {dict.search.visualMatch}
               </span>
               {response.queryPalette.map((hex) => (
                 <span
@@ -288,10 +298,6 @@ export function VisualSearchDropzone({
                 </span>
               ))}
             </div>
-            <span className="inline-flex items-center gap-1 rounded border border-[#96ab9c] bg-[#d4e8da] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#112418]">
-              <Sparkles className="h-3 w-3" aria-hidden="true" />
-              {response.pgvectorActive ? "PGVECTOR HNSW" : "PORTABLE COSINE"}
-            </span>
           </div>
         ) : null}
 
@@ -305,8 +311,12 @@ export function VisualSearchDropzone({
         ) : null}
       </div>
 
-      {/* Results Grid */}
-      {response && response.results.length > 0 ? (
+      {/* Results Grid / Empty State */}
+      {response && response.results.length === 0 ? (
+        <div className="hw-plate p-6 text-center text-sm font-medium text-[#45494f]">
+          {dict.search.noVisualResults}
+        </div>
+      ) : response && response.results.length > 0 ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {response.results.map((item: VisualSearchResult) => {
             const projectWithMedia = item.project as VisualSearchResult["project"] & {

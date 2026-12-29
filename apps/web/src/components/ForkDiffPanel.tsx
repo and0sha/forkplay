@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import {
   FileCode2,
   GitCommitHorizontal,
@@ -54,6 +55,7 @@ export function ForkDiffPanel({
   className,
 }: ForkDiffPanelProps) {
   const dict = getDictionary(locale);
+  const [wrapSnippets, setWrapSnippets] = useState(true);
 
   if (loading) {
     return <div className={cn("hw-plate h-64 animate-pulse", className)} />;
@@ -90,7 +92,7 @@ export function ForkDiffPanel({
       rightSlot={
         <div className="flex items-center gap-2">
           <span className="inline-flex items-center gap-1 rounded border border-[#a8a89f] bg-[#f4f4f0] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#2d3138]">
-            <Sparkles className="h-3 w-3 text-[#b83600]" aria-hidden="true" />
+            <Sparkles className="h-3 w-3 text-[#a33000]" aria-hidden="true" />
             {diff.provider}
           </span>
           {canRefresh && onRefresh ? (
@@ -104,7 +106,7 @@ export function ForkDiffPanel({
                 className={cn("h-3 w-3", refreshing && "animate-spin")}
                 aria-hidden="true"
               />
-              {refreshing ? dict.common.loading : "Sync"}
+              {refreshing ? dict.common.loading : dict.forks.sync}
             </button>
           ) : null}
         </div>
@@ -149,11 +151,11 @@ export function ForkDiffPanel({
             </div>
 
             <div className="min-w-0 rounded-xl border border-[#bdbdb4] bg-[#f4f4f0] p-2.5">
-              <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[10px] font-bold uppercase tracking-wider text-[#b83600]">
+              <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[10px] font-bold uppercase tracking-wider text-[#a33000]">
                 <span>{dict.forks.after}</span>
                 <span className="truncate">{diff.childSlug}</span>
               </div>
-              <div className="aspect-video overflow-hidden rounded-lg border border-[#b83600] bg-[#141619]">
+              <div className="aspect-video overflow-hidden rounded-lg border border-[#a33000] bg-[#141619]">
                 {diff.afterScreenshotUrl ? (
                   <img
                     src={diff.afterScreenshotUrl}
@@ -174,7 +176,7 @@ export function ForkDiffPanel({
         {hasHooks ? (
           <div className="space-y-2 rounded-xl border border-[#c4c4bb] bg-[#f7f7f4] p-3">
             <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#45494f]">
-              Hooks
+              {dict.forks.hooks}
             </div>
             <div className="flex flex-wrap gap-1.5">
               {diff.hookChanges.added.map((hook) => (
@@ -208,9 +210,21 @@ export function ForkDiffPanel({
         {/* File Deltas */}
         {diff.changedFiles.length > 0 ? (
           <div className="space-y-2">
-            <div className="flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[#45494f]">
-              <FileCode2 className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
-              <span>Files ({diff.changedFiles.length})</span>
+            <div className="flex items-center justify-between gap-2 font-mono text-[10px] font-bold uppercase tracking-wider text-[#45494f]">
+              <span className="flex items-center gap-1.5">
+                <FileCode2 className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
+                <span>
+                  {dict.forks.files} ({diff.changedFiles.length})
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-pressed={wrapSnippets}
+                onClick={() => setWrapSnippets((w) => !w)}
+                className="hw-btn-pill min-h-6 rounded px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#2d3138]"
+              >
+                {wrapSnippets ? "Wrap: ON" : "Wrap: OFF"}
+              </button>
             </div>
             <div className="divide-y divide-[#d4d4cc] rounded-xl border border-[#bdbdb4] bg-[#f7f7f4]">
               {diff.changedFiles.slice(0, 10).map((file) => {
@@ -235,7 +249,14 @@ export function ForkDiffPanel({
                       </span>
                     </div>
                     {file.snippet ? (
-                      <div className="mt-1 overflow-x-auto whitespace-nowrap rounded bg-[#1c1f24] px-2 py-1 text-[11px] text-[#cde6d4]">
+                      <div
+                        className={cn(
+                          "mt-1 rounded bg-[#1c1f24] px-2 py-1 text-[11px] text-[#cde6d4]",
+                          wrapSnippets
+                            ? "whitespace-pre-wrap break-all"
+                            : "overflow-x-auto whitespace-nowrap",
+                        )}
+                      >
                         {file.snippet}
                       </div>
                     ) : null}
@@ -260,7 +281,7 @@ export function ForkDiffPanel({
                   className="flex items-center justify-between gap-2 rounded-lg border border-[#c4c4bb] bg-[#f7f7f4] px-3 py-1.5"
                 >
                   <span className="min-w-0 truncate text-[#181a1d]">
-                    <span className="mr-2 font-bold text-[#b83600]">{commit.sha}</span>
+                    <span className="mr-2 font-bold text-[#a33000]">{commit.sha}</span>
                     {commit.message}
                   </span>
                   <span className="shrink-0 text-[10px] text-[#45494f]">{commit.author}</span>

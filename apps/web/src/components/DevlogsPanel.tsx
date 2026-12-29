@@ -98,6 +98,7 @@ export function DevlogsPanel({
   const [releaseTag, setReleaseTag] = useState("");
   const [coverMediaUrl, setCoverMediaUrl] = useState("");
   const [busy, setBusy] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const loadDevlogs = useCallback(async () => {
     setLoading(true);
@@ -182,6 +183,7 @@ export function DevlogsPanel({
         `/api/projects/${encodeURIComponent(slug)}/devlogs/${encodeURIComponent(devlogId)}`,
         { method: "DELETE" },
       );
+      setConfirmDeleteId(null);
       await loadDevlogs();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete devlog");
@@ -345,7 +347,7 @@ export function DevlogsPanel({
               }}
               className="hw-btn-pill min-h-9 rounded-lg px-3 font-mono text-xs font-bold uppercase"
             >
-              Cancel
+              {translate(locale, "common.cancel")}
             </button>
             <button
               type="submit"
@@ -411,25 +413,51 @@ export function DevlogsPanel({
                         playKeyClick();
                         startEdit(item);
                       }}
-                      aria-label={`Edit ${item.title}`}
+                      aria-label={`${translate(locale, "common.edit")} ${item.title}`}
                       className="hw-btn-pill inline-flex min-h-8 items-center gap-1 rounded-md px-2 font-mono text-[10px] font-bold uppercase"
                     >
                       <Edit3 className="h-3 w-3" aria-hidden="true" />
-                      Edit
+                      {translate(locale, "common.edit")}
                     </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => {
-                        playKeyClick();
-                        void handleDelete(item.id);
-                      }}
-                      aria-label={`Delete ${item.title}`}
-                      className="hw-btn-pill inline-flex min-h-8 items-center gap-1 rounded-md px-2 font-mono text-[10px] font-bold uppercase text-[#841426]"
-                    >
-                      <Trash2 className="h-3 w-3" aria-hidden="true" />
-                      Delete
-                    </button>
+                    {confirmDeleteId === item.id ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            playKeyClick();
+                            void handleDelete(item.id);
+                          }}
+                          className="hw-btn-danger inline-flex min-h-8 items-center gap-1 rounded-md px-2 font-mono text-[10px] font-bold uppercase"
+                        >
+                          {translate(locale, "common.confirmDelete")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playKeyClick();
+                            setConfirmDeleteId(null);
+                          }}
+                          className="hw-btn-pill inline-flex min-h-8 items-center rounded-md px-2 font-mono text-[10px] font-bold uppercase"
+                        >
+                          {translate(locale, "common.cancel")}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          playKeyClick();
+                          setConfirmDeleteId(item.id);
+                        }}
+                        aria-label={`${translate(locale, "common.delete")} ${item.title}`}
+                        className="hw-btn-pill inline-flex min-h-8 items-center gap-1 rounded-md px-2 font-mono text-[10px] font-bold uppercase text-[#841426]"
+                      >
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                        {translate(locale, "common.delete")}
+                      </button>
+                    )}
                   </div>
                 ) : null}
               </div>

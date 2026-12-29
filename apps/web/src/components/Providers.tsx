@@ -23,7 +23,7 @@ import {
 } from "@forkplay/shared";
 import { api, type RuntimeFeatures } from "@/lib/api";
 import { syncDesktopAuth } from "@/lib/desktop-bridge";
-import { I18nProvider } from "@/components/I18nProvider";
+import { I18nProvider, useT } from "@/components/I18nProvider";
 import { TelegramWalletProvider } from "@/components/TelegramWalletProvider";
 import {
   SUPPORTED_CHAIN_IDS,
@@ -80,6 +80,7 @@ export function useAuth() {
 }
 
 function AuthAndChainProvider({ children }: { children: ReactNode }) {
+  const { dict } = useT();
   const [user, setUser] = useState<UserSummary | null>(null);
   const [loadingUser, setLoadingUser] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -306,9 +307,8 @@ function AuthAndChainProvider({ children }: { children: ReactNode }) {
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-[#b81d35]" aria-hidden="true" />
               <span>
-                <strong>Wrong Network:</strong> Connected wallet is on chain ID {chainId}. Please
-                switch to <strong>{targetChainName}</strong> ({targetChainId}) to interact with
-                contracts.
+                <strong>{dict.account.wrongNetwork}:</strong> {chainId} →{" "}
+                <strong>{targetChainName}</strong> ({targetChainId})
               </span>
             </div>
             <button
@@ -317,7 +317,7 @@ function AuthAndChainProvider({ children }: { children: ReactNode }) {
               onClick={() => void switchChainAsync({ chainId: targetChainId })}
               className="hw-btn-orange inline-flex min-h-8 items-center rounded-md px-3 py-1 font-mono text-[11px] font-bold uppercase"
             >
-              {switchingChain ? "Switching…" : `Switch to ${targetChainName}`}
+              {switchingChain ? dict.account.switching : dict.account.switchChain}
             </button>
           </div>
         </div>

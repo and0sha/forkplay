@@ -1,4 +1,4 @@
-import { and, eq, inArray, lte, notInArray } from "drizzle-orm";
+import { and, eq, gt, inArray, lte, notInArray } from "drizzle-orm";
 import { OctokitClient } from "@forkplay/provenance";
 import { env } from "../config/env.js";
 import {
@@ -9,6 +9,7 @@ import {
   releaseAssets,
   subscriptions,
   users,
+  type DbExecutor,
 } from "../db/index.js";
 import { recalculateProjectDiscoveryScore } from "./discovery.js";
 import { dispatchNotification } from "./notifications/dispatcher.js";
@@ -115,6 +116,97 @@ export async function evaluateProjectUnlocks(
   return unlocked;
 }
 
+export async function revokePatronPrivateRepoAccessIfIneligible(
+  executor: DbExecutor,
+  project: Pick<
+    typeof projects.$inferSelect,
+    "id" | "creatorId" | "githubOwner" | "githubRepo" | "githubRepoVerified"
+  >,
+  subscriberId: string,
+): Promise<void> {
+  if (subscriberId === project.creatorId) return;
+  const now = new Date();
+
+  const [stillActivePrivate] = await executor
+    .select({ id: subscriptions.id })
+    .from(subscriptions)
+    .innerJoin(projectTiers, eq(subscriptions.tierId, projectTiers.id))
+    .where(
+      and(
+        eq(subscriptions.projectId, project.id),
+        eq(subscriptions.subscriberId, subscriberId),
+        eq(subscriptions.status, "ACTIVE"),
+        gt(subscriptions.expiresAt, now),
+        eq(projectTiers.grantsPrivateBranch, true),
+      ),
+    )
+    .limit(1);
+
+  if (stillActivePrivate) return;
+
+  const approvedReqs = await executor
+    .select()
+    .from(patronAccessRequests)
+    .where(
+      and(
+        eq(patronAccessRequests.projectId, project.id),
+        eq(patronAccessRequests.patronId, subscriberId),
+        eq(patronAccessRequests.status, "APPROVED"),
+      ),
+    );
+
+  const [subUser] = await executor
+    .select({ githubLogin: users.githubLogin })
+    .from(users)
+    .where(eq(users.id, subscriberId))
+    .limit(1);
+
+  const usernames = new Set<string>();
+  for (const r of approvedReqs) {
+    if (r.githubUsername) usernames.add(r.githubUsername);
+  }
+  if (subUser?.githubLogin) {
+    usernames.add(subUser.githubLogin);
+  }
+
+  if (usernames.size === 0) return;
+
+  const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
+  let ghRemoved = true;
+  if (project.githubRepoVerified) {
+    for (const uname of usernames) {
+      try {
+        const res = await octokit.removeCollaborator(
+          project.githubOwner,
+          project.githubRepo,
+          uname,
+        );
+        if (!res.ok) {
+          ghRemoved = false;
+        }
+      } catch {
+        ghRemoved = false;
+      }
+    }
+  }
+
+  if (ghRemoved && approvedReqs.length > 0) {
+    await executor
+      .update(patronAccessRequests)
+      .set({
+        status: "REVOKED",
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(patronAccessRequests.projectId, project.id),
+          eq(patronAccessRequests.patronId, subscriberId),
+          eq(patronAccessRequests.status, "APPROVED"),
+        ),
+      );
+  }
+}
+
 export async function revokeExpiredSubscriptions(): Promise<number> {
   const now = new Date();
   const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
@@ -163,11 +255,14 @@ export async function revokeExpiredSubscriptions(): Promise<number> {
     const [stillActive] = await db
       .select({ id: subscriptions.id })
       .from(subscriptions)
+      .innerJoin(projectTiers, eq(subscriptions.tierId, projectTiers.id))
       .where(
         and(
           eq(subscriptions.projectId, project.id),
           eq(subscriptions.subscriberId, req.patronId),
           eq(subscriptions.status, "ACTIVE"),
+          gt(subscriptions.expiresAt, now),
+          eq(projectTiers.grantsPrivateBranch, true),
         ),
       )
       .limit(1);
@@ -175,7 +270,7 @@ export async function revokeExpiredSubscriptions(): Promise<number> {
     if (stillActive) continue;
 
     let ghRemoved = true;
-    if (project.githubRepoVerified && project.discoveryStatus === "PUBLIC") {
+    if (project.githubRepoVerified) {
       try {
         const res = await octokit.removeCollaborator(
           project.githubOwner,
@@ -216,7 +311,7 @@ export async function revokeExpiredSubscriptions(): Promise<number> {
 
   for (const projectId of touchedProjectIds) {
     const [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
-    if (!project || !project.githubRepoVerified || project.discoveryStatus !== "PUBLIC") {
+    if (!project || !project.githubRepoVerified) {
       continue;
     }
 

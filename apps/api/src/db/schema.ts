@@ -238,6 +238,7 @@ export const leaderboardSortDirectionEnum = pgEnum("leaderboard_sort_direction",
 
 export const uploadScanStatusEnum = pgEnum("upload_scan_status", [
   "PENDING",
+  "SCANNING",
   "CLEAN",
   "INFECTED",
   "FAILED",
@@ -406,6 +407,8 @@ export const subscriptions = pgTable(
     subscriberWallet: varchar("subscriber_wallet", { length: 42 }),
     paymentRail: paymentRailEnum("payment_rail").notNull(),
     amountUsdc: numeric("amount_usdc", { precision: 20, scale: 6 }).notNull(),
+    paidRateUsdc: numeric("paid_rate_usdc", { precision: 20, scale: 6 }),
+    paidPeriodDays: integer("paid_period_days"),
     curatorRefId: uuid("curator_ref_id").references(() => users.id),
     txHash: varchar("tx_hash", { length: 66 }),
     externalSubscriptionId: varchar("external_subscription_id", { length: 128 }),
@@ -1594,7 +1597,8 @@ export const subscriptionPayments = pgTable(
     paymentRail: varchar("payment_rail", { length: 32 }).notNull(),
     amountUsdc: numeric("amount_usdc", { precision: 18, scale: 6 }).notNull(),
     curatorRefId: uuid("curator_ref_id").references(() => users.id, { onDelete: "set null" }),
-    txHash: varchar("tx_hash", { length: 128 }).unique(),
+    txHash: varchar("tx_hash", { length: 128 }),
+    logIndex: integer("log_index").default(0).notNull(),
     externalPaymentId: varchar("external_payment_id", { length: 128 }).unique(),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
@@ -1603,6 +1607,9 @@ export const subscriptionPayments = pgTable(
     index("subscription_payments_subscriber_idx").on(table.subscriberId),
     index("subscription_payments_curator_ref_idx").on(table.curatorRefId),
     index("subscription_payments_created_idx").on(table.createdAt),
+    uniqueIndex("subscription_payments_tx_log_unique_idx")
+      .on(table.txHash, table.logIndex)
+      .where(sql`${table.txHash} IS NOT NULL`),
   ],
 );
 
@@ -1637,5 +1644,35 @@ export const pendingSplitAttachments = pgTable(
       table.executeAfter,
     ),
     index("pending_split_attachments_child_idx").on(table.childProjectId),
+  ],
+);
+
+// ==============================================================================
+// Round 3 Remediation Tables (Custodial Obligations Ledger)
+// ==============================================================================
+
+// 54. custodial_obligations
+export const custodialObligations = pgTable(
+  "custodial_obligations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    transferId: uuid("transfer_id")
+      .notNull()
+      .unique()
+      .references(() => cryptoTransfers.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
+    beneficiaryUserId: uuid("beneficiary_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    rail: transferRailEnum("rail").notNull(),
+    asset: transferAssetEnum("asset").notNull(),
+    amount: numeric("amount", { precision: 20, scale: 6 }).notNull(),
+    status: varchar("status", { length: 24 }).default("ACCRUED").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    settledAt: timestamp("settled_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("custodial_obligations_beneficiary_status_idx").on(table.beneficiaryUserId, table.status),
+    index("custodial_obligations_project_idx").on(table.projectId),
   ],
 );

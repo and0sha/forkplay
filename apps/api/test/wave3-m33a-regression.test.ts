@@ -790,7 +790,6 @@ void main() {
       LOCKER_PRIVATE_KEY: `0x${"4".repeat(64)}`,
       ARBITRATOR_PRIVATE_KEY: `0x${"5".repeat(64)}`,
       SLASHER_PRIVATE_KEY: `0x${"6".repeat(64)}`,
-      RESOLVER_PRIVATE_KEY: `0x${"7".repeat(64)}`,
       MANIFEST_SIGNING_PRIVATE_KEY: "test-prod-ed25519-manifest-key",
       SESSION_SECRET: "a-very-strong-random-production-session-secret-64chars",
       GITHUB_WEBHOOK_SECRET: "prod-github-webhook-secret",

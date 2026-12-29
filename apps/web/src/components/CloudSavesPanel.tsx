@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Ghost, HardDrive, Import, Trash2 } from "lucide-react";
 import type { CloudSaveRecord, GhostReplay, MigratableParentSave } from "@forkplay/shared";
 import { api } from "@/lib/api";
@@ -35,8 +35,11 @@ export function CloudSavesPanel({ slug }: CloudSavesPanelProps) {
 
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const savesTabRef = useRef<HTMLButtonElement>(null);
+  const ghostsTabRef = useRef<HTMLButtonElement>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -84,12 +87,31 @@ export function CloudSavesPanel({ slug }: CloudSavesPanelProps) {
     setNotice(null);
     try {
       await api.deleteCloudSave(slug, slotKey);
+      setConfirmDeleteKey(null);
       setNotice(`Deleted ${slotKey}`);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Delete failed");
     } finally {
       setBusyKey(null);
+    }
+  }
+
+  function handleTabKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      const next: "saves" | "ghosts" =
+        e.key === "Home"
+          ? "saves"
+          : e.key === "End"
+            ? "ghosts"
+            : activeTab === "saves"
+              ? "ghosts"
+              : "saves";
+      playKeyClick();
+      setActiveTab(next);
+      if (next === "saves") savesTabRef.current?.focus();
+      else ghostsTabRef.current?.focus();
     }
   }
 
@@ -110,13 +132,20 @@ export function CloudSavesPanel({ slug }: CloudSavesPanelProps) {
           </h2>
         </div>
 
-        <div className="flex items-center gap-1.5" role="tablist" aria-label="Saves and Ghosts">
+        <div
+          className="flex items-center gap-1.5"
+          role="tablist"
+          aria-label={`${dict.sdk.cloudSaves} / ${dict.sdk.ghosts}`}
+          onKeyDown={handleTabKeyDown}
+        >
           <button
+            ref={savesTabRef}
             type="button"
             role="tab"
             id="cloud-saves-tab-saves"
             aria-controls="cloud-saves-panel-saves"
             aria-selected={activeTab === "saves"}
+            tabIndex={activeTab === "saves" ? 0 : -1}
             onClick={() => {
               playKeyClick();
               setActiveTab("saves");
@@ -129,11 +158,13 @@ export function CloudSavesPanel({ slug }: CloudSavesPanelProps) {
             {dict.sdk.cloudSaves}
           </button>
           <button
+            ref={ghostsTabRef}
             type="button"
             role="tab"
             id="cloud-saves-tab-ghosts"
             aria-controls="cloud-saves-panel-ghosts"
             aria-selected={activeTab === "ghosts"}
+            tabIndex={activeTab === "ghosts" ? 0 : -1}
             onClick={() => {
               playKeyClick();
               setActiveTab("ghosts");
@@ -181,7 +212,7 @@ export function CloudSavesPanel({ slug }: CloudSavesPanelProps) {
                 }}
                 className="hw-btn-orange min-h-8 rounded-lg px-3 font-mono text-[11px] font-bold uppercase"
               >
-                Sign In
+                {dict.nav.signIn}
               </button>
             </div>
           ) : (
@@ -252,19 +283,45 @@ export function CloudSavesPanel({ slug }: CloudSavesPanelProps) {
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        disabled={busyKey === `del:${save.slotKey}`}
-                        onClick={() => {
-                          playKeyClick();
-                          void handleDeleteSave(save.slotKey);
-                        }}
-                        aria-label={`Delete ${save.slotKey}`}
-                        className="hw-btn-pill inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 font-mono text-[10px] font-bold uppercase text-[#841426]"
-                      >
-                        <Trash2 className="h-3 w-3" aria-hidden="true" />
-                        Delete
-                      </button>
+                      {confirmDeleteKey === save.slotKey ? (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyKey === `del:${save.slotKey}`}
+                            onClick={() => {
+                              playKeyClick();
+                              void handleDeleteSave(save.slotKey);
+                            }}
+                            className="hw-btn-danger inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 font-mono text-[10px] font-bold uppercase"
+                          >
+                            {dict.common.confirmDelete}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playKeyClick();
+                              setConfirmDeleteKey(null);
+                            }}
+                            className="hw-btn-pill inline-flex min-h-8 items-center rounded-lg px-2.5 font-mono text-[10px] font-bold uppercase"
+                          >
+                            {dict.common.cancel}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyKey === `del:${save.slotKey}`}
+                          onClick={() => {
+                            playKeyClick();
+                            setConfirmDeleteKey(save.slotKey);
+                          }}
+                          aria-label={`${dict.common.delete} ${save.slotKey}`}
+                          className="hw-btn-pill inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 font-mono text-[10px] font-bold uppercase text-[#841426]"
+                        >
+                          <Trash2 className="h-3 w-3" aria-hidden="true" />
+                          {dict.common.delete}
+                        </button>
+                      )}
                     </li>
                   ))}
                 </ul>

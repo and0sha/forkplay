@@ -43,14 +43,9 @@ import { useT } from "@/components/I18nProvider";
 import { PlaySandboxModal } from "@/components/PlaySandboxModal";
 import { ProjectCard } from "@/components/ProjectCard";
 import { useAuth } from "@/components/Providers";
-import { VisualSearchDropzone } from "@/components/VisualSearchDropzone";
+import { VisualSearchDropzone, type VisualPresetCover } from "@/components/VisualSearchDropzone";
 
-const ABSTRACT_PROMPT_PRESETS = [
-  "underwater coral reef with sea turtle",
-  "лес глазами белки на python",
-  "cozy pastel mini-planet builder",
-  "яркая аркада про кита и волны",
-];
+const CATALOG_PAGE_SIZE = 12;
 
 function buildMixerChannelsFromDetail(
   project: ProjectListItem | null,
@@ -137,10 +132,11 @@ export default function DiscoveryCatalogPage() {
   const [language, setLanguage] = useState("");
   const [genre, setGenre] = useState("");
   const [sort, setSort] = useState<"discovery" | "playtime" | "patrons" | "newest">("discovery");
+  const [catalogPage, setCatalogPage] = useState(1);
 
   useEffect(() => {
-    document.title = "Discover Games & Forks — ForkPlay";
-  }, []);
+    document.title = `${dict.deck.catalog} — ForkPlay`;
+  }, [dict.deck.catalog]);
 
   const loadRecommendations = useCallback(
     async (moodOverride?: string) => {
@@ -217,6 +213,13 @@ export default function DiscoveryCatalogPage() {
         return;
       }
 
+      if (searchMode === "semantic" && query.trim().length === 0) {
+        setSemanticResult(null);
+        setLoading(false);
+        setSemanticLoading(false);
+        return;
+      }
+
       if (searchMode === "semantic" && query.trim().length > 0) {
         setSemanticLoading(true);
         setError(null);
@@ -255,6 +258,7 @@ export default function DiscoveryCatalogPage() {
         });
         if (signal?.cancelled) return;
         setProjects(projList);
+        setCatalogPage(1);
       } catch (err) {
         if (signal?.cancelled) return;
         setError(err instanceof Error ? err.message : "Failed to load catalog");
@@ -413,6 +417,23 @@ export default function DiscoveryCatalogPage() {
     return upstreamShareBps;
   }, [activeCartridge, mixerChannels]);
 
+  const visualPresets = useMemo<VisualPresetCover[]>(() => {
+    const pool = deckProjects.length > 0 ? deckProjects : projects;
+    const withCover = pool.filter((p) => Boolean(p.coverMediaUrl?.trim()));
+    return withCover.slice(0, 4).map((p) => ({
+      slug: p.slug,
+      label: p.title.split(/\s+/)[0] || p.slug,
+      url: p.coverMediaUrl!,
+    }));
+  }, [deckProjects, projects]);
+
+  const totalCatalogPages = Math.max(1, Math.ceil(projects.length / CATALOG_PAGE_SIZE));
+  const safeCatalogPage = Math.min(catalogPage, totalCatalogPages);
+  const paginatedProjects = useMemo(() => {
+    const start = (safeCatalogPage - 1) * CATALOG_PAGE_SIZE;
+    return projects.slice(start, start + CATALOG_PAGE_SIZE);
+  }, [projects, safeCatalogPage]);
+
   function handleSearchSubmit(e: React.FormEvent) {
     e.preventDefault();
     void loadData();
@@ -423,19 +444,16 @@ export default function DiscoveryCatalogPage() {
       {/* =====================================================================
           HERO: 5-SECOND CLARITY & VALUE PROPOSITION (Single H1)
          ===================================================================== */}
-      <section aria-label="Introduction" className="hw-plate px-5 py-5 sm:px-6">
+      <section aria-label={dict.hero.badge} className="hw-plate px-5 py-5 sm:px-6">
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
           <div className="min-w-0 max-w-3xl space-y-1.5">
-            <div className="font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-[#b83600]">
-              PATRONAGE · FORKABLE ROYALTIES · ISSUE BOUNTIES
+            <div className="font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-[#a33000]">
+              {dict.hero.badge}
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-[#181a1d] sm:text-3xl">
-              Fund Indie Games &amp; Remix Them With Automatic Royalties
+              {dict.hero.headline}
             </h1>
-            <p className="text-sm text-[#45494f]">
-              Back open-source and time-delayed games, ship mods or AI-assisted PRs for USDC
-              bounties, and route every dollar fairly across creators and upstream forks.
-            </p>
+            <p className="text-sm text-[#45494f]">{dict.hero.subheadline}</p>
           </div>
           <div className="flex shrink-0 flex-wrap gap-2.5">
             <a
@@ -444,7 +462,7 @@ export default function DiscoveryCatalogPage() {
               className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
             >
               <Compass className="h-4 w-4" aria-hidden="true" />
-              {dict.deck.explore}
+              {dict.hero.ctaPlay}
             </a>
             <Link
               href="/publish"
@@ -452,7 +470,7 @@ export default function DiscoveryCatalogPage() {
               className="hw-btn-dark inline-flex min-h-11 items-center gap-2 rounded-lg px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
             >
               <PlusCircle className="h-4 w-4 text-[#ffd400]" aria-hidden="true" />
-              {dict.deck.publish}
+              {dict.hero.ctaPublish}
             </Link>
           </div>
         </div>
@@ -462,16 +480,17 @@ export default function DiscoveryCatalogPage() {
           ROW 1: CARTRIDGE DECK (8 cols) + FORK SPLIT SIMULATOR (4 cols)
          ===================================================================== */}
       <section
-        aria-label="Game Deck and Fork Split Simulator"
+        aria-label={`${dict.deck.cartridgeDeck} & ${dict.deck.forkSplitSimulator}`}
         className="grid gap-5 lg:grid-cols-12"
       >
         <div className="min-w-0 lg:col-span-8">
           <HardwarePanel
             rivets
             header={dict.deck.cartridgeDeck}
+            headingAs="h2"
             rightSlot={
               activeCartridge ? (
-                <span className="truncate font-mono text-[10px] font-bold uppercase text-[#b83600]">
+                <span className="truncate font-mono text-[10px] font-bold uppercase text-[#a33000]">
                   {activeCartridge.title}
                 </span>
               ) : null
@@ -488,17 +507,17 @@ export default function DiscoveryCatalogPage() {
                 </div>
               ) : bayCartridges.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-[#545a63] bg-[#181a1d] p-8 text-center">
-                  <p className="font-mono text-xs text-[#cfd4dc]">NO CARTRIDGES LOADED YET</p>
+                  <p className="font-mono text-xs text-[#cfd4dc]">{dict.notFound.lcdLabel}</p>
                   <Link
                     href="/publish"
                     className="hw-btn-orange inline-flex items-center gap-1.5 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
                   >
                     <PlusCircle className="h-4 w-4" aria-hidden="true" />
-                    Publish First Game
+                    {dict.hero.ctaPublish}
                   </Link>
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
                   {bayCartridges.map((cart) => (
                     <GameCartridge
                       key={cart.id}
@@ -511,7 +530,7 @@ export default function DiscoveryCatalogPage() {
                       badgeText={
                         cart.forkEdge?.upstreamBps
                           ? `${Math.round(cart.forkEdge.upstreamBps / 100)}% UP`
-                          : "ORIGINAL"
+                          : dict.forks.original
                       }
                       onClick={() => handleSelectCartridge(cart.slug)}
                     />
@@ -523,7 +542,7 @@ export default function DiscoveryCatalogPage() {
             {/* Recessed Pale-Mint LCD Telemetry */}
             <div className="grid gap-3 sm:grid-cols-12">
               <LcdReadout
-                label="PLAYTIME"
+                label={dict.creator.playtime}
                 value={formatPlaytime(
                   activeCartridge?.verifiedPlaytimeSeconds ??
                     projects.reduce((acc, p) => acc + p.verifiedPlaytimeSeconds, 0),
@@ -537,9 +556,9 @@ export default function DiscoveryCatalogPage() {
                 className="sm:col-span-5"
               />
               <LcdReadout
-                label="OPEN BOUNTIES"
+                label={dict.bounties.title}
                 value={`${totalOpenBountyUsdc.toLocaleString(resolveIntlLocale(locale), { maximumFractionDigits: 0 })} USDC`}
-                sublabel={bounties.length > 0 ? "ACTIVE" : "NONE"}
+                sublabel={bounties.length > 0 ? dict.status.active : dict.status.open}
                 ledColor={bounties.length > 0 ? "green" : "yellow"}
                 className="sm:col-span-7"
               />
@@ -590,26 +609,26 @@ export default function DiscoveryCatalogPage() {
                     className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
                   >
                     <PlusCircle className="h-4 w-4" aria-hidden="true" />
-                    PUBLISH GAME
+                    {dict.hero.ctaPublish}
                   </Link>
                 )}
               </div>
 
               <dl className="grid grid-cols-3 gap-x-5 gap-y-0.5 font-mono text-[11px] text-[#3a3e44]">
                 <div>
-                  <dt className="text-[9px] uppercase text-[#4e5258]">BRANCH</dt>
+                  <dt className="text-[9px] uppercase text-[#4e5258]">{dict.project.branch}</dt>
                   <dd className="font-bold text-[#181a1d]">
                     {activeCartridge?.defaultBranch || "main"}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-[9px] uppercase text-[#4e5258]">PATRONS</dt>
+                  <dt className="text-[9px] uppercase text-[#4e5258]">{dict.creator.patrons}</dt>
                   <dd className="font-bold tabular-nums text-[#181a1d]">
                     {activeCartridge?.activePatronsCount ?? 0}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-[9px] uppercase text-[#4e5258]">RAISED</dt>
+                  <dt className="text-[9px] uppercase text-[#4e5258]">{dict.creator.raised}</dt>
                   <dd className="font-bold tabular-nums text-[#0b6b49]">
                     {formatUsdc(activeCartridge?.totalRaisedUsdc ?? "0", 0, locale)}
                   </dd>
@@ -624,12 +643,12 @@ export default function DiscoveryCatalogPage() {
             title={dict.deck.forkSplitSimulator}
             subtitle={
               activeCartridge && mixerChannels.length > 1
-                ? `Live revenue split for ${activeCartridge.title}. Drag faders to preview changes.`
+                ? `${activeCartridge.title}`
                 : activeCartridge
-                  ? `${activeCartridge.title} is an original game — 100% of direct revenue goes to its creator.`
-                  : "Publish a game to preview its revenue split."
+                  ? `${activeCartridge.title} · 100%`
+                  : undefined
             }
-            statusLabel={mixerChannels.length > 1 ? "LIVE SPLIT" : "100% CREATOR"}
+            statusLabel={mixerChannels.length > 1 ? dict.project.revenueSplit : "100%"}
             channels={mixerChannels}
             onChangeChannel={mixerChannels.length > 1 ? handleChangeFader : undefined}
             onReset={() => setCustomMixer(null)}
@@ -637,7 +656,7 @@ export default function DiscoveryCatalogPage() {
             sampleAmount={100}
             footerNote={
               activeCartridge
-                ? `Min. Fork Royalty for Future Forks: ${formatBps(activeCartridge.defaultMinUpstreamBps)}`
+                ? `${dict.deck.fork}: min ${formatBps(activeCartridge.defaultMinUpstreamBps)}`
                 : undefined
             }
             actionSlot={
@@ -645,10 +664,10 @@ export default function DiscoveryCatalogPage() {
                 <Link
                   href={`/projects/${encodeURIComponent(activeCartridge.slug)}/forks?tab=register&upstreamBps=${simulatedForkBps}`}
                   onClick={playKeyClick}
-                  className="hw-btn-pill inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 font-mono text-[11px] font-bold uppercase"
+                  className="hw-btn-pill inline-flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 font-mono text-[11px] font-bold uppercase"
                 >
-                  <span>Fork With Split</span>
-                  <ArrowRight className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                  <span>{dict.forks.registerFork}</span>
+                  <ArrowRight className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
                 </Link>
               ) : null
             }
@@ -664,21 +683,20 @@ export default function DiscoveryCatalogPage() {
           <HardwarePanel
             rivets
             header={dict.deck.bountyBoard}
+            headingAs="h2"
             rightSlot={
               <Link
                 href="/bounties"
                 onClick={playKeyClick}
-                className="font-mono text-[10px] font-bold uppercase text-[#b83600] hover:underline"
+                className="inline-flex min-h-6 items-center font-mono text-[10px] font-bold uppercase text-[#a33000] hover:underline"
               >
-                ALL →
+                {dict.common.all} →
               </Link>
             }
             className="flex h-full flex-col justify-between"
           >
             {bounties.length === 0 ? (
-              <div className="hw-well p-4 font-mono text-xs text-[#45494f]">
-                No open bounties right now.
-              </div>
+              <div className="hw-well p-4 font-mono text-xs text-[#45494f]">—</div>
             ) : (
               <ul className="divide-y divide-[#c9c9c0] px-1">
                 {bounties.slice(0, 4).map((bounty) => (
@@ -689,7 +707,7 @@ export default function DiscoveryCatalogPage() {
                       className="group flex items-center justify-between gap-3"
                     >
                       <div className="min-w-0">
-                        <div className="truncate text-sm font-bold text-[#181a1d] group-hover:text-[#b83600]">
+                        <div className="truncate text-sm font-bold text-[#181a1d] group-hover:text-[#a33000]">
                           {bounty.title}
                         </div>
                         <div className="truncate font-mono text-[10px] text-[#4e5258]">
@@ -708,14 +726,14 @@ export default function DiscoveryCatalogPage() {
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#c9c9c0] pt-3">
               <span className="font-mono text-[10px] uppercase text-[#4e5258]">
-                {bounties.length} OPEN {bounties.length === 1 ? "ISSUE" : "ISSUES"}
+                {bounties.length} {dict.bounties.open}
               </span>
               <Link
                 href="/bounties"
                 onClick={playKeyClick}
-                className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
+                className="hw-btn-pill inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
               >
-                All Bounties →
+                {dict.bounties.allBounties} →
               </Link>
             </div>
           </HardwarePanel>
@@ -725,30 +743,27 @@ export default function DiscoveryCatalogPage() {
           <HardwarePanel
             rivets
             header={dict.deck.forkTree}
+            headingAs="h2"
             rightSlot={
               activeCartridge ? (
                 <Link
                   href={`/projects/${encodeURIComponent(activeCartridge.slug)}/forks`}
                   onClick={playKeyClick}
-                  className="font-mono text-[10px] font-bold uppercase text-[#b83600] hover:underline"
+                  className="inline-flex min-h-6 items-center font-mono text-[10px] font-bold uppercase text-[#a33000] hover:underline"
                 >
-                  EXPLORE →
+                  {dict.deck.explore} →
                 </Link>
               ) : null
             }
           >
-            <div className="hw-well p-3.5">
+            <div className="hw-well max-h-72 overflow-y-auto p-3.5">
               {!activeCartridge ? (
-                <p className="font-mono text-xs text-[#45494f]">
-                  Select or publish a game to inspect its fork lineage.
-                </p>
+                <p className="font-mono text-xs text-[#45494f]">—</p>
               ) : sortedForkNodes.length === 0 ? (
-                <p className="font-mono text-xs text-[#45494f]">
-                  Loading lineage for {activeCartridge.title}…
-                </p>
+                <p className="font-mono text-xs text-[#45494f]">{dict.common.loading}</p>
               ) : (
                 <div className="flex flex-col gap-2 font-mono text-[11px]">
-                  {sortedForkNodes.map((node) => {
+                  {sortedForkNodes.slice(0, 8).map((node) => {
                     const isFocus = node.slug === activeCartridge.slug;
                     const edge = edgeByTarget.get(node.id);
                     return (
@@ -782,9 +797,9 @@ export default function DiscoveryCatalogPage() {
                           </span>
                           <span className="shrink-0 font-bold text-[#45494f]">
                             {node.depth === 0
-                              ? "ROOT"
+                              ? dict.forks.original
                               : edge
-                                ? `${formatBps(edge.upstreamBps)} up`
+                                ? `${formatBps(edge.upstreamBps)}`
                                 : `D${node.depth}`}
                           </span>
                         </Link>
@@ -799,20 +814,19 @@ export default function DiscoveryCatalogPage() {
           <HardwarePanel
             rivets
             header={dict.deck.curatedPicks}
+            headingAs="h2"
             rightSlot={
               <Link
                 href="/curations"
                 onClick={playKeyClick}
-                className="font-mono text-[10px] font-bold uppercase text-[#b83600] hover:underline"
+                className="inline-flex min-h-6 items-center font-mono text-[10px] font-bold uppercase text-[#a33000] hover:underline"
               >
-                ALL →
+                {dict.common.all} →
               </Link>
             }
           >
             {hiddenGems.length === 0 ? (
-              <div className="hw-well p-4 font-mono text-xs text-[#45494f]">
-                No curated picks yet.
-              </div>
+              <div className="hw-well p-4 font-mono text-xs text-[#45494f]">—</div>
             ) : (
               <div className="space-y-2.5">
                 {hiddenGems.map(({ listTitle, curatorName, entry }) => (
@@ -822,7 +836,7 @@ export default function DiscoveryCatalogPage() {
                   >
                     <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
                       <span className="inline-flex min-w-0 items-center gap-1 truncate font-bold uppercase text-[#8c2b00]">
-                        <Sparkles className="h-3 w-3 shrink-0 text-[#b83600]" aria-hidden="true" />
+                        <Sparkles className="h-3 w-3 shrink-0 text-[#a33000]" aria-hidden="true" />
                         <span className="truncate">{listTitle}</span>
                       </span>
                       <span className="shrink-0 rounded bg-[#d4e8da] px-1.5 py-0.5 font-bold text-[#114429]">
@@ -834,12 +848,12 @@ export default function DiscoveryCatalogPage() {
                         <Link
                           href={`/projects/${encodeURIComponent(entry.project.slug)}`}
                           onClick={playKeyClick}
-                          className="hover:text-[#b83600]"
+                          className="hover:text-[#a33000]"
                         >
                           {entry.project.title}
                         </Link>
                       ) : (
-                        "Curated Pick"
+                        dict.curations.title
                       )}
                     </h3>
                     {entry.note ? (
@@ -848,7 +862,7 @@ export default function DiscoveryCatalogPage() {
                     <div className="mt-2 flex items-center justify-between border-t border-[#d8d8cf] pt-1.5 font-mono text-[10px] text-[#45494f]">
                       <span className="truncate">{curatorName}</span>
                       <span className="shrink-0 font-bold text-[#0b6b49]">
-                        {(entry.curatorSplitBps / 100).toFixed(1)}% referral
+                        {(entry.curatorSplitBps / 100).toFixed(1)}% {dict.curations.referral}
                       </span>
                     </div>
                   </div>
@@ -867,24 +881,17 @@ export default function DiscoveryCatalogPage() {
           rivets
           header={dict.deck.forYou}
           rightSlot={
-            <div className="flex items-center gap-2">
-              {recommendations?.profileSummary ? (
-                <span className="rounded border border-[#7cb0c4] bg-[#d7edf5] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#094359]">
-                  {recommendations.profileSummary.mode.replace("_", " ")}
-                </span>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => {
-                  playKeyClick();
-                  void loadRecommendations();
-                }}
-                className="hw-btn-pill inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-bold uppercase"
-              >
-                <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                Refresh
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                playKeyClick();
+                void loadRecommendations();
+              }}
+              className="hw-btn-pill inline-flex min-h-7 items-center gap-1 rounded-md px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              {dict.common.refresh}
+            </button>
           }
         >
           <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
@@ -893,20 +900,19 @@ export default function DiscoveryCatalogPage() {
                 id="recommended-heading"
                 className="flex items-center gap-2 text-lg font-bold tracking-tight text-[#181a1d]"
               >
-                <Sparkles className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                <span>Picked for you</span>
+                <Sparkles className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+                <span>{dict.deck.forYou}</span>
               </h2>
-              <p className="text-xs text-[#45494f]">
-                Based on playtime, lineage, and likes.
-                {recommendations?.profileSummary?.topConcepts?.length
-                  ? ` Signals: ${recommendations.profileSummary.topConcepts.slice(0, 3).join(", ")}`
-                  : ""}
-              </p>
+              {recommendations?.profileSummary?.topConcepts?.length ? (
+                <p className="text-xs text-[#45494f]">
+                  {recommendations.profileSummary.topConcepts.slice(0, 3).join(" · ")}
+                </p>
+              ) : null}
             </div>
 
             <div className="flex w-full shrink-0 items-center gap-2 sm:w-64">
               <label htmlFor="recs-mood-input" className="visually-hidden">
-                Vibe filter
+                {dict.search.semanticPlaceholder}
               </label>
               <input
                 id="recs-mood-input"
@@ -914,7 +920,7 @@ export default function DiscoveryCatalogPage() {
                 type="text"
                 value={recsMood}
                 onChange={(e) => setRecsMood(e.target.value)}
-                placeholder="Filter vibe…"
+                placeholder={dict.search.semanticPlaceholder}
                 className="hw-input min-h-9 w-full px-3 text-xs"
               />
             </div>
@@ -927,9 +933,7 @@ export default function DiscoveryCatalogPage() {
               ))}
             </div>
           ) : !recommendations || recommendations.items.length === 0 ? (
-            <div className="hw-well p-4 font-mono text-xs text-[#45494f]">
-              No recommendations available for the current vibe filter.
-            </div>
+            <div className="hw-well p-4 font-mono text-xs text-[#45494f]">—</div>
           ) : (
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {recommendations.items.map((item) => {
@@ -947,7 +951,7 @@ export default function DiscoveryCatalogPage() {
                           {item.project.engine} · {item.project.language}
                         </span>
                         <span className="shrink-0 rounded bg-[#25282c] px-1.5 py-0.5 font-bold text-[#ffd400]">
-                          SCORE {(item.score * 100).toFixed(0)}
+                          {(item.score * 100).toFixed(0)}%
                         </span>
                       </div>
 
@@ -955,7 +959,7 @@ export default function DiscoveryCatalogPage() {
                         <Link
                           href={`/projects/${encodeURIComponent(item.project.slug)}`}
                           onClick={playKeyClick}
-                          className="hover:text-[#b83600]"
+                          className="hover:text-[#a33000]"
                         >
                           {item.project.title}
                         </Link>
@@ -1002,6 +1006,7 @@ export default function DiscoveryCatalogPage() {
                             void handleRecFeedback(item.project.slug, "LIKE");
                           }}
                           aria-pressed={liked}
+                          aria-label={liked ? "Liked" : "Like"}
                           className={cn(
                             "inline-flex min-h-8 items-center gap-1 rounded-md px-2.5 py-1 font-mono text-[10px] font-bold uppercase",
                             liked
@@ -1010,7 +1015,6 @@ export default function DiscoveryCatalogPage() {
                           )}
                         >
                           <ThumbsUp className="h-3 w-3" aria-hidden="true" />
-                          {liked ? "Liked" : "Like"}
                         </button>
                         <button
                           type="button"
@@ -1019,10 +1023,10 @@ export default function DiscoveryCatalogPage() {
                             playKeyClick();
                             void handleRecFeedback(item.project.slug, "DISMISS");
                           }}
+                          aria-label="Dismiss"
                           className="hw-btn-pill inline-flex min-h-8 items-center gap-1 rounded-md px-2.5 py-1 font-mono text-[10px] font-bold uppercase text-[#45494f]"
                         >
                           <ThumbsDown className="h-3 w-3" aria-hidden="true" />
-                          Dismiss
                         </button>
                       </div>
 
@@ -1031,7 +1035,7 @@ export default function DiscoveryCatalogPage() {
                         onClick={playKeyClick}
                         className="hw-btn-dark inline-flex min-h-8 items-center rounded-md px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
                       >
-                        Open
+                        {dict.deck.open}
                       </Link>
                     </div>
                   </article>
@@ -1052,10 +1056,9 @@ export default function DiscoveryCatalogPage() {
               id="catalog-heading"
               className="flex items-center gap-2.5 text-2xl font-bold tracking-tight text-[#181a1d]"
             >
-              <GitFork className="h-5 w-5 text-[#b83600]" aria-hidden="true" />
+              <GitFork className="h-5 w-5 text-[#a33000]" aria-hidden="true" />
               <span>{dict.deck.catalog}</span>
             </h2>
-            <p className="mt-0.5 text-xs text-[#45494f]">Keyword, semantic, or visual search.</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex items-center gap-1 rounded-full border border-[#bdbdb4] bg-[#e5e5de] p-1">
@@ -1067,7 +1070,7 @@ export default function DiscoveryCatalogPage() {
                   playKeyClick();
                   setSearchMode("keyword");
                 }}
-                className="hw-btn-pill rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
+                className="hw-btn-pill min-h-7 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
               >
                 {dict.search.keyword}
               </button>
@@ -1079,7 +1082,7 @@ export default function DiscoveryCatalogPage() {
                   playKeyClick();
                   setSearchMode("semantic");
                 }}
-                className="hw-btn-pill inline-flex items-center gap-1 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
+                className="hw-btn-pill inline-flex min-h-7 items-center gap-1 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
               >
                 <Wand2 className="h-3 w-3" aria-hidden="true" />
                 {dict.search.semantic}
@@ -1092,7 +1095,7 @@ export default function DiscoveryCatalogPage() {
                   playKeyClick();
                   setSearchMode("visual");
                 }}
-                className="hw-btn-pill inline-flex items-center gap-1 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
+                className="hw-btn-pill inline-flex min-h-7 items-center gap-1 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase"
               >
                 <ImageIcon className="h-3 w-3" aria-hidden="true" />
                 {dict.search.visual}
@@ -1101,15 +1104,15 @@ export default function DiscoveryCatalogPage() {
             <span className="font-mono text-xs font-bold uppercase text-[#4e5258]">
               {searchMode === "visual"
                 ? dict.search.visual
-                : searchMode === "semantic" && semanticResult
-                  ? `${semanticResult.results.length} MATCHES`
-                  : `${projects.length} ${projects.length === 1 ? "GAME" : "GAMES"}`}
+                : searchMode === "semantic"
+                  ? `${semanticResult?.results.length ?? 0}`
+                  : `${projects.length} ${dict.hero.statsProjects}`}
             </span>
           </div>
         </div>
 
         {searchMode === "visual" ? (
-          <VisualSearchDropzone limit={6} />
+          <VisualSearchDropzone limit={6} presetCovers={visualPresets} />
         ) : (
           <>
             <search>
@@ -1120,7 +1123,7 @@ export default function DiscoveryCatalogPage() {
                       htmlFor="catalog-q"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
                     >
-                      {searchMode === "semantic" ? "Describe a game" : "Search"}
+                      {searchMode === "semantic" ? dict.search.semantic : dict.search.keyword}
                     </label>
                     <div className="relative">
                       <Search
@@ -1135,8 +1138,8 @@ export default function DiscoveryCatalogPage() {
                         onChange={(e) => setQuery(e.target.value)}
                         placeholder={
                           searchMode === "semantic"
-                            ? "Describe a vibe, mechanic, or mood…"
-                            : "Search games and forks…"
+                            ? dict.search.semanticPlaceholder
+                            : dict.search.placeholder
                         }
                         autoCorrect="off"
                         spellCheck={false}
@@ -1150,7 +1153,7 @@ export default function DiscoveryCatalogPage() {
                       htmlFor="catalog-engine"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
                     >
-                      Engine
+                      {dict.search.engine}
                     </label>
                     <input
                       id="catalog-engine"
@@ -1158,7 +1161,7 @@ export default function DiscoveryCatalogPage() {
                       type="text"
                       value={engine}
                       onChange={(e) => setEngine(e.target.value)}
-                      placeholder="Any"
+                      placeholder={dict.common.all}
                       className="hw-input min-h-10 w-full px-3 text-sm"
                     />
                   </div>
@@ -1168,7 +1171,7 @@ export default function DiscoveryCatalogPage() {
                       htmlFor="catalog-language"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
                     >
-                      Language
+                      {dict.search.language}
                     </label>
                     <input
                       id="catalog-language"
@@ -1176,7 +1179,7 @@ export default function DiscoveryCatalogPage() {
                       type="text"
                       value={language}
                       onChange={(e) => setLanguage(e.target.value)}
-                      placeholder="Any"
+                      placeholder={dict.common.all}
                       className="hw-input min-h-10 w-full px-3 text-sm"
                     />
                   </div>
@@ -1186,7 +1189,7 @@ export default function DiscoveryCatalogPage() {
                       htmlFor="catalog-genre"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
                     >
-                      Genre
+                      {dict.search.genre}
                     </label>
                     <input
                       id="catalog-genre"
@@ -1194,7 +1197,7 @@ export default function DiscoveryCatalogPage() {
                       type="text"
                       value={genre}
                       onChange={(e) => setGenre(e.target.value)}
-                      placeholder="Any"
+                      placeholder={dict.common.all}
                       className="hw-input min-h-10 w-full px-3 text-sm"
                     />
                   </div>
@@ -1204,7 +1207,7 @@ export default function DiscoveryCatalogPage() {
                       htmlFor="catalog-sort"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#4e5258]"
                     >
-                      Sort
+                      {dict.search.sort}
                     </label>
                     <select
                       id="catalog-sort"
@@ -1216,19 +1219,16 @@ export default function DiscoveryCatalogPage() {
                       }
                       className="hw-input min-h-10 w-full px-3 text-sm disabled:opacity-60"
                     >
-                      <option value="discovery">Top Ranked</option>
-                      <option value="playtime">Most Played</option>
-                      <option value="patrons">Most Backed</option>
+                      <option value="discovery">Top</option>
+                      <option value="playtime">{dict.creator.playtime}</option>
+                      <option value="patrons">{dict.creator.patrons}</option>
                       <option value="newest">Newest</option>
                     </select>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 border-t border-[#d8d8cf] pt-2.5">
-                  <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
-                    Try:
-                  </span>
-                  {ABSTRACT_PROMPT_PRESETS.map((preset) => (
+                  {dict.search.presets.map((preset) => (
                     <button
                       key={preset}
                       type="button"
@@ -1237,7 +1237,7 @@ export default function DiscoveryCatalogPage() {
                         setSearchMode("semantic");
                         setQuery(preset);
                       }}
-                      className="hw-btn-pill rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold"
+                      className="hw-btn-pill min-h-7 rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold"
                     >
                       “{preset}”
                     </button>
@@ -1255,7 +1255,13 @@ export default function DiscoveryCatalogPage() {
               </div>
             ) : null}
 
-            {searchMode === "semantic" && query.trim().length > 0 ? (
+            {searchMode === "semantic" && query.trim().length === 0 ? (
+              <div className="hw-plate space-y-2 p-8 text-center">
+                <p className="text-sm font-medium text-[#45494f]">
+                  {dict.search.enterSemanticPrompt}
+                </p>
+              </div>
+            ) : searchMode === "semantic" && query.trim().length > 0 ? (
               semanticLoading ? (
                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                   {[1, 2, 3].map((i) => (
@@ -1265,29 +1271,21 @@ export default function DiscoveryCatalogPage() {
               ) : !semanticResult || semanticResult.results.length === 0 ? (
                 <div className="hw-plate space-y-3 p-8 text-center">
                   <p className="text-sm font-medium text-[#45494f]">
-                    No semantically similar games matched that description.
+                    {dict.search.noVisualResults}
                   </p>
                 </div>
               ) : (
                 <div className="space-y-4">
                   {semanticResult.expandedConcepts.length > 0 ? (
-                    <div className="hw-lcd flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 font-mono text-xs">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-bold uppercase text-[#114429]">
-                          HYDE EXPANDED CONCEPTS:
+                    <div className="hw-lcd flex flex-wrap items-center gap-1.5 px-4 py-2.5 font-mono text-xs">
+                      {semanticResult.expandedConcepts.slice(0, 6).map((c) => (
+                        <span
+                          key={c}
+                          className="rounded border border-[#78a68a] bg-[#e7f3eb] px-2 py-0.5 text-[10px] font-bold uppercase text-[#112418]"
+                        >
+                          {c}
                         </span>
-                        {semanticResult.expandedConcepts.slice(0, 6).map((c) => (
-                          <span
-                            key={c}
-                            className="rounded border border-[#78a68a] bg-[#e7f3eb] px-2 py-0.5 text-[10px] font-bold uppercase text-[#112418]"
-                          >
-                            {c}
-                          </span>
-                        ))}
-                      </div>
-                      <span className="text-[10px] font-bold uppercase text-[#1f422c]">
-                        PROVIDER: {semanticResult.provider}
-                      </span>
+                      ))}
                     </div>
                   ) : null}
 
@@ -1300,7 +1298,7 @@ export default function DiscoveryCatalogPage() {
                         <div className="min-w-0 space-y-2.5">
                           <div className="flex items-center justify-between gap-2">
                             <span className="rounded bg-[#25282c] px-2 py-0.5 font-mono text-[11px] font-bold text-[#ffd400]">
-                              {Math.round(hit.similarityScore * 100)}% MATCH
+                              {Math.round(hit.similarityScore * 100)}% {dict.search.visualMatch}
                             </span>
                             <span className="truncate font-mono text-[10px] font-bold uppercase text-[#4e5258]">
                               {hit.project.engine} · {hit.project.language}
@@ -1320,7 +1318,7 @@ export default function DiscoveryCatalogPage() {
                                   })
                                   .catch(() => undefined);
                               }}
-                              className="hover:text-[#b83600]"
+                              className="hover:text-[#a33000]"
                             >
                               {hit.project.title}
                             </Link>
@@ -1348,11 +1346,7 @@ export default function DiscoveryCatalogPage() {
                           ) : null}
                         </div>
 
-                        <div className="mt-4 flex items-center justify-between gap-2 border-t border-[#c9c9c0] pt-3">
-                          <span className="font-mono text-[10px] text-[#4e5258]">
-                            Dense {(hit.signals.dense * 100).toFixed(0)}% · Lex{" "}
-                            {(hit.signals.lexical * 100).toFixed(0)}%
-                          </span>
+                        <div className="mt-4 flex items-center justify-end border-t border-[#c9c9c0] pt-3">
                           <Link
                             href={`/projects/${encodeURIComponent(hit.project.slug)}`}
                             onClick={() => {
@@ -1367,7 +1361,7 @@ export default function DiscoveryCatalogPage() {
                             }}
                             className="hw-btn-orange inline-flex min-h-8 items-center rounded-md px-3 py-1 font-mono text-[11px] font-bold uppercase"
                           >
-                            Open
+                            {dict.deck.open}
                           </Link>
                         </div>
                       </article>
@@ -1383,11 +1377,7 @@ export default function DiscoveryCatalogPage() {
               </div>
             ) : projects.length === 0 ? (
               <div className="hw-plate space-y-3 p-8 text-center">
-                <p className="text-sm font-medium text-[#45494f]">
-                  {query || engine || language || genre
-                    ? "No games match your filters."
-                    : "No public games published yet."}
-                </p>
+                <p className="text-sm font-medium text-[#45494f]">{dict.search.noVisualResults}</p>
                 <div className="flex flex-wrap justify-center gap-2">
                   {query || engine || language || genre ? (
                     <button
@@ -1400,25 +1390,57 @@ export default function DiscoveryCatalogPage() {
                         setGenre("");
                         setSort("discovery");
                       }}
-                      className="hw-btn-pill rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
+                      className="hw-btn-pill min-h-9 rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
                     >
-                      Reset Filters
+                      {dict.common.all}
                     </button>
                   ) : (
                     <Link
                       href="/publish"
-                      className="hw-btn-orange rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
+                      className="hw-btn-orange min-h-9 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
                     >
-                      Publish a Game
+                      {dict.hero.ctaPublish}
                     </Link>
                   )}
                 </div>
               </div>
             ) : (
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                {projects.map((project) => (
-                  <ProjectCard key={project.id} project={project} locale={locale} />
-                ))}
+              <div className="space-y-4">
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                  {paginatedProjects.map((project) => (
+                    <ProjectCard key={project.id} project={project} locale={locale} />
+                  ))}
+                </div>
+
+                {totalCatalogPages > 1 ? (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                    <button
+                      type="button"
+                      disabled={safeCatalogPage <= 1}
+                      onClick={() => {
+                        playKeyClick();
+                        setCatalogPage((p) => Math.max(1, p - 1));
+                      }}
+                      className="hw-btn-pill min-h-9 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+                    >
+                      ←
+                    </button>
+                    <span className="hw-lcd px-3 py-1 font-mono text-xs font-bold text-[#112418]">
+                      {safeCatalogPage} / {totalCatalogPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeCatalogPage >= totalCatalogPages}
+                      onClick={() => {
+                        playKeyClick();
+                        setCatalogPage((p) => Math.min(totalCatalogPages, p + 1));
+                      }}
+                      className="hw-btn-pill min-h-9 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+                    >
+                      →
+                    </button>
+                  </div>
+                ) : null}
               </div>
             )}
           </>

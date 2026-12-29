@@ -15,6 +15,7 @@ import type { TonConnectTransactionPayload } from "@forkplay/shared";
 import type { TonConnectUI, Wallet } from "@tonconnect/ui-react";
 import { api } from "@/lib/api";
 import { toSafeHref } from "@/lib/utils";
+import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
 interface TelegramWebAppLike {
@@ -75,6 +76,7 @@ function formatFriendlyTon(rawOrFriendly: string): string {
 
 export function TelegramWalletProvider({ children }: { children: ReactNode }) {
   const { user, refreshNotifications, setUserDirect } = useAuth();
+  const { dict } = useT();
   const tonConnectRef = useRef<TonConnectUI | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
 
@@ -187,7 +189,7 @@ export function TelegramWalletProvider({ children }: { children: ReactNode }) {
       const initData =
         typeof window !== "undefined" ? window.Telegram?.WebApp?.initData : undefined;
       if (!initData) {
-        throw new Error("Telegram Mini App initData is not available in this browser.");
+        throw new Error(dict.account.tonInitUnavailable);
       }
       const res = await api.connectTelegramWallet({
         mode: "telegram_webapp",
@@ -196,11 +198,16 @@ export function TelegramWalletProvider({ children }: { children: ReactNode }) {
       setUserDirect(res.user);
       await refreshNotifications();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Telegram Mini App auth failed");
+      setError(err instanceof Error ? err.message : dict.account.tonAuthFailed);
     } finally {
       setBusy(false);
     }
-  }, [refreshNotifications, setUserDirect]);
+  }, [
+    dict.account.tonAuthFailed,
+    dict.account.tonInitUnavailable,
+    refreshNotifications,
+    setUserDirect,
+  ]);
 
   const connectDemoWallet = useCallback(
     async (telegramUsername: string, tonAddress?: string) => {

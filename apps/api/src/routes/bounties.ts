@@ -119,10 +119,7 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
         `Cannot create bounties on ${project.discoveryStatus} project "${project.slug}"`,
       );
     }
-    if (
-      project.discoveryStatus !== "PUBLIC" &&
-      !(project.discoveryStatus === "PENDING_BOND" && Boolean(project.onChainProjectId))
-    ) {
+    if (project.discoveryStatus !== "PUBLIC") {
       assertProjectVisibleToCaller(project, user);
     }
 
@@ -421,11 +418,7 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
     if (!row) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, "Bounty not found");
     }
-    if (!(
-      row.project.discoveryStatus === "PENDING_BOND" && Boolean(row.project.onChainProjectId)
-    )) {
-      assertProjectVisibleToCaller(row.project, caller);
-    }
+    assertProjectVisibleToCaller(row.project, caller);
 
     const contributions = await db
       .select()

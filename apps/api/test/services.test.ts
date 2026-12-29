@@ -64,7 +64,6 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
       LOCKER_PRIVATE_KEY: `0x${"4".repeat(64)}`,
       ARBITRATOR_PRIVATE_KEY: `0x${"5".repeat(64)}`,
       SLASHER_PRIVATE_KEY: `0x${"6".repeat(64)}`,
-      RESOLVER_PRIVATE_KEY: `0x${"7".repeat(64)}`,
       MANIFEST_SIGNING_PRIVATE_KEY: "test-prod-ed25519-manifest-key",
       SESSION_SECRET: "a-very-secure-random-production-session-secret-64chars",
       GITHUB_WEBHOOK_SECRET: "prod-github-webhook-hmac-secret",
@@ -78,7 +77,6 @@ describe("ForkPlay Services Unit & Integration Tests", () => {
     expect(prodEnv.LOCKER_PRIVATE_KEY).toBe(`0x${"4".repeat(64)}`);
     expect(prodEnv.ARBITRATOR_PRIVATE_KEY).toBe(`0x${"5".repeat(64)}`);
     expect(prodEnv.SLASHER_PRIVATE_KEY).toBe(`0x${"6".repeat(64)}`);
-    expect(prodEnv.RESOLVER_PRIVATE_KEY).toBe(`0x${"7".repeat(64)}`);
 
     expect(() =>
       loadEnv({

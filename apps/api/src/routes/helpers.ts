@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   ApiErrorCode,
   buildFlattenedSplitsFromChain,
@@ -22,13 +22,23 @@ import {
   users,
   type DbExecutor,
 } from "../db/index.js";
+import { upsertProjectEmbedding } from "../services/semantic-search.js";
 import { AppError } from "../utils/errors.js";
 
 const MAX_SUBSCRIPTION_DURATION_MS = 3650 * 86400_000;
 
 export function computeSubscriptionExpiryMs(params: {
   nowMs: number;
-  existing: { tierId: string; expiresAt: Date; amountUsdc: string } | null | undefined;
+  existing:
+    | {
+        tierId: string;
+        expiresAt: Date;
+        amountUsdc: string;
+        paidRateUsdc?: string | null;
+        paidPeriodDays?: number | null;
+      }
+    | null
+    | undefined;
   newTier: { id: string; priceUsdc: string; billingPeriodDays: number };
   oldTier?: { priceUsdc: string; billingPeriodDays: number } | null;
 }): number {
@@ -37,19 +47,29 @@ export function computeSubscriptionExpiryMs(params: {
 
   let baseMs = nowMs;
   if (existing && existing.expiresAt.getTime() > nowMs) {
-    if (existing.tierId === newTier.id) {
+    const existingRateMicro = parseUsdcToBaseUnits(
+      existing.paidRateUsdc ?? existing.amountUsdc ?? oldTier?.priceUsdc ?? "0",
+    );
+    const newPriceMicro = parseUsdcToBaseUnits(newTier.priceUsdc);
+    const existingPeriodDays = existing.paidPeriodDays ?? oldTier?.billingPeriodDays ?? 30;
+    const existingPeriodMs = BigInt(Math.max(1, existingPeriodDays) * 86400_000);
+    const newPeriodMs = BigInt(tierPeriodMs);
+
+    if (
+      existing.tierId === newTier.id &&
+      existingPeriodMs > 0n &&
+      newPeriodMs > 0n &&
+      (existingRateMicro === 0n ||
+        newPriceMicro * existingPeriodMs <= existingRateMicro * newPeriodMs)
+    ) {
       baseMs = existing.expiresAt.getTime();
     } else {
       const remainingMs = existing.expiresAt.getTime() - nowMs;
-      const oldPriceMicro = parseUsdcToBaseUnits(oldTier?.priceUsdc ?? existing.amountUsdc);
-      const newPriceMicro = parseUsdcToBaseUnits(newTier.priceUsdc);
-      const oldPeriodMs = BigInt(Math.max(1, oldTier?.billingPeriodDays ?? 30) * 86400_000);
-      const newPeriodMs = BigInt(tierPeriodMs);
-
       let convertedMs = 0;
-      if (oldPriceMicro > 0n && oldPeriodMs > 0n && newPriceMicro > 0n) {
+      if (existingRateMicro > 0n && existingPeriodMs > 0n && newPriceMicro > 0n) {
         const remBig = BigInt(remainingMs);
-        let rawConverted = (remBig * oldPriceMicro * newPeriodMs) / (oldPeriodMs * newPriceMicro);
+        let rawConverted =
+          (remBig * existingRateMicro * newPeriodMs) / (existingPeriodMs * newPriceMicro);
         if (rawConverted > remBig) {
           rawConverted = remBig;
         }
@@ -64,6 +84,14 @@ export function computeSubscriptionExpiryMs(params: {
   }
 
   return Math.min(nowMs + MAX_SUBSCRIPTION_DURATION_MS, baseMs + tierPeriodMs);
+}
+
+export async function acquireSubscriptionLock(
+  tx: DbExecutor,
+  projectId: string,
+  subscriberId: string,
+): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`${projectId}:${subscriberId}`}))`);
 }
 
 export function isProjectVisibleToCaller(
@@ -178,11 +206,12 @@ export async function getProjectPayoutAddress(
 export async function getFlattenedSplitsForProject(
   projectId: string,
   fallbackAddress: string,
+  executor: DbExecutor = db,
 ): Promise<{
   splitConfig: typeof splitConfigs.$inferSelect | null;
   splits: FlattenedSplitEntry[];
 }> {
-  const [splitCfg] = await db
+  const [splitCfg] = await executor
     .select()
     .from(splitConfigs)
     .where(eq(splitConfigs.projectId, projectId))
@@ -203,7 +232,7 @@ export async function getFlattenedSplitsForProject(
     };
   }
 
-  const rows = await db
+  const rows = await executor
     .select()
     .from(splitRecipients)
     .where(eq(splitRecipients.splitConfigId, splitCfg.id));
@@ -524,4 +553,25 @@ export async function recomputeDescendantSplits(
   }
 
   return updatedCount;
+}
+
+export async function upsertProjectEmbeddingBounded(
+  projectId: string,
+  timeoutMs = 2000,
+): Promise<void> {
+  const embeddingPromise = upsertProjectEmbedding(db, projectId).catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      embeddingPromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }

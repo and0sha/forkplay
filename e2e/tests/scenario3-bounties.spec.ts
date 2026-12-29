@@ -9,6 +9,7 @@ import {
   getAddresses,
   getBountyEscrowClaimable,
   getUsdcBalance,
+  postListingBondOnChain,
   publicClient,
   registerProjectOnChain,
   revertAnvil,
@@ -114,6 +115,23 @@ test.describe("Scenario 3: Issue-to-PR Bounty Crowdfunding & Auto-Payout on Merg
       }),
     });
     expect(projectRes.status).toBeLessThan(300);
+
+    // Bond and publish project so non-creator backers can create bounties (R3-SEC-LOW-08)
+    const bondTx = await postListingBondOnChain({
+      creatorPrivateKey: creatorWallet.privateKey,
+      slug,
+      amountUsdc: "10",
+    });
+    const bondConfirmRes = await creator.request(`/api/projects/${slug}/bond-confirm`, {
+      method: "POST",
+      body: JSON.stringify({ txHash: bondTx }),
+    });
+    expect(bondConfirmRes.ok).toBe(true);
+    const pubProjectRes = await creator.request(`/api/projects/${slug}/publish`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    expect(pubProjectRes.ok).toBe(true);
 
     // Give prAuthor an active platform subscription via FIAT_ADAPTER checkout so anti-spam gate passes
     const ironHollowRes = await anon.request<{
@@ -441,6 +459,23 @@ test.describe("Scenario 3: Issue-to-PR Bounty Crowdfunding & Auto-Payout on Merg
       }),
     });
     expect(projectRes.status).toBeLessThan(300);
+
+    // Bond and publish project so non-creator backers can create bounties (R3-SEC-LOW-08)
+    const bondTx = await postListingBondOnChain({
+      creatorPrivateKey: creatorWallet.privateKey,
+      slug,
+      amountUsdc: "10",
+    });
+    const bondConfirmRes = await creator.request(`/api/projects/${slug}/bond-confirm`, {
+      method: "POST",
+      body: JSON.stringify({ txHash: bondTx }),
+    });
+    expect(bondConfirmRes.ok).toBe(true);
+    const pubProjectRes = await creator.request(`/api/projects/${slug}/publish`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    expect(pubProjectRes.ok).toBe(true);
 
     // 1. Funded bounty cancel MUST fail without txHash and succeed with on-chain BountyCancelled txHash
     const deadlineIso = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();

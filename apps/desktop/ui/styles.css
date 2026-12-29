@@ -14,7 +14,7 @@
   --hw-lcd-ink: #112418;
   --hw-lcd-border: #96ab9c;
   --hw-orange: #c93b00;
-  --hw-orange-deep: #a33000;
+  --hw-orange-deep: #a82f00;
   --hw-yellow: #ffd400;
   --hw-emerald: #0b6b49;
   --hw-rose: #b81d35;
@@ -161,8 +161,8 @@ body {
 }
 
 .keycap-orange {
-  background: linear-gradient(to bottom, #de480a, var(--hw-orange));
-  border-color: var(--hw-orange-deep);
+  background: linear-gradient(to bottom, #c93b00, #a82f00);
+  border-color: #8f2800;
   color: #ffffff;
 }
 
@@ -209,7 +209,7 @@ body {
 
 .deck-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr));
   gap: 14px;
 }
 
@@ -285,9 +285,15 @@ body {
   font-size: 0.76rem;
   min-height: 40px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+#install-root-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .empty-box {

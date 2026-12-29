@@ -384,7 +384,7 @@ contract ListingAndCurationStakeTest is Test {
         stakeContract.pause();
         vm.stopPrank();
 
-        // Locker cannot early-release before 30 days
+        // Neither locker nor slasher can early-release before 30 days; only owner can
         vm.startPrank(creator);
         usdc.approve(address(stakeContract), 50e6);
         stakeContract.postListingBond(PROJECT_ID, 20e6);
@@ -394,23 +394,26 @@ contract ListingAndCurationStakeTest is Test {
         vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
         stakeContract.releaseListingBond(PROJECT_ID);
 
-        // Authorized slasher can early-release bond cleanly
         vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
+        stakeContract.releaseListingBond(PROJECT_ID);
+
+        // Owner can early-release bond cleanly
         stakeContract.releaseListingBond(PROJECT_ID);
         assertEq(stakeContract.totalAccountedUsdc(), 0);
 
-        // postListingBondFor allows locker to post bond on behalf of creator (with splitDag set)
+        // postListingBondFor allows EOA to fund bond on behalf of registeredPayout (Safe/multisig),
+        // while wrongDepositor reverts Unauthorized()
         RevenueSplitDAG dag = new RevenueSplitDAG();
         dag.registerProject(PROJECT_ID, creator, bytes32(0), 0, 1000);
         stakeContract.setSplitDag(address(dag));
 
-        vm.prank(stranger);
+        usdc.mint(stranger, 50e6);
+        vm.startPrank(stranger);
+        usdc.approve(address(stakeContract), 30e6);
         vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
-        stakeContract.postListingBondFor(PROJECT_ID, 15e6, creator);
+        stakeContract.postListingBondFor(PROJECT_ID, 15e6, stranger);
 
-        usdc.mint(locker, 50e6);
-        vm.startPrank(locker);
-        usdc.approve(address(stakeContract), 15e6);
         stakeContract.postListingBondFor(PROJECT_ID, 15e6, creator);
         vm.stopPrank();
 
@@ -435,7 +438,25 @@ contract ListingAndCurationStakeTest is Test {
         vm.expectRevert(ListingAndCurationStake.InsufficientExcess.selector);
         stakeContract.sweepExcess(address(usdc), recovery);
 
-        // Slasher can slash listing bond and curation stake
+        // Slasher cannot slash unlocked bond, before SLASH_LOCK_DELAY, or to arbitrary recipient
+        vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.BondNotLocked.selector);
+        stakeContract.slashListingBond(PROJECT_ID, treasury);
+
+        vm.prank(locker);
+        stakeContract.setListingBondLock(PROJECT_ID, true);
+
+        vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.SlashDelayActive.selector);
+        stakeContract.slashListingBond(PROJECT_ID, treasury);
+
+        vm.warp(block.timestamp + stakeContract.SLASH_LOCK_DELAY());
+
+        vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
+        stakeContract.slashListingBond(PROJECT_ID, stranger);
+
+        // Slasher can slash locked & delayed listing bond to protocolTreasury
         vm.prank(slasher);
         stakeContract.slashListingBond(PROJECT_ID, treasury);
         assertEq(usdc.balanceOf(treasury), 15e6);
@@ -446,6 +467,28 @@ contract ListingAndCurationStakeTest is Test {
         bytes32 stakeId = stakeContract.stakeCuration(PROJECT_ID, LIST_SALT, 40e6);
         vm.stopPrank();
 
+        // Slasher cannot exceed MAX_SLASHER_BPS (5000), slash unlocked stake, before delay, or to arbitrary recipient
+        vm.prank(slasher);
+        vm.expectRevert(abi.encodeWithSelector(ListingAndCurationStake.InvalidSlashBps.selector, 5001));
+        stakeContract.slashCuration(stakeId, 5001, treasury);
+
+        vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.StakeNotLocked.selector);
+        stakeContract.slashCuration(stakeId, 2500, treasury);
+
+        vm.prank(locker);
+        stakeContract.setCurationLock(stakeId, true);
+
+        vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.SlashDelayActive.selector);
+        stakeContract.slashCuration(stakeId, 2500, treasury);
+
+        vm.warp(block.timestamp + stakeContract.SLASH_LOCK_DELAY());
+
+        vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
+        stakeContract.slashCuration(stakeId, 2500, stranger);
+
         vm.prank(slasher);
         stakeContract.slashCuration(stakeId, 2500, treasury);
         assertEq(stakeContract.totalAccountedUsdc(), 30e6);
@@ -454,6 +497,65 @@ contract ListingAndCurationStakeTest is Test {
         stakeContract.withdrawRefund();
         assertEq(stakeContract.totalAccountedUsdc(), 0);
         assertEq(usdc.balanceOf(address(stakeContract)), 0);
+    }
+
+    function test_R3SecHigh03_SlasherAllowsRegisteredPayoutAndResetsLockDelayOnUnlock() public {
+        address slasher = makeAddr("slasher");
+        stakeContract.setAuthorizedSlasher(slasher, true);
+
+        RevenueSplitDAG dag = new RevenueSplitDAG();
+        dag.registerProject(PROJECT_ID, creator, bytes32(0), 0, 1000);
+        stakeContract.setSplitDag(address(dag));
+
+        vm.startPrank(creator);
+        usdc.approve(address(stakeContract), 20e6);
+        stakeContract.postListingBond(PROJECT_ID, 20e6);
+        vm.stopPrank();
+
+        // Lock, warp 12h, unlock -> lockedAt cleared -> re-lock requires fresh 24h delay
+        vm.prank(locker);
+        stakeContract.setListingBondLock(PROJECT_ID, true);
+        vm.warp(block.timestamp + 12 hours);
+
+        vm.prank(locker);
+        stakeContract.setListingBondLock(PROJECT_ID, false);
+        assertEq(stakeContract.listingBondLockedAt(PROJECT_ID), 0);
+
+        vm.prank(locker);
+        stakeContract.setListingBondLock(PROJECT_ID, true);
+        vm.warp(block.timestamp + 12 hours);
+
+        vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.SlashDelayActive.selector);
+        stakeContract.slashListingBond(PROJECT_ID, creator);
+
+        vm.warp(block.timestamp + 12 hours);
+        // Slasher can direct bond to splitDag.getPayout(PROJECT_ID) (creator)
+        vm.prank(slasher);
+        stakeContract.slashListingBond(PROJECT_ID, creator);
+        assertEq(usdc.balanceOf(creator), 500e6);
+
+        // Curation stake lock reset & slash to splitDag.getPayout(PROJECT_ID) at MAX_SLASHER_BPS (5000)
+        vm.startPrank(curator);
+        usdc.approve(address(stakeContract), 40e6);
+        bytes32 stakeId = stakeContract.stakeCuration(PROJECT_ID, LIST_SALT, 40e6);
+        vm.stopPrank();
+
+        vm.prank(locker);
+        stakeContract.setCurationLock(stakeId, true);
+        vm.warp(block.timestamp + 12 hours);
+        vm.prank(locker);
+        stakeContract.setCurationLock(stakeId, false);
+        assertEq(stakeContract.curationStakeLockedAt(stakeId), 0);
+
+        vm.prank(locker);
+        stakeContract.setCurationLock(stakeId, true);
+        vm.warp(block.timestamp + stakeContract.SLASH_LOCK_DELAY());
+
+        vm.prank(slasher);
+        stakeContract.slashCuration(stakeId, 5000, creator);
+        assertEq(usdc.balanceOf(creator), 520e6);
+        assertEq(stakeContract.withdrawableRefunds(curator), 20e6);
     }
 }
 

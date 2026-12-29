@@ -6,6 +6,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import {
   Activity,
   AlertTriangle,
+  Award,
   Bookmark,
   Check,
   ChevronDown,
@@ -20,6 +21,7 @@ import {
   Heart,
   Lock,
   LockOpen,
+  Pencil,
   Play,
   Plus,
   Send,
@@ -29,7 +31,9 @@ import {
   ThumbsUp,
   Trophy,
   Unlock,
+  Upload,
   Users,
+  X,
 } from "lucide-react";
 import { useAccount, usePublicClient, useWriteContract } from "wagmi";
 import {
@@ -40,12 +44,14 @@ import {
   parseUsdcToBaseUnits,
   patronageVaultAbi,
   previewPaymentBreakdownUsdc,
+  revenueSplitDagAbi,
   type AssetKind,
   type CreateOrJoinRoomResponse,
   type MalwareReportCategory,
   type PaymentRail,
   type ProjectMediaItem,
   type SandboxBuildInfo,
+  type SandboxRuntimeType,
   type SemanticSearchResult,
   type UnlockConditionType,
   type UploadedAssetSummary,
@@ -94,13 +100,13 @@ import { PlaySandboxModal } from "@/components/PlaySandboxModal";
 import { useAuth } from "@/components/Providers";
 import { ReviewsPanel } from "@/components/ReviewsPanel";
 
-function CountdownText({ targetIso }: { targetIso: string }) {
+function CountdownText({ targetIso, locale }: { targetIso: string; locale?: string | null }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
-  return <strong>{formatCountdown(targetIso, nowMs)}</strong>;
+  return <strong>{formatCountdown(targetIso, nowMs, locale)}</strong>;
 }
 
 function ProjectHubInner() {
@@ -109,10 +115,11 @@ function ProjectHubInner() {
   const searchParams = useSearchParams();
   const refParam = searchParams.get("ref") || "";
   const playParam = searchParams.get("play") === "1";
+  const actionParam = searchParams.get("action") || "";
 
   const { user, contracts, features, openAuthModal, refreshChainBalances } = useAuth();
   const { locale, dict } = useT();
-  const { address: walletAddress } = useAccount();
+  const { address: walletAddress, chainId } = useAccount();
   const publicClient = usePublicClient();
   const { writeContractAsync } = useWriteContract();
 
@@ -126,7 +133,13 @@ function ProjectHubInner() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [sectionFeedback, setSectionFeedback] = useState<{
+    section: "tiers" | "releases" | "patron";
+    message: string;
+  } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [bondStepProgress, setBondStepProgress] = useState<string | null>(null);
+  const [showAllReleases, setShowAllReleases] = useState(false);
 
   // Checkout modal state
   const [checkoutOpen, setCheckoutOpen] = useState(false);
@@ -137,6 +150,7 @@ function ProjectHubInner() {
   const [selectedCuratorId, setSelectedCuratorId] = useState<string>("");
   const [splitPreview, setSplitPreview] = useState<SplitPreviewResponse | null>(null);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [checkoutStep, setCheckoutStep] = useState<string | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
 
   // Release access & Malware report
@@ -155,6 +169,25 @@ function ProjectHubInner() {
   const [malwareBusy, setMalwareBusy] = useState(false);
 
   // Creator management modals / forms
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState("");
+  const [editDesc, setEditDesc] = useState("");
+  const [editEngine, setEditEngine] = useState("");
+  const [editLang, setEditLang] = useState("");
+  const [editGenre, setEditGenre] = useState("");
+  const [editBranch, setEditBranch] = useState("main");
+  const [editTimeDelayed, setEditTimeDelayed] = useState(false);
+  const [editBusy, setEditBusy] = useState(false);
+
+  const [sandboxModalOpen, setSandboxModalOpen] = useState(false);
+  const [sbRuntime, setSbRuntime] = useState<SandboxRuntimeType>("HTML5");
+  const [sbEntryFile, setSbEntryFile] = useState("index.html");
+  const [sbInlineHtml, setSbInlineHtml] = useState("");
+  const [sbBundleKey, setSbBundleKey] = useState<string | null>(null);
+  const [sbAllowPointerLock, setSbAllowPointerLock] = useState(true);
+  const [sbAllowAudio, setSbAllowAudio] = useState(true);
+  const [sbBusy, setSbBusy] = useState(false);
+
   const [tierModalOpen, setTierModalOpen] = useState(false);
   const [tierName, setTierName] = useState("");
   const [tierDesc, setTierDesc] = useState("");
@@ -223,7 +256,9 @@ function ProjectHubInner() {
     setPlayModalOpen(false);
     setInitialRoomSession(null);
     setFeedback(null);
+    setSectionFeedback(null);
     setError(null);
+    setShowAllReleases(false);
   }, [slug]);
 
   useEffect(() => {
@@ -243,6 +278,8 @@ function ProjectHubInner() {
         api.listMedia(slug).catch(() => [] as ProjectMediaItem[]),
       ]);
       setDetail(data);
+      setLiked(Boolean(data.viewerContext?.liked));
+      setBookmarked(Boolean(data.viewerContext?.bookmarked));
       setProposals(propsRes.proposals);
       setVotedProposalIds(new Set(propsRes.votedProposalIds));
       setOpenBounties(bountiesRes);
@@ -414,9 +451,15 @@ function ProjectHubInner() {
   async function handleCheckoutSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!detail) return;
+    if (checkoutMode === "subscribe" && !user) {
+      setCheckoutError("Sign in before subscribing to a patronage tier.");
+      return;
+    }
     setCheckoutBusy(true);
+    setCheckoutStep(null);
     setCheckoutError(null);
     setFeedback(null);
+    setSectionFeedback(null);
 
     try {
       if (paymentRail === "USDC_ONCHAIN") {
@@ -452,6 +495,7 @@ function ProjectHubInner() {
           })) as bigint;
 
           if (currentAllowance < payUnits) {
+            setCheckoutStep(dict.modals.stepApprove);
             const approveHash = await writeContractAsync({
               address: contracts.mockUsdc,
               abi: mockUsdcAbi,
@@ -461,6 +505,7 @@ function ProjectHubInner() {
             await publicClient.waitForTransactionReceipt({ hash: approveHash });
           }
 
+          setCheckoutStep(dict.modals.stepConfirm);
           txHash = await writeContractAsync({
             address: contracts.patronageVault,
             abi: patronageVaultAbi,
@@ -485,7 +530,9 @@ function ProjectHubInner() {
             txHash,
             ...(selectedCuratorEntry ? { curatorRefId: selectedCuratorEntry.curatorId } : {}),
           });
-          setFeedback(`Subscribed to ${selectedTier.name} on-chain!`);
+          const msg = `Subscribed to ${selectedTier.name} on-chain!`;
+          setFeedback(msg);
+          setSectionFeedback({ section: "tiers", message: msg });
         } else {
           const currentAllowance = (await publicClient.readContract({
             address: contracts.mockUsdc,
@@ -495,6 +542,7 @@ function ProjectHubInner() {
           })) as bigint;
 
           if (currentAllowance < amountUnits) {
+            setCheckoutStep(dict.modals.stepApprove);
             const approveHash = await writeContractAsync({
               address: contracts.mockUsdc,
               abi: mockUsdcAbi,
@@ -504,6 +552,7 @@ function ProjectHubInner() {
             await publicClient.waitForTransactionReceipt({ hash: approveHash });
           }
 
+          setCheckoutStep(dict.modals.stepConfirm);
           txHash = await writeContractAsync({
             address: contracts.patronageVault,
             abi: patronageVaultAbi,
@@ -579,7 +628,9 @@ function ProjectHubInner() {
             externalPaymentId: session.externalPaymentId,
             ...(selectedCuratorEntry ? { curatorRefId: selectedCuratorEntry.curatorId } : {}),
           });
-          setFeedback(`Subscribed to ${selectedTier.name}${railLabel}!`);
+          const msg = `Subscribed to ${selectedTier.name}${railLabel}!`;
+          setFeedback(msg);
+          setSectionFeedback({ section: "tiers", message: msg });
         } else {
           await api.donate(slug, {
             paymentRail,
@@ -596,6 +647,233 @@ function ProjectHubInner() {
       setCheckoutError(err instanceof Error ? err.message : "Payment failed");
     } finally {
       setCheckoutBusy(false);
+      setCheckoutStep(null);
+    }
+  }
+
+  async function handlePostBondFromHub() {
+    if (!detail) return;
+    setActionBusy(true);
+    setBondStepProgress(null);
+    setError(null);
+    setFeedback(null);
+
+    try {
+      if (!walletAddress || !publicClient) {
+        throw new Error(
+          "Connect your Web3 wallet in Account settings to post the refundable USDC listing bond.",
+        );
+      }
+      if (chainId && chainId !== contracts.chainId) {
+        throw new Error(
+          `Wallet is on chain ${chainId}; switch to chain ${contracts.chainId} first.`,
+        );
+      }
+
+      const amountUnits = parseUsdcToBaseUnits("10");
+      const onChainId =
+        (detail.project.onChainProjectId as `0x${string}` | null) ||
+        computeOnChainProjectId(detail.project.slug);
+
+      const node = (await publicClient.readContract({
+        address: contracts.revenueSplitDag,
+        abi: revenueSplitDagAbi,
+        functionName: "nodes",
+        args: [onChainId],
+      })) as readonly [
+        `0x${string}`,
+        `0x${string}`,
+        `0x${string}`,
+        number,
+        number,
+        number,
+        boolean,
+      ];
+
+      let registeredPayout = node[0];
+      const isRegistered = node[6];
+
+      if (!isRegistered) {
+        setBondStepProgress("1/3 Register");
+        const sig = await api.createSlugRegistrationSig(slug, {
+          ...(!detail.creatorProfile?.payoutAddress && walletAddress
+            ? { payoutAddress: walletAddress }
+            : {}),
+          upstreamBps: detail.parentFork?.edge.upstreamBps ?? 0,
+          minUpstreamBps: detail.project.defaultMinUpstreamBps,
+        });
+        const regTx = await writeContractAsync({
+          address: contracts.revenueSplitDag,
+          abi: revenueSplitDagAbi,
+          functionName: "registerProjectWithSig",
+          args: [
+            sig.projectId,
+            sig.payout,
+            sig.parentId,
+            sig.upstreamBps,
+            sig.minUpstreamBps,
+            BigInt(sig.deadline),
+            BigInt(sig.nonce),
+            sig.signature,
+          ],
+        });
+        await publicClient.waitForTransactionReceipt({ hash: regTx });
+        registeredPayout = sig.payout;
+      }
+
+      const allowance = (await publicClient.readContract({
+        address: contracts.mockUsdc,
+        abi: mockUsdcAbi,
+        functionName: "allowance",
+        args: [walletAddress, contracts.listingAndCurationStake],
+      })) as bigint;
+
+      if (allowance < amountUnits) {
+        setBondStepProgress("2/3 Approve");
+        const approveHash = await writeContractAsync({
+          address: contracts.mockUsdc,
+          abi: mockUsdcAbi,
+          functionName: "approve",
+          args: [contracts.listingAndCurationStake, amountUnits],
+        });
+        await publicClient.waitForTransactionReceipt({ hash: approveHash });
+      }
+
+      setBondStepProgress("3/3 Bond");
+      const usePostFor =
+        registeredPayout && registeredPayout.toLowerCase() !== walletAddress.toLowerCase();
+      const bondTx = await writeContractAsync(
+        usePostFor
+          ? {
+              address: contracts.listingAndCurationStake,
+              abi: listingAndCurationStakeAbi,
+              functionName: "postListingBondFor",
+              args: [onChainId, amountUnits, registeredPayout],
+            }
+          : {
+              address: contracts.listingAndCurationStake,
+              abi: listingAndCurationStakeAbi,
+              functionName: "postListingBond",
+              args: [onChainId, amountUnits],
+            },
+      );
+      await publicClient.waitForTransactionReceipt({ hash: bondTx });
+
+      await api.confirmBond(slug, bondTx);
+      await api.publishProject(slug);
+      refreshChainBalances();
+      setFeedback("Listing bond verified and project published!");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to post listing bond");
+    } finally {
+      setActionBusy(false);
+      setBondStepProgress(null);
+    }
+  }
+
+  async function handlePublishFromHub() {
+    setActionBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await api.publishProject(slug);
+      setFeedback("Project published to Public discovery!");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Publish failed");
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleVouchFromHub() {
+    setActionBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await api.vouchProject(slug, "Vouched via Project Hub");
+      await api.publishProject(slug);
+      setFeedback("Project vouched and published to Public discovery!");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Vouch failed");
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  function openEditProjectModal() {
+    if (!detail) return;
+    setEditTitle(detail.project.title);
+    setEditDesc(detail.project.description);
+    setEditEngine(detail.project.engine);
+    setEditLang(detail.project.language);
+    setEditGenre(detail.project.genre ?? "");
+    setEditBranch(detail.project.defaultBranch || "main");
+    setEditTimeDelayed(detail.project.timeDelayedEnabled);
+    setEditModalOpen(true);
+  }
+
+  async function handleEditProjectSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setEditBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await api.updateProject(slug, {
+        title: editTitle.trim(),
+        description: editDesc.trim(),
+        engine: editEngine.trim(),
+        language: editLang.trim(),
+        genre: editGenre.trim() || null,
+        defaultBranch: editBranch.trim() || "main",
+        timeDelayedEnabled: editTimeDelayed,
+      });
+      setEditModalOpen(false);
+      setFeedback("Project updated.");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update project");
+    } finally {
+      setEditBusy(false);
+    }
+  }
+
+  function openUploadSandboxModal() {
+    setSbRuntime(sandboxInfo?.runtimeType ?? "HTML5");
+    setSbEntryFile(sandboxInfo?.entryFile ?? "index.html");
+    setSbInlineHtml("");
+    setSbBundleKey(null);
+    setSbAllowPointerLock(sandboxInfo?.allowPointerLock ?? true);
+    setSbAllowAudio(sandboxInfo?.allowAudio ?? true);
+    setSandboxModalOpen(true);
+  }
+
+  async function handleUploadSandboxSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setSbBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await api.upsertSandbox(slug, {
+        runtimeType: sbRuntime,
+        entryFile: sbEntryFile.trim() || "index.html",
+        ...(sbBundleKey ? { bundleStorageKey: sbBundleKey } : {}),
+        ...(sbInlineHtml.trim() ? { inlineHtml: sbInlineHtml } : {}),
+        filesJson: {},
+        allowPointerLock: sbAllowPointerLock,
+        allowAudio: sbAllowAudio,
+        sdkVersion: "2.0",
+      });
+      setSandboxInfo(res.sandbox);
+      setSandboxModalOpen(false);
+      setFeedback("Playable sandbox updated!");
+      await loadProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save sandbox");
+    } finally {
+      setSbBusy(false);
     }
   }
 
@@ -650,6 +928,7 @@ function ProjectHubInner() {
 
   async function handleAccessRelease(asset: ReleaseAssetItem) {
     setFeedback(null);
+    setSectionFeedback(null);
     setError(null);
     try {
       const res = await api.accessRelease(asset.id);
@@ -662,6 +941,10 @@ function ProjectHubInner() {
         sha256: res.sha256,
         accessToken: res.accessToken,
       });
+      setSectionFeedback({
+        section: "releases",
+        message: `Authorized download ready for ${asset.versionTag}.`,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Access denied for this release");
     }
@@ -669,9 +952,12 @@ function ProjectHubInner() {
 
   async function handleUnlockCheck() {
     setFeedback(null);
+    setSectionFeedback(null);
     try {
       const res = await api.triggerUnlockCheck(slug);
-      setFeedback(`Unlock evaluation complete (${res.unlockedCount} newly unlocked).`);
+      const msg = `Unlock evaluation complete (${res.unlockedCount} newly unlocked).`;
+      setFeedback(msg);
+      setSectionFeedback({ section: "releases", message: msg });
       await loadProject();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unlock check failed");
@@ -683,13 +969,16 @@ function ProjectHubInner() {
     if (!patronGithub.trim()) return;
     setPatronAccessBusy(true);
     setError(null);
+    setSectionFeedback(null);
     try {
       const res = await api.requestPatronAccess(slug, patronGithub.trim());
       const reqItem = res.accessRequest ?? res.request;
       if (reqItem) {
         setLocalAccessRequests((prev) => [reqItem, ...prev.filter((r) => r.id !== reqItem.id)]);
       }
-      setFeedback(`Submitted GitHub collaborator access request for @${patronGithub.trim()}.`);
+      const msg = `Submitted GitHub collaborator access request for @${patronGithub.trim()}.`;
+      setFeedback(msg);
+      setSectionFeedback({ section: "patron", message: msg });
       await loadProject();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to submit access request");
@@ -700,6 +989,7 @@ function ProjectHubInner() {
 
   async function handleApproveOrRevokeAccess(requestId: string, action: "approve" | "revoke") {
     setError(null);
+    setSectionFeedback(null);
     try {
       const res =
         action === "approve"
@@ -709,9 +999,10 @@ function ProjectHubInner() {
       if (reqItem) {
         setLocalAccessRequests((prev) => [reqItem, ...prev.filter((r) => r.id !== reqItem.id)]);
       }
-      setFeedback(
-        action === "approve" ? "Approved patron GitHub access." : "Revoked patron GitHub access.",
-      );
+      const msg =
+        action === "approve" ? "Approved patron GitHub access." : "Revoked patron GitHub access.";
+      setFeedback(msg);
+      setSectionFeedback({ section: "patron", message: msg });
       await loadProject();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update patron access");
@@ -957,7 +1248,7 @@ function ProjectHubInner() {
         <p className="mt-2 text-sm">{error || "Project could not be loaded."}</p>
         <Link
           href="/"
-          className="mt-4 inline-block font-mono text-xs font-bold uppercase text-[#b83600]"
+          className="mt-4 inline-block font-mono text-xs font-bold uppercase text-[#a33000]"
         >
           ← Back to Discovery
         </Link>
@@ -967,13 +1258,26 @@ function ProjectHubInner() {
 
   const { project, creator, tiers, releases } = detail;
   const splitRecipients = detail.splitConfig?.recipients ?? detail.splitRecipients ?? [];
-  const statusMeta = getDiscoveryStatusMeta(project.discoveryStatus);
+  const statusMeta = getDiscoveryStatusMeta(project.discoveryStatus, locale);
   const isFrozenOrBanned =
     project.discoveryStatus === "FROZEN" || project.discoveryStatus === "BANNED";
+  const isPendingOrDraft =
+    project.discoveryStatus === "PENDING_BOND" || project.discoveryStatus === "DRAFT";
   const isCreator = Boolean(user && user.id === project.creatorId);
   const isPatron = Boolean(
     detail.viewerContext?.isActivePatron ?? detail.viewerContext?.hasActiveSubscription,
   );
+  const canVouchProject = Boolean(
+    user &&
+    isPendingOrDraft &&
+    (user.isModerator || ((user.isVerifiedCreator || user.isVerifiedCurator) && !isCreator)),
+  );
+  const bondEligibleAt = detail.viewerContext?.bondReleaseEligibleAt ?? null;
+  const bondLockedUntilFuture = Boolean(
+    bondEligibleAt && !user?.isModerator && Date.now() < new Date(bondEligibleAt).getTime(),
+  );
+  const visibleReleases = showAllReleases ? releases : releases.slice(0, 3);
+  const vouchLinkPath = `/projects/${encodeURIComponent(slug)}?action=vouch`;
 
   // Separate Step 1 (protocol fee / curator referral) and Step 2 (net split entries summing to 100%)
   const netSplitEntries = splitPreview
@@ -1031,6 +1335,86 @@ setInterval(() => {
         </div>
       ) : null}
 
+      {isPendingOrDraft && isCreator ? (
+        <div
+          role="region"
+          aria-label={dict.publish.draftBannerTitle}
+          className="flex flex-wrap items-center justify-between gap-4 rounded-xl border-2 border-[#c9a32a] bg-[#fff7d6] p-4 text-[#5c3d00]"
+        >
+          <div className="min-w-0 space-y-1">
+            <h2 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#5c3d00]">
+              <ShieldCheck className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+              {dict.publish.draftBannerTitle}
+            </h2>
+            <p className="text-xs text-[#5c3d00]">{dict.publish.draftBannerHint}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {project.listingBondStatus !== "BONDED" && project.listingBondStatus !== "VOUCHED" ? (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => void handlePostBondFromHub()}
+                className="hw-btn-orange inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+              >
+                {actionBusy ? bondStepProgress || dict.common.loading : dict.publish.postBond}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              disabled={
+                actionBusy ||
+                (project.listingBondStatus !== "BONDED" && project.listingBondStatus !== "VOUCHED")
+              }
+              onClick={() => void handlePublishFromHub()}
+              className="hw-btn-dark inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+            >
+              {dict.publish.publishNow}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const fullUrl =
+                  typeof window !== "undefined"
+                    ? `${window.location.origin}${vouchLinkPath}`
+                    : vouchLinkPath;
+                void copyText("vouch-link", fullUrl);
+              }}
+              className="hw-btn-pill inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
+            >
+              {copiedKey === "vouch-link" ? (
+                <Check className="h-3.5 w-3.5 text-[#0b6b49]" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {copiedKey === "vouch-link" ? dict.common.copied : dict.publish.copyVouchLink}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {actionParam === "vouch" && canVouchProject ? (
+        <div
+          role="region"
+          aria-label={dict.publish.vouchPublish}
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#78a68a] bg-[#eef7f1] p-4 text-[#114429]"
+        >
+          <div className="flex items-center gap-2 text-xs font-semibold">
+            <Award className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
+            <span>
+              Vouch for <strong>{project.title}</strong> to approve its public listing.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={actionBusy}
+            onClick={() => void handleVouchFromHub()}
+            className="hw-btn-orange inline-flex min-h-9 items-center rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
+          >
+            {actionBusy ? dict.common.loading : dict.publish.vouchPublish}
+          </button>
+        </div>
+      ) : null}
+
       {error ? (
         <div
           role="alert"
@@ -1047,6 +1431,32 @@ setInterval(() => {
           className="hw-lcd px-4 py-3 text-sm font-semibold text-[#112418]"
         >
           {feedback}
+        </div>
+      ) : null}
+
+      {feedback || error ? (
+        <div
+          role={error ? "alert" : "status"}
+          aria-live="polite"
+          className={cn(
+            "fixed bottom-4 right-4 z-40 flex max-w-sm items-start justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-semibold shadow-lg",
+            error
+              ? "border-[#d67a8a] bg-[#fde2e6] text-[#841426]"
+              : "border-[#78a68a] bg-[#eef7f1] text-[#112418]",
+          )}
+        >
+          <span>{error ?? feedback}</span>
+          <button
+            type="button"
+            aria-label={dict.common.close}
+            onClick={() => {
+              setFeedback(null);
+              setError(null);
+            }}
+            className="shrink-0 rounded p-0.5 hover:bg-black/10"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
         </div>
       ) : null}
 
@@ -1073,99 +1483,97 @@ setInterval(() => {
           </div>
 
           <div className="flex min-w-0 flex-1 flex-col justify-between gap-5">
-            <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
-              <div className="min-w-0 space-y-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span
-                    className={cn(
-                      "rounded border px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase",
-                      statusMeta.className,
-                    )}
-                  >
-                    {statusMeta.label}
-                  </span>
-                  {detail.parentFork?.edge ? (
-                    <span className="inline-flex items-center gap-1 rounded border border-[#df9470] bg-[#ffe5d6] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#8c2b00]">
-                      <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
-                      Fork of{" "}
-                      {detail.parentFork.project?.title ||
-                        detail.parentFork.project?.slug ||
-                        "Upstream"}{" "}
-                      ({formatBps(detail.parentFork.edge.upstreamBps)} upstream)
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 rounded border border-[#78a68a] bg-[#d4e8da] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#114429]">
-                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                      Original
-                    </span>
+            <div className="min-w-0 space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={cn(
+                    "rounded border px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase",
+                    statusMeta.className,
                   )}
-                  {project.timeDelayedEnabled ? (
-                    <span className="inline-flex items-center gap-1 rounded border border-[#c9a32a] bg-[#fff1b8] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#5c3d00]">
-                      <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                      Timed Source
-                    </span>
-                  ) : null}
-                </div>
-
-                <h1 className="text-3xl font-bold tracking-tight text-[#181a1d]">
-                  {project.title}
-                </h1>
-                <p className="max-w-2xl text-sm leading-relaxed text-[#45494f]">
-                  {project.description}
-                </p>
-
-                {creator ? (
-                  <div className="flex flex-wrap items-center gap-4 font-mono text-xs text-[#45494f]">
-                    <Link
-                      href={`/creators/${encodeURIComponent(creator.githubLogin || creator.id)}`}
-                      className="font-bold text-[#b83600] hover:underline"
-                    >
-                      {creator.displayName} ({shortenAddress(creator.walletAddress)})
-                    </Link>
-                    <span>
-                      {project.githubOwner}/{project.githubRepo}
-                    </span>
-                    <span>Min Split: {formatBps(project.defaultMinUpstreamBps)}</span>
-                  </div>
+                >
+                  {statusMeta.label}
+                </span>
+                {detail.parentFork?.edge ? (
+                  <span className="inline-flex items-center gap-1 rounded border border-[#df9470] bg-[#ffe5d6] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#8c2b00]">
+                    <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
+                    Fork of{" "}
+                    {detail.parentFork.project?.title ||
+                      detail.parentFork.project?.slug ||
+                      "Upstream"}{" "}
+                    ({formatBps(detail.parentFork.edge.upstreamBps)} upstream)
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded border border-[#78a68a] bg-[#d4e8da] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#114429]">
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    {dict.project.original}
+                  </span>
+                )}
+                {project.timeDelayedEnabled ? (
+                  <span className="inline-flex items-center gap-1 rounded border border-[#c9a32a] bg-[#fff1b8] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#5c3d00]">
+                    <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                    {dict.project.timedSource}
+                  </span>
                 ) : null}
               </div>
 
-              <div className="flex shrink-0 flex-wrap gap-2">
-                {sandboxInfo && !isFrozenOrBanned ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      playKeyClick();
-                      setPlayModalOpen(true);
-                    }}
-                    className="hw-btn-orange inline-flex min-h-10 items-center gap-1.5 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+              <h1 className="text-3xl font-bold tracking-tight text-[#181a1d]">{project.title}</h1>
+              <p className="max-w-3xl text-sm leading-relaxed text-[#45494f]">
+                {project.description}
+              </p>
+
+              {creator ? (
+                <div className="flex flex-wrap items-center gap-4 font-mono text-xs text-[#45494f]">
+                  <Link
+                    href={`/creators/${encodeURIComponent(creator.githubLogin || creator.id)}`}
+                    className="font-bold text-[#a33000] hover:underline"
                   >
-                    <Play className="h-4 w-4 fill-current" aria-hidden="true" />
-                    {dict.project.playNow}
-                  </button>
-                ) : null}
-                <Link
-                  href={`/projects/${encodeURIComponent(slug)}/forks`}
-                  onClick={playKeyClick}
-                  className={cn(
-                    "inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase tracking-wider",
-                    sandboxInfo && !isFrozenOrBanned ? "hw-btn-pill" : "hw-btn-orange",
-                  )}
-                >
-                  <GitFork className="h-4 w-4" aria-hidden="true" />
-                  {dict.deck.fork}
-                </Link>
+                    {creator.displayName} ({shortenAddress(creator.walletAddress)})
+                  </Link>
+                  <span>
+                    {project.githubOwner}/{project.githubRepo}
+                  </span>
+                  <span>Min Split: {formatBps(project.defaultMinUpstreamBps)}</span>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {sandboxInfo && !isFrozenOrBanned ? (
                 <button
                   type="button"
                   onClick={() => {
                     playKeyClick();
-                    openDonateModal();
+                    setPlayModalOpen(true);
                   }}
-                  className="hw-btn-dark inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+                  className="hw-btn-orange inline-flex min-h-10 items-center gap-1.5 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase tracking-wider"
                 >
-                  <Heart className="h-4 w-4 text-[#ff681a]" aria-hidden="true" />
-                  {dict.project.donate}
+                  <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+                  {dict.project.playNow}
                 </button>
+              ) : null}
+              <Link
+                href={`/projects/${encodeURIComponent(slug)}/forks`}
+                onClick={playKeyClick}
+                className={cn(
+                  "inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase tracking-wider",
+                  sandboxInfo && !isFrozenOrBanned ? "hw-btn-pill" : "hw-btn-orange",
+                )}
+              >
+                <GitFork className="h-4 w-4" aria-hidden="true" />
+                {dict.deck.fork}
+              </Link>
+              <button
+                type="button"
+                onClick={() => {
+                  playKeyClick();
+                  openDonateModal();
+                }}
+                className="hw-btn-dark inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase tracking-wider"
+              >
+                <Heart className="h-4 w-4 text-[#ff681a]" aria-hidden="true" />
+                {dict.project.donate}
+              </button>
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#c9a32a] bg-[#fff7d6] pr-2.5">
                 <Link
                   href={`/wallet?to=${encodeURIComponent(creator?.telegramUsername || creator?.githubLogin || creator?.id || "")}&project=${encodeURIComponent(slug)}`}
                   onClick={playKeyClick}
@@ -1174,98 +1582,121 @@ setInterval(() => {
                   <Send className="h-3.5 w-3.5" aria-hidden="true" />
                   @wallet
                 </Link>
-                {detail.creatorProfile?.tributeUrl || detail.creatorProfile?.tributeDonateUrl ? (
-                  <a
-                    href={
-                      toSafeHref(
-                        detail.creatorProfile.tributeDonateUrl || detail.creatorProfile.tributeUrl,
-                      ) ?? "#"
-                    }
-                    target="_blank"
-                    rel="noreferrer"
-                    onClick={playKeyClick}
-                    className="hw-btn-pill inline-flex min-h-10 items-center gap-1 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider"
-                  >
-                    Tribute
-                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                  </a>
-                ) : null}
-                {project.discoveryStatus === "PUBLIC" ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={interactionBusy}
-                      aria-pressed={liked}
-                      onClick={() => {
-                        playKeyClick();
-                        void handleToggleInteraction("LIKE");
-                      }}
-                      className={cn(
-                        "inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase",
-                        liked
-                          ? "border border-[#78a68a] bg-[#d4e8da] text-[#114429]"
-                          : "hw-btn-pill",
-                      )}
-                    >
-                      <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" />
-                      {liked ? "Liked" : "Like"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={interactionBusy}
-                      aria-pressed={bookmarked}
-                      onClick={() => {
-                        playKeyClick();
-                        void handleToggleInteraction("BOOKMARK");
-                      }}
-                      className={cn(
-                        "inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase",
-                        bookmarked
-                          ? "border border-[#7cb0c4] bg-[#d7edf5] text-[#094359]"
-                          : "hw-btn-pill",
-                      )}
-                    >
-                      <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
-                      {bookmarked ? "Saved" : "Save"}
-                    </button>
-                  </>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={() => {
-                    playKeyClick();
-                    setMalwareAssetId("");
-                    setMalwareOpen(true);
-                  }}
-                  className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#45494f] hover:text-[#181a1d]"
-                >
-                  <Flag className="h-3.5 w-3.5" aria-hidden="true" />
-                  Report
-                </button>
-                {project.listingBondStatus === "BONDED" && (isCreator || user?.isModerator) ? (
+                <span className="font-mono text-[10px] font-semibold text-[#5c3d00]">
+                  {dict.common.directNoSplit}
+                </span>
+              </div>
+              {project.discoveryStatus === "PUBLIC" ? (
+                <>
                   <button
                     type="button"
-                    disabled={actionBusy}
-                    onClick={() => void handleReleaseListingBond()}
-                    className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#0b6b49]"
+                    disabled={interactionBusy}
+                    aria-pressed={liked}
+                    onClick={() => {
+                      playKeyClick();
+                      void handleToggleInteraction("LIKE");
+                    }}
+                    className={cn(
+                      "inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase",
+                      liked ? "border border-[#78a68a] bg-[#d4e8da] text-[#114429]" : "hw-btn-pill",
+                    )}
                   >
-                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    {actionBusy ? "Releasing…" : "Release Bond"}
+                    <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    {liked ? dict.project.liked : dict.project.like}
                   </button>
-                ) : null}
-              </div>
+                  <button
+                    type="button"
+                    disabled={interactionBusy}
+                    aria-pressed={bookmarked}
+                    onClick={() => {
+                      playKeyClick();
+                      void handleToggleInteraction("BOOKMARK");
+                    }}
+                    className={cn(
+                      "inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase",
+                      bookmarked
+                        ? "border border-[#7cb0c4] bg-[#d7edf5] text-[#094359]"
+                        : "hw-btn-pill",
+                    )}
+                  >
+                    <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
+                    {bookmarked ? dict.project.saved : dict.project.save}
+                  </button>
+                </>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  playKeyClick();
+                  setMalwareAssetId("");
+                  setMalwareOpen(true);
+                }}
+                className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#45494f] hover:text-[#181a1d]"
+              >
+                <Flag className="h-3.5 w-3.5" aria-hidden="true" />
+                {dict.project.report}
+              </button>
+              {(isCreator || user?.isModerator) && !isFrozenOrBanned ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playKeyClick();
+                      openEditProjectModal();
+                    }}
+                    className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#181a1d]"
+                  >
+                    <Pencil className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
+                    {dict.modals.editProject}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playKeyClick();
+                      openUploadSandboxModal();
+                    }}
+                    className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#181a1d]"
+                  >
+                    <Upload className="h-3.5 w-3.5 text-[#0b6b49]" aria-hidden="true" />
+                    {dict.modals.uploadSandbox}
+                  </button>
+                </>
+              ) : null}
+              {project.listingBondStatus === "BONDED" && (isCreator || user?.isModerator) ? (
+                <button
+                  type="button"
+                  disabled={actionBusy || bondLockedUntilFuture}
+                  onClick={() => void handleReleaseListingBond()}
+                  className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#0b6b49] disabled:opacity-60"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                  {actionBusy ? (
+                    dict.common.loading
+                  ) : bondLockedUntilFuture && bondEligibleAt ? (
+                    <span>
+                      {dict.project.releaseBond} (
+                      <CountdownText targetIso={bondEligibleAt} locale={locale} />)
+                    </span>
+                  ) : (
+                    dict.project.releaseBond
+                  )}
+                </button>
+              ) : null}
             </div>
 
             {/* Key LCD Stats */}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <LcdReadout label="RAISED" value={formatUsdc(project.totalRaisedUsdc, 2, locale)} />
-              <LcdReadout label="PATRONS" value={String(project.activePatronsCount)} />
               <LcdReadout
-                label="PLAYTIME"
+                label={dict.project.raised}
+                value={formatUsdc(project.totalRaisedUsdc, 2, locale)}
+              />
+              <LcdReadout label={dict.project.patrons} value={String(project.activePatronsCount)} />
+              <LcdReadout
+                label={dict.project.playtime}
                 value={formatPlaytime(project.verifiedPlaytimeSeconds, locale)}
               />
               <LcdReadout
-                label="RETENTION"
+                label={dict.project.retention}
                 value={`${Math.round(project.retentionD1 * 100)}% / ${Math.round(project.retentionD7 * 100)}%`}
               />
             </div>
@@ -1303,33 +1734,28 @@ setInterval(() => {
           <section id="tiers" className="hw-plate p-5">
             <div className="flex items-center justify-between gap-3">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-                <Users className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                <Users className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
                 {dict.project.tiers}
               </h2>
               <div className="flex items-center gap-2">
-                {detail.creatorProfile?.tributeUrl ? (
-                  <a
-                    href={toSafeHref(detail.creatorProfile.tributeUrl) ?? "#"}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="hw-btn-pill inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold uppercase"
-                  >
-                    Tribute
-                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  </a>
-                ) : null}
                 {isCreator ? (
                   <button
                     type="button"
                     onClick={() => setTierModalOpen(true)}
                     className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
                   >
-                    <Plus className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
-                    Add Tier
+                    <Plus className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
+                    {dict.modals.addTier}
                   </button>
                 ) : null}
               </div>
             </div>
+
+            {sectionFeedback?.section === "tiers" ? (
+              <div role="status" className="hw-lcd mt-3 px-3 py-2 text-xs font-semibold">
+                {sectionFeedback.message}
+              </div>
+            ) : null}
 
             {tiers.length === 0 ? (
               <p className="mt-3 text-sm text-[#45494f]">
@@ -1382,7 +1808,7 @@ setInterval(() => {
                       }}
                       className="hw-btn-orange mt-4 inline-flex min-h-10 w-full items-center justify-center rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider"
                     >
-                      {isPatron ? "Extend" : "Subscribe"}
+                      {isPatron ? dict.project.extend : dict.project.subscribe}
                     </button>
                   </div>
                 ))}
@@ -1395,7 +1821,7 @@ setInterval(() => {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
                 <ShieldCheck className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
-                Releases
+                {dict.project.releases}
               </h2>
               <div className="flex flex-wrap gap-2">
                 {isCreator || user?.isModerator ? (
@@ -1408,7 +1834,7 @@ setInterval(() => {
                     className="hw-btn-yellow inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
                   >
                     <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
-                    Check Unlocks
+                    {dict.project.checkUnlocks}
                   </button>
                 ) : null}
                 {isCreator ? (
@@ -1417,41 +1843,16 @@ setInterval(() => {
                     onClick={() => setReleaseModalOpen(true)}
                     className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
                   >
-                    <Plus className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
-                    Add Release
+                    <Plus className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
+                    {dict.modals.addRelease}
                   </button>
                 ) : null}
               </div>
             </div>
 
-            {unlockedAsset ? (
-              <div className="hw-lcd mt-4 p-4 text-xs">
-                <div className="font-mono font-bold uppercase text-[#114429]">
-                  Authorized Download Ready
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[#181a1d]">
-                  <a
-                    href={
-                      toSafeHref(
-                        unlockedAsset.url.startsWith("/api/uploads/files/") &&
-                          unlockedAsset.accessToken
-                          ? `${unlockedAsset.url}${unlockedAsset.url.includes("?") ? "&" : "?"}token=${encodeURIComponent(unlockedAsset.accessToken)}`
-                          : unlockedAsset.url,
-                      ) ?? "#"
-                    }
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 break-all font-bold text-[#0b5e7a] underline"
-                  >
-                    {unlockedAsset.url}
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  </a>
-                </div>
-                {unlockedAsset.sha256 ? (
-                  <div className="mt-1 break-all font-mono text-[#1f422c]">
-                    SHA-256: {unlockedAsset.sha256}
-                  </div>
-                ) : null}
+            {sectionFeedback?.section === "releases" ? (
+              <div role="status" className="hw-lcd mt-3 px-3 py-2 text-xs font-semibold">
+                {sectionFeedback.message}
               </div>
             ) : null}
 
@@ -1459,8 +1860,8 @@ setInterval(() => {
               <p className="mt-3 text-sm text-[#45494f]">No release builds uploaded yet.</p>
             ) : (
               <div className="mt-4 space-y-3">
-                {releases.map((asset) => {
-                  const trustMeta = getTrustTierMeta(asset.trustTier);
+                {visibleReleases.map((asset) => {
+                  const trustMeta = getTrustTierMeta(asset.trustTier, locale);
                   const goalNum = asset.fundingGoalUsdc
                     ? Number.parseFloat(asset.fundingGoalUsdc)
                     : 0;
@@ -1501,18 +1902,22 @@ setInterval(() => {
                               ) : (
                                 <Lock className="h-3 w-3" aria-hidden="true" />
                               )}
-                              {formatUnlockStatus(asset.unlockStatus)}
+                              {formatUnlockStatus(asset.unlockStatus, locale)}
                             </span>
                           </div>
 
                           <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-[#45494f]">
-                            <span>{formatReleaseKind(asset.kind)}</span>
-                            {asset.githubBranch ? <span>Branch: {asset.githubBranch}</span> : null}
+                            <span>{formatReleaseKind(asset.kind, locale)}</span>
+                            {asset.githubBranch ? (
+                              <span>
+                                {dict.project.branch}: {asset.githubBranch}
+                              </span>
+                            ) : null}
                             {asset.sha256 ? (
                               <button
                                 type="button"
                                 onClick={() => void copyText(`sha:${asset.id}`, asset.sha256!)}
-                                className="inline-flex min-h-7 items-center gap-1 font-semibold text-[#181a1d] hover:text-[#b83600]"
+                                className="inline-flex min-h-7 items-center gap-1 font-semibold text-[#181a1d] hover:text-[#a33000]"
                               >
                                 {copiedKey === `sha:${asset.id}` ? (
                                   <Check
@@ -1532,7 +1937,7 @@ setInterval(() => {
                               <Clock className="h-3.5 w-3.5 text-[#0b6b49]" aria-hidden="true" />
                               <span>
                                 Public Source Unlock in:{" "}
-                                <CountdownText targetIso={asset.unlockAt} />
+                                <CountdownText targetIso={asset.unlockAt} locale={locale} />
                               </span>
                             </div>
                           ) : null}
@@ -1542,7 +1947,8 @@ setInterval(() => {
                               <div className="flex justify-between font-mono text-xs text-[#2d3138]">
                                 <span>Funding Goal Unlock</span>
                                 <span className="font-bold">
-                                  {formatUsdc(raisedNum)} / {formatUsdc(goalNum)} ({pct}%)
+                                  {formatUsdc(raisedNum, 2, locale)} /{" "}
+                                  {formatUsdc(goalNum, 2, locale)} ({pct}%)
                                 </span>
                               </div>
                               <div className="h-2.5 overflow-hidden rounded-full border border-[#b0b0a6] bg-[#dadad2]">
@@ -1566,23 +1972,70 @@ setInterval(() => {
                               className="hw-btn-dark inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
                             >
                               <Download className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
-                              Download
+                              {dict.desktop.download}
                             </button>
                           ) : null}
                         </div>
                       </div>
+
+                      {unlockedAsset && unlockedAsset.assetId === asset.id ? (
+                        <div className="hw-lcd mt-3 p-3 text-xs">
+                          <div className="font-mono font-bold uppercase text-[#114429]">
+                            Authorized Download Ready
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[#181a1d]">
+                            <a
+                              href={
+                                toSafeHref(
+                                  unlockedAsset.url.startsWith("/api/uploads/files/") &&
+                                    unlockedAsset.accessToken
+                                    ? `${unlockedAsset.url}${unlockedAsset.url.includes("?") ? "&" : "?"}token=${encodeURIComponent(unlockedAsset.accessToken)}`
+                                    : unlockedAsset.url,
+                                ) ?? "#"
+                              }
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 break-all font-bold text-[#0b5e7a] underline"
+                            >
+                              {unlockedAsset.url}
+                              <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            </a>
+                          </div>
+                          {unlockedAsset.sha256 ? (
+                            <div className="mt-1 break-all font-mono text-[#1f422c]">
+                              SHA-256: {unlockedAsset.sha256}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}
+                {releases.length > 3 ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllReleases((s) => !s)}
+                    className="hw-btn-pill inline-flex min-h-9 w-full items-center justify-center rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
+                  >
+                    {showAllReleases
+                      ? "Show Latest 3"
+                      : `${dict.common.all} ${dict.project.releases} (${releases.length})`}
+                  </button>
+                ) : null}
               </div>
             )}
 
             {/* Manual Patron Private-Branch Access Request */}
             <div className="hw-well mt-5 p-4">
               <h3 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
-                <GitBranch className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                Dev Branch
+                <GitBranch className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+                {dict.status.devBranch}
               </h3>
+              {sectionFeedback?.section === "patron" ? (
+                <div role="status" className="hw-lcd mt-2 px-3 py-2 text-xs font-semibold">
+                  {sectionFeedback.message}
+                </div>
+              ) : null}
               {!user ? (
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[#45494f]">
                   <span>Sign in as a patron to request private branch access.</span>
@@ -1667,8 +2120,8 @@ setInterval(() => {
           <section className="hw-plate p-5">
             <div className="flex items-center justify-between gap-2">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-                <ThumbsUp className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                Roadmap
+                <ThumbsUp className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+                {dict.project.roadmap}
               </h2>
               <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
                 PATRON VOTING
@@ -1691,7 +2144,7 @@ setInterval(() => {
                           {prop.status}
                         </span>
                         <span className="font-mono text-[11px] text-[#45494f]">
-                          {formatVotingMode(prop.votingMode)}
+                          {formatVotingMode(prop.votingMode, locale)}
                         </span>
                       </div>
                       <p className="text-xs text-[#45494f]">{prop.description}</p>
@@ -1715,7 +2168,9 @@ setInterval(() => {
                         )}
                       >
                         <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" />
-                        {prop.hasVoted || votedProposalIds.has(prop.id) ? "Voted" : "Vote"}
+                        {prop.hasVoted || votedProposalIds.has(prop.id)
+                          ? dict.project.voted
+                          : dict.project.vote}
                       </button>
                     </div>
                   </div>
@@ -1826,14 +2281,19 @@ setInterval(() => {
 
           {/* Creator Analytics (Sankey Revenue + D1/D7/D30 Cohorts) */}
           {project.discoveryStatus === "PUBLIC" || isCreator || user?.isModerator ? (
-            <CreatorAnalyticsSection projectSlug={slug} />
+            <CreatorAnalyticsSection projectSlug={slug} layout="hub" />
           ) : null}
         </div>
 
         {/* Right sidebar (min-w-0 prevents mobile horizontal overflow) */}
         <aside className="min-w-0 space-y-6">
           {/* Native Desktop Cartridge Deck */}
-          {!isFrozenOrBanned ? <NativeDeckPanel slug={slug} /> : null}
+          {!isFrozenOrBanned ? (
+            <NativeDeckPanel
+              slug={slug}
+              refreshKey={`${detail.viewerContext?.activeTierId ?? ""}:${isPatron}:${releases.length}`}
+            />
+          ) : null}
 
           {/* Multiplayer Lobby (WebRTC / WebSocket Relay) */}
           {!isFrozenOrBanned ? (
@@ -1852,8 +2312,8 @@ setInterval(() => {
           <section className="hw-plate p-5">
             <div className="flex items-center justify-between gap-2">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-                <GitFork className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                Revenue Split
+                <GitFork className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+                {dict.project.revenueSplit}
               </h2>
               <span className="hw-dots h-3 w-10 shrink-0" aria-hidden="true" />
             </div>
@@ -1900,7 +2360,7 @@ setInterval(() => {
               href={`/projects/${encodeURIComponent(slug)}/forks`}
               className="hw-btn-pill mt-3 inline-flex w-full items-center justify-center rounded-lg py-2 font-mono text-xs font-bold uppercase"
             >
-              Fork Graph →
+              {dict.forks.forkGraph} →
             </Link>
           </section>
 
@@ -1911,11 +2371,11 @@ setInterval(() => {
                 id="similar-projects-heading"
                 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]"
               >
-                <Sparkles className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                Similar
+                <Sparkles className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+                {dict.project.similar}
               </h2>
               <span className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
-                SEMANTIC
+                {dict.search.semantic}
               </span>
             </div>
             {similarProjects.length === 0 ? (
@@ -1931,7 +2391,7 @@ setInterval(() => {
                       <Link
                         href={`/projects/${encodeURIComponent(item.project.slug)}`}
                         onClick={playKeyClick}
-                        className="truncate font-bold text-[#181a1d] hover:text-[#b83600]"
+                        className="truncate font-bold text-[#181a1d] hover:text-[#a33000]"
                       >
                         {item.project.title}
                       </Link>
@@ -1971,14 +2431,14 @@ setInterval(() => {
           <section className="hw-plate p-5">
             <div className="flex items-center justify-between gap-2">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-                <Trophy className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                Bounties
+                <Trophy className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+                {dict.project.bounties}
               </h2>
               <Link
                 href="/bounties"
-                className="font-mono text-[11px] font-bold uppercase text-[#b83600] hover:underline"
+                className="font-mono text-[11px] font-bold uppercase text-[#a33000] hover:underline"
               >
-                All →
+                {dict.common.all} →
               </Link>
             </div>
             {openBounties.length > 0 ? (
@@ -1990,7 +2450,7 @@ setInterval(() => {
                   >
                     <Link
                       href={`/bounties/${encodeURIComponent(b.id)}`}
-                      className="font-bold text-[#181a1d] hover:text-[#b83600]"
+                      className="font-bold text-[#181a1d] hover:text-[#a33000]"
                     >
                       #{b.githubIssueNumber}: {b.title}
                     </Link>
@@ -2015,7 +2475,7 @@ setInterval(() => {
             <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
               <span className="flex items-center gap-2">
                 <Activity className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
-                Playtime SDK
+                {dict.project.playtimeSdk}
               </span>
               <ChevronDown
                 className="h-4 w-4 text-[#45494f] transition-transform group-open:rotate-180"
@@ -2076,7 +2536,7 @@ setInterval(() => {
                   <button
                     type="button"
                     onClick={() => void copyText("sdk", sdkSnippet)}
-                    className="font-mono font-bold uppercase text-[#b83600] hover:underline"
+                    className="font-mono font-bold uppercase text-[#a33000] hover:underline"
                   >
                     {copiedKey === "sdk" ? "Copied!" : "Copy"}
                   </button>
@@ -2257,7 +2717,7 @@ setInterval(() => {
                 className={cn(
                   "flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2.5 font-mono text-xs font-bold",
                   paymentRail === "USDC_ONCHAIN"
-                    ? "border-[#b83600] bg-[#fff3ec] text-[#8c2b00]"
+                    ? "border-[#a33000] bg-[#fff3ec] text-[#8c2b00]"
                     : "border-[#bdbdb4] bg-[#f7f7f4] text-[#2d3138]",
                 )}
               >
@@ -2339,16 +2799,32 @@ setInterval(() => {
             ) : null}
           </fieldset>
 
+          {checkoutMode === "subscribe" && !user ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c9a32a] bg-[#fff1b8] p-3.5 text-xs font-medium text-[#5c3d00]">
+              <span>Sign in to subscribe and link patronage benefits to your account.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setCheckoutOpen(false);
+                  openAuthModal();
+                }}
+                className="hw-btn-orange inline-flex min-h-8 items-center rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase"
+              >
+                {dict.nav.signIn}
+              </button>
+            </div>
+          ) : null}
+
           <button
             type="submit"
-            disabled={checkoutBusy}
-            className="hw-btn-orange min-h-11 w-full rounded-lg px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+            disabled={checkoutBusy || (checkoutMode === "subscribe" && !user)}
+            className="hw-btn-orange min-h-11 w-full rounded-lg px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider disabled:opacity-60"
           >
             {checkoutBusy
-              ? "Processing…"
+              ? checkoutStep || dict.common.loading
               : paymentRail === "TELEGRAM_TRIBUTE"
-                ? `Tribute ${formatUsdc(activeAmountUsdc, 2)}`
-                : `Pay ${formatUsdc(activeAmountUsdc, 2)}`}
+                ? `${dict.modals.tribute} ${formatUsdc(activeAmountUsdc, 2, locale)}`
+                : `${dict.modals.pay} ${formatUsdc(activeAmountUsdc, 2, locale)}`}
           </button>
         </form>
       </DialogModal>
@@ -2357,7 +2833,7 @@ setInterval(() => {
       <DialogModal
         open={malwareOpen}
         onClose={() => setMalwareOpen(false)}
-        title="Report Project"
+        title={dict.modals.report}
         subtitle="Flag unsafe builds, unattributed forks, broken downloads, or policy violations."
       >
         <form onSubmit={handleMalwareSubmit} className="space-y-4">
@@ -2454,7 +2930,7 @@ setInterval(() => {
       <DialogModal
         open={tierModalOpen}
         onClose={() => setTierModalOpen(false)}
-        title="Add Patronage Tier"
+        title={dict.modals.addTier}
       >
         <form onSubmit={handleCreateTier} className="space-y-3">
           <div>
@@ -2537,7 +3013,7 @@ setInterval(() => {
       <DialogModal
         open={releaseModalOpen}
         onClose={() => setReleaseModalOpen(false)}
-        title="Publish Safe Release / Time-Delayed Asset"
+        title={dict.modals.addRelease}
       >
         <form onSubmit={handleCreateRelease} className="space-y-3">
           <div className="grid grid-cols-2 gap-3">
@@ -2730,7 +3206,231 @@ setInterval(() => {
             type="submit"
             className="hw-btn-orange min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
           >
-            Publish Release
+            {dict.modals.addRelease}
+          </button>
+        </form>
+      </DialogModal>
+
+      {/* Creator Edit Project Modal */}
+      <DialogModal
+        open={editModalOpen}
+        onClose={() => setEditModalOpen(false)}
+        title={dict.modals.editProject}
+      >
+        <form onSubmit={handleEditProjectSubmit} className="space-y-3">
+          <div>
+            <label
+              htmlFor="edit-proj-title"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Title *
+            </label>
+            <input
+              id="edit-proj-title"
+              required
+              minLength={2}
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              className="hw-input min-h-10 w-full px-3 text-sm"
+            />
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="edit-proj-engine"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Engine *
+              </label>
+              <input
+                id="edit-proj-engine"
+                required
+                value={editEngine}
+                onChange={(e) => setEditEngine(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 text-sm"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="edit-proj-lang"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Language *
+              </label>
+              <input
+                id="edit-proj-lang"
+                required
+                value={editLang}
+                onChange={(e) => setEditLang(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 text-sm"
+              />
+            </div>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="edit-proj-genre"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Genre
+              </label>
+              <input
+                id="edit-proj-genre"
+                value={editGenre}
+                onChange={(e) => setEditGenre(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 text-sm"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="edit-proj-branch"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Default Branch
+              </label>
+              <input
+                id="edit-proj-branch"
+                value={editBranch}
+                onChange={(e) => setEditBranch(e.target.value)}
+                className="hw-input min-h-10 w-full px-3 font-mono text-sm"
+              />
+            </div>
+          </div>
+          <div>
+            <label
+              htmlFor="edit-proj-desc"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Description *
+            </label>
+            <textarea
+              id="edit-proj-desc"
+              required
+              minLength={10}
+              rows={3}
+              value={editDesc}
+              onChange={(e) => setEditDesc(e.target.value)}
+              className="hw-input w-full px-3 py-2 text-sm"
+            />
+          </div>
+          <label className="flex items-center gap-2 text-xs text-[#2d3138]">
+            <input
+              type="checkbox"
+              checked={editTimeDelayed}
+              onChange={(e) => setEditTimeDelayed(e.target.checked)}
+            />
+            <span>Enable Scheduled Open Source</span>
+          </label>
+          <button
+            type="submit"
+            disabled={editBusy}
+            className="hw-btn-orange min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
+          >
+            {editBusy ? dict.common.loading : dict.common.save}
+          </button>
+        </form>
+      </DialogModal>
+
+      {/* Creator Upload Playable Sandbox Modal */}
+      <DialogModal
+        open={sandboxModalOpen}
+        onClose={() => setSandboxModalOpen(false)}
+        title={dict.modals.uploadSandbox}
+      >
+        <form onSubmit={handleUploadSandboxSubmit} className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="sb-runtime"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Runtime
+              </label>
+              <select
+                id="sb-runtime"
+                value={sbRuntime}
+                onChange={(e) => setSbRuntime(e.target.value as SandboxRuntimeType)}
+                className="hw-input min-h-10 w-full px-3 font-mono text-sm"
+              >
+                <option value="HTML5">HTML5</option>
+                <option value="WEBGL">WEBGL</option>
+                <option value="CANVAS">CANVAS</option>
+                <option value="PYTHON_PYODIDE">PYTHON_PYODIDE</option>
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor="sb-entry"
+                className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+              >
+                Entry File
+              </label>
+              <input
+                id="sb-entry"
+                required
+                value={sbEntryFile}
+                onChange={(e) => setSbEntryFile(e.target.value)}
+                placeholder="index.html"
+                className="hw-input min-h-10 w-full px-3 font-mono text-sm"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-1 font-mono text-[11px] font-bold uppercase text-[#45494f]">
+              ZIP Bundle (optional)
+            </div>
+            <AssetUploader
+              purpose="SANDBOX_BUNDLE"
+              projectSlug={slug}
+              accept=".zip"
+              buttonLabel="Upload ZIP"
+              onUploaded={(asset) => setSbBundleKey(asset.storageKey)}
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="sb-html"
+              className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
+            >
+              Inline HTML5 Entry (optional if ZIP uploaded)
+            </label>
+            <textarea
+              id="sb-html"
+              rows={5}
+              value={sbInlineHtml}
+              onChange={(e) => setSbInlineHtml(e.target.value)}
+              placeholder="<!doctype html><html><body>...</body></html>"
+              className="hw-input w-full px-3 py-2 font-mono text-xs"
+            />
+          </div>
+
+          <div className="flex flex-wrap gap-4">
+            <label className="flex items-center gap-2 text-xs text-[#2d3138]">
+              <input
+                type="checkbox"
+                checked={sbAllowPointerLock}
+                onChange={(e) => setSbAllowPointerLock(e.target.checked)}
+              />
+              <span>Allow Pointer Lock</span>
+            </label>
+            <label className="flex items-center gap-2 text-xs text-[#2d3138]">
+              <input
+                type="checkbox"
+                checked={sbAllowAudio}
+                onChange={(e) => setSbAllowAudio(e.target.checked)}
+              />
+              <span>Allow Audio</span>
+            </label>
+          </div>
+
+          <button
+            type="submit"
+            disabled={sbBusy || (!sbBundleKey && !sbInlineHtml.trim())}
+            className="hw-btn-orange min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase disabled:opacity-60"
+          >
+            {sbBusy ? dict.common.loading : dict.common.save}
           </button>
         </form>
       </DialogModal>

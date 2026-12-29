@@ -37,6 +37,7 @@ interface LayoutNode extends SankeyNode {
   y: number;
   w: number;
   h: number;
+  labelY: number;
   valueNum: number;
 }
 
@@ -89,21 +90,23 @@ export function RevenueSankeyChart({
 
   const layout = useMemo(() => {
     const width = 680;
-    const height = 296;
     const topPad = 44;
     const bottomPad = 20;
-    const usableH = height - topPad - bottomPad;
-    const colX: Record<0 | 1 | 2, number> = { 0: 152, 1: 330, 2: 508 };
-    const nodeWidth = 20;
-
     if (sankey.nodes.length === 0 || sankey.links.length === 0) {
-      return { width, height, nodes: [] as LayoutNode[], links: [] as LayoutLink[] };
+      return { width, height: 296, nodes: [] as LayoutNode[], links: [] as LayoutLink[] };
     }
 
     const colNodes: Record<0 | 1 | 2, SankeyNode[]> = { 0: [], 1: [], 2: [] };
     for (const node of sankey.nodes) {
       colNodes[node.column].push(node);
     }
+
+    const maxEndColCount = Math.max(colNodes[0].length, colNodes[2].length, 1);
+    const height = Math.max(296, topPad + bottomPad + maxEndColCount * 44);
+    const usableH = height - topPad - bottomPad;
+
+    const colX: Record<0 | 1 | 2, number> = { 0: 152, 1: 330, 2: 508 };
+    const nodeWidth = 20;
 
     const nodeValues = new Map<string, number>();
     for (const n of sankey.nodes) {
@@ -159,12 +162,52 @@ export function RevenueSankeyChart({
           y: cursorY,
           w: nodeWidth,
           h,
+          labelY: cursorY + h / 2,
           valueNum: nodeValues.get(n.id) ?? 0,
         };
         layoutNodesById.set(n.id, laid);
         laidOutNodes.push(laid);
         cursorY += h + gap;
       });
+    }
+
+    // Post-layout label y-separation relaxation pass (>= 38px gap in columns 0 and 2 for 2-line labels)
+    const minLabelGap = 38;
+    const minLabelY = topPad + 14;
+    const maxLabelY = height - bottomPad - 14;
+    for (const col of [0, 2] as const) {
+      const colList = laidOutNodes
+        .filter((n) => n.column === col)
+        .sort((a, b) => a.labelY - b.labelY);
+      if (colList.length <= 1) continue;
+      for (let i = 1; i < colList.length; i++) {
+        const prev = colList[i - 1]!;
+        const curr = colList[i]!;
+        if (curr.labelY - prev.labelY < minLabelGap) {
+          curr.labelY = prev.labelY + minLabelGap;
+        }
+      }
+      const last = colList[colList.length - 1]!;
+      if (last.labelY > maxLabelY) {
+        last.labelY = maxLabelY;
+        for (let i = colList.length - 2; i >= 0; i--) {
+          const next = colList[i + 1]!;
+          const curr = colList[i]!;
+          if (next.labelY - curr.labelY < minLabelGap) {
+            curr.labelY = next.labelY - minLabelGap;
+          }
+        }
+      }
+      if (colList[0]!.labelY < minLabelY) {
+        colList[0]!.labelY = minLabelY;
+        for (let i = 1; i < colList.length; i++) {
+          const prev = colList[i - 1]!;
+          const curr = colList[i]!;
+          if (curr.labelY - prev.labelY < minLabelGap) {
+            curr.labelY = Math.min(maxLabelY, prev.labelY + minLabelGap);
+          }
+        }
+      }
     }
 
     // Two-pass ribbon height calculation so Math.max(2, ...) never overflows node bounds
@@ -254,6 +297,17 @@ export function RevenueSankeyChart({
       : null;
   }, [sankey]);
 
+  const labelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const node of sankey.nodes) {
+      if (node.category === "direct") map.set(node.id, dict.analytics.directUsdc);
+      else if (node.id === "chan:upstream") map.set(node.id, dict.analytics.forkRoyalties);
+      else if (node.category === "curator") map.set(node.id, dict.analytics.curatorPool);
+      else map.set(node.id, node.label);
+    }
+    return map;
+  }, [sankey.nodes, dict]);
+
   const displayed = activeSelection ?? defaultReadout;
 
   return (
@@ -286,16 +340,16 @@ export function RevenueSankeyChart({
 
       {layout.nodes.length === 0 ? (
         <div className="hw-well flex min-h-48 items-center justify-center p-6 text-center font-mono text-xs text-[#45494f]">
-          No settled revenue flows in selected window.
+          {dict.analytics.noFlows}
         </div>
       ) : (
         <>
-          <div className="hw-well overflow-hidden p-2">
+          <div className="hw-well overflow-x-auto p-2">
             <svg
               viewBox={`0 0 ${layout.width} ${layout.height}`}
-              className="block h-auto w-full"
+              className="block h-auto min-w-[540px] w-full"
               role="img"
-              aria-label="Revenue flow Sankey diagram"
+              aria-label={dict.analytics.sankeyAriaLabel}
             >
               <defs>
                 <pattern id={gridId} width="20" height="20" patternUnits="userSpaceOnUse">
@@ -317,7 +371,7 @@ export function RevenueSankeyChart({
                 textAnchor="middle"
                 className="fill-[#4e5258] font-mono text-[10px] font-bold uppercase"
               >
-                SOURCE
+                {dict.analytics.source}
               </text>
               <text
                 x={340}
@@ -325,7 +379,7 @@ export function RevenueSankeyChart({
                 textAnchor="middle"
                 className="fill-[#4e5258] font-mono text-[10px] font-bold uppercase"
               >
-                CHANNEL
+                {dict.analytics.channel}
               </text>
               <text
                 x={518}
@@ -333,7 +387,7 @@ export function RevenueSankeyChart({
                 textAnchor="middle"
                 className="fill-[#4e5258] font-mono text-[10px] font-bold uppercase"
               >
-                PAYOUT
+                {dict.analytics.payout}
               </text>
 
               {/* Flow Ribbons */}
@@ -344,6 +398,8 @@ export function RevenueSankeyChart({
                 const isConnected =
                   activeSelection?.kind === "node" &&
                   (link.source === activeSelection.id || link.target === activeSelection.id);
+                const srcLabel = labelById.get(link.source) ?? link.source;
+                const tgtLabel = labelById.get(link.target) ?? link.target;
                 const linkSelection = {
                   kind: "link" as const,
                   id: link.id,
@@ -366,7 +422,7 @@ export function RevenueSankeyChart({
                     strokeWidth={isSelected ? 1.5 : 0}
                     tabIndex={0}
                     role="button"
-                    aria-label={`${link.source} to ${link.target}: ${formatUsdc(link.valueUsdc, 2, locale)}`}
+                    aria-label={`${srcLabel} → ${tgtLabel}: ${formatUsdc(link.valueUsdc, 2, locale)}`}
                     className="cursor-pointer transition-opacity focus-visible:outline-2 focus-visible:outline-[#c93b00]"
                     onMouseEnter={() => setActiveSelection(linkSelection)}
                     onFocus={() => setActiveSelection(linkSelection)}
@@ -390,7 +446,7 @@ export function RevenueSankeyChart({
                 const palette = CATEGORY_COLORS[node.category];
                 const isSelected =
                   activeSelection?.kind === "node" && activeSelection.id === node.id;
-                const centerY = node.y + node.h / 2;
+                const centerY = node.labelY;
                 const displayLabel = getNodeLabel(node);
                 const nodeSelection = {
                   kind: "node" as const,
@@ -529,7 +585,8 @@ export function RevenueSankeyChart({
                 <span className="ml-1.5 text-[#1f422c]">({displayed.sharePct.toFixed(1)}%)</span>
                 {curatorReferredGrossUsdc && Number(curatorReferredGrossUsdc) > 0 ? (
                   <span className="ml-2 border-l border-[#96ab9c] pl-2 text-[11px] text-[#1f422c]">
-                    Referred Gross: {formatUsdc(curatorReferredGrossUsdc, 2, locale)}
+                    {dict.analytics.referredGross}:{" "}
+                    {formatUsdc(curatorReferredGrossUsdc, 2, locale)}
                   </span>
                 ) : null}
               </div>

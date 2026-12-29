@@ -1,5 +1,6 @@
 "use client";
 
+import { usePathname } from "next/navigation";
 import {
   createContext,
   useCallback,
@@ -45,7 +46,22 @@ function readInitialStoredLocale(): Locale | null {
   return null;
 }
 
+function resolveDocumentTitle(pathname: string, dict: I18nDictionary): string {
+  if (pathname === "/") return `${dict.deck.catalog} — ForkPlay`;
+  if (pathname.startsWith("/bounties")) return `${dict.bounties.title} — ForkPlay`;
+  if (pathname.startsWith("/curations")) return `${dict.curations.title} — ForkPlay`;
+  if (pathname.startsWith("/governance/provenance")) return `${dict.provenance.title} — ForkPlay`;
+  if (pathname.startsWith("/notifications")) return `${dict.notifications.title} — ForkPlay`;
+  if (pathname.startsWith("/wallet")) return `${dict.wallet.title} — ForkPlay`;
+  if (pathname.startsWith("/dashboard/payouts")) return `${dict.payouts.title} — ForkPlay`;
+  if (pathname.startsWith("/publish")) return `${dict.publish.title} — ForkPlay`;
+  if (pathname.startsWith("/checkout/cancel")) return `${dict.checkout.cancelTitle} — ForkPlay`;
+  if (pathname.startsWith("/checkout/success")) return `${dict.checkout.sessionLabel} — ForkPlay`;
+  return `ForkPlay — ${dict.footer.tagline}`;
+}
+
 export function I18nProvider({ children }: { children: ReactNode }) {
+  const pathname = usePathname() || "/";
   // Always initialize to "en" on SSR & first client paint for strict hydration parity
   const [locale, setLocaleState] = useState<Locale>("en");
 
@@ -58,6 +74,18 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       document.documentElement.lang = "en";
     }
   }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+    const dict = getDictionary(locale);
+    if (
+      !pathname.startsWith("/projects/") &&
+      !pathname.startsWith("/creators/") &&
+      !pathname.startsWith("/bounties/")
+    ) {
+      document.title = resolveDocumentTitle(pathname, dict);
+    }
+  }, [locale, pathname]);
 
   const setLocale = useCallback((next: Locale) => {
     setLocaleState(next);

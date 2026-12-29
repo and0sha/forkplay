@@ -7,12 +7,26 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from "node:crypto";
-import { and, desc, eq, gt, ilike, inArray, lt, ne, or, sql as drizzleSql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  gt,
+  ilike,
+  inArray,
+  isNotNull,
+  lt,
+  ne,
+  or,
+  sql as drizzleSql,
+} from "drizzle-orm";
 import { Address, beginCell, Cell, contractAddress, loadStateInit, toNano } from "@ton/core";
+import { OctokitClient } from "@forkplay/provenance";
 import {
   ApiErrorCode,
   isRailAssetCompatible,
   isValidTonAddress,
+  MAX_CURATOR_BPS,
   mockUsdcAbi,
   parseUsdcToBaseUnits,
   ZERO_ADDRESS,
@@ -30,7 +44,11 @@ import {
   creatorProfiles,
   cryptoTransfers,
   curationEntries,
+  curationLists,
+  custodialObligations,
   db,
+  donations,
+  patronAccessRequests,
   processedWebhookDeliveries,
   projects,
   projectTiers,
@@ -42,12 +60,20 @@ import {
   users,
   type DbExecutor,
 } from "../db/index.js";
-import { getProjectPayoutAddress } from "../routes/helpers.js";
+import {
+  acquireSubscriptionLock,
+  assertProjectVisibleToCaller,
+  computeSubscriptionExpiryMs,
+  getFlattenedSplitsForProject,
+  getProjectPayoutAddress,
+} from "../routes/helpers.js";
 import { getAllowedSiweDomains, toUserSummary } from "./auth/session.js";
 import { contractAddresses, recordIndexedEventTx, verifyTxEvent } from "./blockchain/client.js";
 import { recalculateProjectDiscoveryScore } from "./discovery.js";
 import { dispatchNotification } from "./notifications/dispatcher.js";
 import { recordSplitLedgerEntries } from "./payments/adapter.js";
+import { recordServerInteractionBestEffort } from "./recommendations.js";
+import { evaluateProjectUnlocks, revokePatronPrivateRepoAccessIfIneligible } from "./unlocks.js";
 import { AppError } from "../utils/errors.js";
 
 const TON_PROOF_NONCE_TTL_MS = 10 * 60 * 1000;
@@ -1187,6 +1213,46 @@ export async function createCryptoTransfer(
     throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Self-transfers are not allowed");
   }
 
+  if (recipientUser && input.recipientTelegramUsername) {
+    const providedTg = normalizeTelegramUsername(input.recipientTelegramUsername);
+    const userTg = normalizeTelegramUsername(recipientUser.telegramUsername);
+    if (providedTg && (!userTg || providedTg.toLowerCase() !== userTg.toLowerCase())) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        "Provided recipientTelegramUsername does not match resolved recipient user",
+      );
+    }
+  }
+
+  if (recipientUser && input.recipientAddress?.trim()) {
+    const providedAddr = input.recipientAddress.trim();
+    if (input.rail === "EVM_USDC_P2P") {
+      if (
+        !recipientUser.walletAddress ||
+        providedAddr.toLowerCase() !== recipientUser.walletAddress.toLowerCase()
+      ) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Provided recipientAddress does not match resolved recipient user's EVM wallet",
+        );
+      }
+    } else {
+      if (
+        !recipientUser.tonWalletAddress ||
+        !isValidTonAddress(providedAddr) ||
+        !tonAddressesEqual(providedAddr, recipientUser.tonWalletAddress)
+      ) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "Provided recipientAddress does not match resolved recipient user's TON wallet",
+        );
+      }
+    }
+  }
+
   let projectRow: typeof projects.$inferSelect | null = null;
   if (input.projectSlug) {
     const [foundProj] = await db
@@ -1197,6 +1263,50 @@ export async function createCryptoTransfer(
     if (!foundProj) {
       throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${input.projectSlug}" not found`);
     }
+    assertProjectVisibleToCaller(foundProj, sender);
+    const projectPayoutAddress = await getProjectPayoutAddress(foundProj.id, foundProj.creatorId);
+
+    if (input.rail === "EVM_USDC_P2P") {
+      const rawDestEvm = (
+        input.recipientAddress?.trim() ||
+        recipientUser?.walletAddress ||
+        ""
+      ).toLowerCase();
+      if (!rawDestEvm || rawDestEvm !== projectPayoutAddress.toLowerCase()) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "EVM_USDC_P2P transfer with projectSlug must target the project payout address",
+        );
+      }
+      if (!recipientUser && !input.recipientUserId && !input.recipientTelegramUsername) {
+        const [creatorUser] = await db
+          .select()
+          .from(users)
+          .where(eq(users.id, foundProj.creatorId))
+          .limit(1);
+        recipientUser = creatorUser ?? null;
+        if (recipientUser && recipientUser.id === sender.id) {
+          throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Self-transfers are not allowed");
+        }
+      }
+      if (!recipientUser || recipientUser.id !== foundProj.creatorId) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Project-tagged transfers must target the project creator",
+        );
+      }
+    } else {
+      if (!recipientUser || recipientUser.id !== foundProj.creatorId) {
+        throw new AppError(
+          403,
+          ApiErrorCode.FORBIDDEN,
+          "Project-tagged transfers must target the project creator",
+        );
+      }
+    }
+
     projectRow = foundProj;
   }
 
@@ -1672,47 +1782,28 @@ async function emitTransferConfirmedSideEffects(transfer: typeof cryptoTransfers
 async function recordConfirmedTransferLedgerTx(
   tx: DbExecutor,
   updated: typeof cryptoTransfers.$inferSelect,
-  resolvedTxHash: string | null,
+  _resolvedTxHash: string | null,
 ): Promise<void> {
-  if (!updated.projectId) {
+  // Direct EVM_USDC_P2P transfers bypass RevenueSplitDAG and must NEVER fabricate UPSTREAM or CREATOR split ledger entries.
+  if (updated.rail === "EVM_USDC_P2P") {
     return;
   }
 
-  // Never record native TON directly into amountUsdc / USDC split_ledger_entries at 1:1 USD
-  if (updated.asset !== "USDC" && updated.asset !== "USDT") {
-    return;
+  // Custodial TELEGRAM_WALLET_PAY (TON & USDT) records a single authoritative custodial_obligations row.
+  if (updated.rail === "TELEGRAM_WALLET_PAY") {
+    await tx
+      .insert(custodialObligations)
+      .values({
+        transferId: updated.id,
+        projectId: updated.projectId,
+        beneficiaryUserId: updated.recipientUserId,
+        rail: updated.rail,
+        asset: updated.asset,
+        amount: updated.amount,
+        status: "ACCRUED",
+      })
+      .onConflictDoNothing({ target: custodialObligations.transferId });
   }
-
-  if (updated.rail !== "EVM_USDC_P2P" && updated.rail !== "TELEGRAM_WALLET_PAY") {
-    return;
-  }
-
-  const [proj] = await tx
-    .select({ id: projects.id, creatorId: projects.creatorId })
-    .from(projects)
-    .where(eq(projects.id, updated.projectId))
-    .limit(1);
-  if (!proj) {
-    return;
-  }
-
-  const [cfg] = await tx
-    .select({ id: splitConfigs.id })
-    .from(splitConfigs)
-    .where(eq(splitConfigs.projectId, proj.id))
-    .limit(1);
-
-  const payoutAddr = await getProjectPayoutAddress(proj.id, proj.creatorId, tx);
-  await recordSplitLedgerEntries(tx, {
-    paymentType: updated.rail === "TELEGRAM_WALLET_PAY" ? "CUSTODIAL_TRANSFER" : "DONATION",
-    paymentId: updated.id,
-    projectId: proj.id,
-    splitConfigId: cfg?.id ?? null,
-    fallbackRecipientAddress: payoutAddr,
-    amountUsdc: updated.amount,
-    paymentRail: updated.rail === "EVM_USDC_P2P" ? "USDC_ONCHAIN" : "TELEGRAM_TRIBUTE",
-    txHash: resolvedTxHash ? resolvedTxHash.slice(0, 66) : null,
-  });
 }
 
 export async function confirmCryptoTransfer(
@@ -2088,10 +2179,6 @@ export async function confirmCryptoTransfer(
               ...existingMeta,
               custodialEscrow: true,
               settledToPlatformTreasury: true,
-              payableToRecipientUserId: lockedTransfer.recipientUserId,
-              custodialAsset: lockedTransfer.asset,
-              custodialAmount: lockedTransfer.amount,
-              payableStatus: "ACCRUED",
             }
           : existingMeta;
 
@@ -2335,10 +2422,6 @@ export async function handleWalletPayWebhook(params: {
               ...existingMeta,
               custodialEscrow: true,
               settledToPlatformTreasury: true,
-              payableToRecipientUserId: transfer.recipientUserId,
-              custodialAsset: transfer.asset,
-              custodialAmount: transfer.amount,
-              payableStatus: "ACCRUED",
             },
             confirmedAt: new Date(),
           })
@@ -2469,7 +2552,7 @@ export async function handleTributeWebhook(params: {
         String(payload.external_id ?? ""),
         String(payload.payment_id ?? ""),
         String(payload.period_id ?? ""),
-        String(event.sent_at ?? event.created_at ?? ""),
+        String(event.created_at ?? ""),
       ].join(":"),
     )
     .digest("hex");
@@ -2482,6 +2565,64 @@ export async function handleTributeWebhook(params: {
         : null;
 
   let transferToNotify: typeof cryptoTransfers.$inferSelect | null = null;
+  let activatedSubEffect: {
+    project: typeof projects.$inferSelect;
+    tier: typeof projectTiers.$inferSelect;
+    buyer: typeof users.$inferSelect;
+    amountUsdc: string;
+    downgradedFromPrivateBranch: boolean;
+  } | null = null;
+  let activatedDonationEffect: {
+    project: typeof projects.$inferSelect;
+    donorUserId: string | null;
+    amountUsdc: string;
+  } | null = null;
+  let cancelledSubEffect: {
+    project: typeof projects.$inferSelect;
+    subscriberId: string;
+  } | null = null;
+
+  const resolveCuratorForTribute = async (
+    tx: DbExecutor,
+    projectId: string,
+    curatorRefId: string | null | undefined,
+    buyerId: string,
+  ): Promise<{
+    curatorUserId: string;
+    curatorWallet: string;
+    curatorBps: number;
+  } | null> => {
+    if (!curatorRefId || curatorRefId === buyerId) return null;
+    const [curUser] = await tx
+      .select({ id: users.id, walletAddress: users.walletAddress })
+      .from(users)
+      .where(eq(users.id, curatorRefId))
+      .limit(1);
+    if (!curUser?.walletAddress) return null;
+    const [curEntry] = await tx
+      .select({ curatorSplitBps: curationEntries.curatorSplitBps })
+      .from(curationEntries)
+      .innerJoin(curationLists, eq(curationEntries.listId, curationLists.id))
+      .where(
+        and(
+          eq(curationEntries.projectId, projectId),
+          eq(curationEntries.curatorId, curatorRefId),
+          eq(curationEntries.status, "ACTIVE"),
+          eq(curationLists.isPublic, true),
+          isNotNull(curationEntries.onChainStakeId),
+          gt(curationEntries.curatorSplitBps, 0),
+          drizzleSql`${curationEntries.stakeAmountUsdc}::numeric >= 5`,
+        ),
+      )
+      .orderBy(desc(curationEntries.stakeAmountUsdc))
+      .limit(1);
+    if (!curEntry) return null;
+    return {
+      curatorUserId: curUser.id,
+      curatorWallet: curUser.walletAddress,
+      curatorBps: Math.min(MAX_CURATOR_BPS, curEntry.curatorSplitBps),
+    };
+  };
 
   const txResult = await db.transaction(async (tx) => {
     const inserted = await tx
@@ -2501,6 +2642,7 @@ export async function handleTributeWebhook(params: {
     let confirmedTransferId: string | undefined;
     let updatedSubscriptionId: string | undefined;
     let linkedSessionRow: typeof checkoutSessions.$inferSelect | null = null;
+    let activatedFromSession = false;
 
     if (
       eventName === "new_donation" ||
@@ -2569,16 +2711,351 @@ export async function handleTributeWebhook(params: {
                 }
               : existingSessMeta;
 
-          await tx
-            .update(checkoutSessions)
-            .set({
-              status: "CONFIRMED",
-              metadataJson: nextSessMeta,
-              updatedAt: new Date(),
-            })
-            .where(eq(checkoutSessions.id, sessionRow.id));
+          const now = new Date();
           completedSessionId = externalRef;
           linkedSessionRow = sessionRow;
+
+          if (sessionRow.consumedAt === null) {
+            const [project] = await tx
+              .select()
+              .from(projects)
+              .where(eq(projects.id, sessionRow.projectId))
+              .limit(1);
+
+            if (project) {
+              if (
+                project.discoveryStatus === "FROZEN" ||
+                project.discoveryStatus === "BANNED" ||
+                project.discoveryStatus === "SUSPECTED_PARASITE"
+              ) {
+                throw new AppError(
+                  403,
+                  ApiErrorCode.PROJECT_FROZEN,
+                  `Project "${project.slug}" is ${project.discoveryStatus} and cannot accept payments`,
+                );
+              }
+
+              const payoutAddr = await getProjectPayoutAddress(project.id, project.creatorId, tx);
+              const { splitConfig } = await getFlattenedSplitsForProject(
+                project.id,
+                payoutAddr,
+                tx,
+              );
+              const curator = await resolveCuratorForTribute(
+                tx,
+                project.id,
+                sessionRow.curatorRefId,
+                sessionRow.buyerId,
+              );
+              const amountUsdc = sessionRow.amountUsdc;
+
+              if (sessionRow.kind === "SUBSCRIPTION" && sessionRow.tierId) {
+                if (project.discoveryStatus !== "PUBLIC") {
+                  throw new AppError(
+                    403,
+                    ApiErrorCode.FORBIDDEN,
+                    `Project "${project.slug}" is ${project.discoveryStatus} and cannot accept subscriptions`,
+                  );
+                }
+
+                const [tier] = await tx
+                  .select()
+                  .from(projectTiers)
+                  .where(
+                    and(
+                      eq(projectTiers.id, sessionRow.tierId),
+                      eq(projectTiers.projectId, project.id),
+                      eq(projectTiers.isActive, true),
+                    ),
+                  )
+                  .limit(1);
+                if (!tier) {
+                  throw new AppError(
+                    404,
+                    ApiErrorCode.NOT_FOUND,
+                    "Active subscription tier not found",
+                  );
+                }
+
+                const [buyer] = await tx
+                  .select()
+                  .from(users)
+                  .where(eq(users.id, sessionRow.buyerId))
+                  .limit(1);
+
+                if (buyer) {
+                  await tx
+                    .update(checkoutSessions)
+                    .set({
+                      status: "CONFIRMED",
+                      consumedAt: now,
+                      metadataJson: nextSessMeta,
+                      updatedAt: now,
+                    })
+                    .where(eq(checkoutSessions.id, sessionRow.id));
+
+                  await acquireSubscriptionLock(tx, project.id, buyer.id);
+
+                  const [existingPayment] = await tx
+                    .select({ id: subscriptionPayments.id })
+                    .from(subscriptionPayments)
+                    .where(eq(subscriptionPayments.externalPaymentId, sessionRow.externalPaymentId))
+                    .limit(1);
+
+                  if (!existingPayment) {
+                    const [existingActive] = await tx
+                      .select()
+                      .from(subscriptions)
+                      .where(
+                        and(
+                          eq(subscriptions.projectId, project.id),
+                          eq(subscriptions.subscriberId, buyer.id),
+                          eq(subscriptions.status, "ACTIVE"),
+                        ),
+                      )
+                      .for("update");
+
+                    let oldTier: {
+                      priceUsdc: string;
+                      billingPeriodDays: number;
+                      grantsPrivateBranch: boolean;
+                    } | null = null;
+                    if (existingActive && existingActive.tierId !== tier.id) {
+                      const [foundOldTier] = await tx
+                        .select({
+                          priceUsdc: projectTiers.priceUsdc,
+                          billingPeriodDays: projectTiers.billingPeriodDays,
+                          grantsPrivateBranch: projectTiers.grantsPrivateBranch,
+                        })
+                        .from(projectTiers)
+                        .where(eq(projectTiers.id, existingActive.tierId))
+                        .limit(1);
+                      oldTier = foundOldTier ?? null;
+                    }
+
+                    const downgradedFromPrivateBranch = Boolean(
+                      oldTier?.grantsPrivateBranch && !tier.grantsPrivateBranch,
+                    );
+
+                    const expiresAt = new Date(
+                      computeSubscriptionExpiryMs({
+                        nowMs: now.getTime(),
+                        existing: existingActive
+                          ? {
+                              tierId: existingActive.tierId,
+                              expiresAt: existingActive.expiresAt,
+                              amountUsdc: existingActive.amountUsdc,
+                              paidRateUsdc: existingActive.paidRateUsdc,
+                              paidPeriodDays: existingActive.paidPeriodDays,
+                            }
+                          : null,
+                        newTier: tier,
+                        oldTier,
+                      }),
+                    );
+
+                    const subExtId =
+                      payload.subscription_id !== undefined && payload.subscription_id !== null
+                        ? String(payload.subscription_id)
+                        : sessionRow.externalPaymentId;
+
+                    let subRow: typeof subscriptions.$inferSelect | undefined;
+                    if (existingActive) {
+                      const [updated] = await tx
+                        .update(subscriptions)
+                        .set({
+                          tierId: tier.id,
+                          amountUsdc,
+                          paidRateUsdc: tier.priceUsdc,
+                          paidPeriodDays: tier.billingPeriodDays,
+                          paymentRail: "TELEGRAM_TRIBUTE",
+                          curatorRefId: curator?.curatorUserId ?? existingActive.curatorRefId,
+                          externalSubscriptionId: subExtId,
+                          expiresAt,
+                          updatedAt: now,
+                        })
+                        .where(eq(subscriptions.id, existingActive.id))
+                        .returning();
+                      subRow = updated;
+                    } else {
+                      const [insertedSub] = await tx
+                        .insert(subscriptions)
+                        .values({
+                          projectId: project.id,
+                          tierId: tier.id,
+                          subscriberId: buyer.id,
+                          subscriberWallet: buyer.walletAddress ?? null,
+                          paymentRail: "TELEGRAM_TRIBUTE",
+                          amountUsdc,
+                          paidRateUsdc: tier.priceUsdc,
+                          paidPeriodDays: tier.billingPeriodDays,
+                          curatorRefId: curator?.curatorUserId ?? null,
+                          externalSubscriptionId: subExtId,
+                          status: "ACTIVE",
+                          startedAt: now,
+                          expiresAt,
+                        })
+                        .returning();
+                      subRow = insertedSub;
+                    }
+
+                    if (subRow) {
+                      await tx.insert(subscriptionPayments).values({
+                        subscriptionId: subRow.id,
+                        projectId: project.id,
+                        tierId: tier.id,
+                        subscriberId: buyer.id,
+                        paymentRail: "TELEGRAM_TRIBUTE",
+                        amountUsdc,
+                        curatorRefId: curator?.curatorUserId ?? null,
+                        externalPaymentId: sessionRow.externalPaymentId,
+                      });
+
+                      const activePatrons = await tx
+                        .select({ subscriberId: subscriptions.subscriberId })
+                        .from(subscriptions)
+                        .where(
+                          and(
+                            eq(subscriptions.projectId, project.id),
+                            eq(subscriptions.status, "ACTIVE"),
+                            gt(subscriptions.expiresAt, now),
+                          ),
+                        );
+                      const uniquePatronsCount = new Set(activePatrons.map((p) => p.subscriberId))
+                        .size;
+
+                      await tx
+                        .update(projects)
+                        .set({
+                          activePatronsCount: uniquePatronsCount,
+                          totalRaisedUsdc: drizzleSql`${projects.totalRaisedUsdc} + ${amountUsdc}::numeric`,
+                          updatedAt: now,
+                        })
+                        .where(eq(projects.id, project.id));
+
+                      await recordSplitLedgerEntries(tx, {
+                        paymentType: "SUBSCRIPTION",
+                        paymentId: subRow.id,
+                        projectId: project.id,
+                        splitConfigId: splitConfig?.id ?? null,
+                        fallbackRecipientAddress: payoutAddr,
+                        amountUsdc,
+                        paymentRail: "TELEGRAM_TRIBUTE",
+                        curatorAddress: curator?.curatorWallet ?? null,
+                        curatorUserId: curator?.curatorUserId ?? null,
+                        curatorBps: curator?.curatorBps ?? 0,
+                      });
+
+                      await recalculateProjectDiscoveryScore(tx, project.id);
+
+                      updatedSubscriptionId = subRow.id;
+                      activatedFromSession = true;
+                      activatedSubEffect = {
+                        project,
+                        tier,
+                        buyer,
+                        amountUsdc,
+                        downgradedFromPrivateBranch,
+                      };
+                    }
+                  }
+                }
+              } else if (sessionRow.kind === "DONATION") {
+                await tx
+                  .update(checkoutSessions)
+                  .set({
+                    status: "CONFIRMED",
+                    consumedAt: now,
+                    metadataJson: nextSessMeta,
+                    updatedAt: now,
+                  })
+                  .where(eq(checkoutSessions.id, sessionRow.id));
+
+                const [existingDon] = await tx
+                  .select({ id: donations.id })
+                  .from(donations)
+                  .where(eq(donations.externalPaymentId, sessionRow.externalPaymentId))
+                  .limit(1);
+
+                if (!existingDon) {
+                  const donorUser =
+                    sessionRow.buyerId !== "anonymous"
+                      ? (
+                          await tx
+                            .select({ id: users.id, walletAddress: users.walletAddress })
+                            .from(users)
+                            .where(eq(users.id, sessionRow.buyerId))
+                            .limit(1)
+                        )[0]
+                      : undefined;
+
+                  const [donation] = await tx
+                    .insert(donations)
+                    .values({
+                      projectId: project.id,
+                      donorId: donorUser?.id ?? null,
+                      donorWallet: donorUser?.walletAddress?.toLowerCase() ?? null,
+                      paymentRail: "TELEGRAM_TRIBUTE",
+                      amountUsdc,
+                      fiatCurrency: sessionRow.fiatCurrency,
+                      fiatAmountMinor: sessionRow.fiatAmountMinor,
+                      externalPaymentId: sessionRow.externalPaymentId,
+                      curatorRefId: curator?.curatorUserId ?? null,
+                      status: "CONFIRMED",
+                    })
+                    .returning();
+
+                  if (donation) {
+                    await tx
+                      .update(projects)
+                      .set({
+                        totalRaisedUsdc: drizzleSql`${projects.totalRaisedUsdc} + ${amountUsdc}::numeric`,
+                        updatedAt: now,
+                      })
+                      .where(eq(projects.id, project.id));
+
+                    await recordSplitLedgerEntries(tx, {
+                      paymentType: "DONATION",
+                      paymentId: donation.id,
+                      projectId: project.id,
+                      splitConfigId: splitConfig?.id ?? null,
+                      fallbackRecipientAddress: payoutAddr,
+                      amountUsdc,
+                      paymentRail: "TELEGRAM_TRIBUTE",
+                      curatorAddress: curator?.curatorWallet ?? null,
+                      curatorUserId: curator?.curatorUserId ?? null,
+                      curatorBps: curator?.curatorBps ?? 0,
+                    });
+
+                    activatedFromSession = true;
+                    activatedDonationEffect = {
+                      project,
+                      donorUserId: donorUser?.id ?? null,
+                      amountUsdc,
+                    };
+                  }
+                }
+              }
+            } else {
+              await tx
+                .update(checkoutSessions)
+                .set({
+                  status: "CONFIRMED",
+                  metadataJson: nextSessMeta,
+                  updatedAt: now,
+                })
+                .where(eq(checkoutSessions.id, sessionRow.id));
+            }
+          } else {
+            await tx
+              .update(checkoutSessions)
+              .set({
+                status: "CONFIRMED",
+                metadataJson: nextSessMeta,
+                updatedAt: now,
+              })
+              .where(eq(checkoutSessions.id, sessionRow.id));
+          }
         }
 
         const [pendingTransfer] = await tx
@@ -2634,10 +3111,12 @@ export async function handleTributeWebhook(params: {
       }
 
       if (
+        !activatedFromSession &&
         (eventName === "new_subscription" || eventName === "renewed_subscription") &&
         payload.subscription_id !== undefined
       ) {
         const subExtId = String(payload.subscription_id);
+        const activeFirstOrder = drizzleSql`CASE WHEN ${subscriptions.status} = 'ACTIVE' THEN 0 ELSE 1 END`;
         let [existingSub] = await tx
           .select()
           .from(subscriptions)
@@ -2649,7 +3128,8 @@ export async function handleTributeWebhook(params: {
                 )
               : eq(subscriptions.externalSubscriptionId, subExtId),
           )
-          .for("update");
+          .orderBy(activeFirstOrder, desc(subscriptions.createdAt))
+          .limit(1);
 
         if (!existingSub && linkedSessionRow) {
           const [byBuyer] = await tx
@@ -2662,11 +3142,23 @@ export async function handleTributeWebhook(params: {
                 eq(subscriptions.externalSubscriptionId, linkedSessionRow.externalPaymentId),
               ),
             )
-            .for("update");
+            .orderBy(activeFirstOrder, desc(subscriptions.createdAt))
+            .limit(1);
           existingSub = byBuyer;
         }
 
         if (existingSub) {
+          await acquireSubscriptionLock(tx, existingSub.projectId, existingSub.subscriberId);
+          const [lockedSub] = await tx
+            .select()
+            .from(subscriptions)
+            .where(eq(subscriptions.id, existingSub.id))
+            .for("update")
+            .limit(1);
+          if (lockedSub) {
+            existingSub = lockedSub;
+          }
+
           const expectedMinor = Math.round(Number(existingSub.amountUsdc) * 100);
           if (!paidCurrency || paidCurrency !== "USD") {
             throw new AppError(
@@ -2684,7 +3176,10 @@ export async function handleTributeWebhook(params: {
           }
 
           const [tierRow] = await tx
-            .select({ billingPeriodDays: projectTiers.billingPeriodDays })
+            .select({
+              priceUsdc: projectTiers.priceUsdc,
+              billingPeriodDays: projectTiers.billingPeriodDays,
+            })
             .from(projectTiers)
             .where(eq(projectTiers.id, existingSub.tierId))
             .limit(1);
@@ -2701,11 +3196,17 @@ export async function handleTributeWebhook(params: {
                       periodDays * 24 * 60 * 60 * 1000,
                   );
 
+          const renewalAmountUsdc = (paidAmount / 100).toFixed(6);
           const [updatedSub] = await tx
             .update(subscriptions)
             .set({
               status: "ACTIVE",
               externalSubscriptionId: subExtId,
+              paidRateUsdc:
+                eventName === "renewed_subscription"
+                  ? renewalAmountUsdc
+                  : (existingSub.paidRateUsdc ?? renewalAmountUsdc),
+              paidPeriodDays: periodDays,
               expiresAt: nextExpiry,
               updatedAt: new Date(),
             })
@@ -2717,7 +3218,6 @@ export async function handleTributeWebhook(params: {
 
             if (eventName === "renewed_subscription") {
               const now = new Date();
-              const renewalAmountUsdc = (paidAmount / 100).toFixed(6);
               const activePatrons = await tx
                 .select({ subscriberId: subscriptions.subscriberId })
                 .from(subscriptions)
@@ -2829,13 +3329,67 @@ export async function handleTributeWebhook(params: {
 
     if (eventName === "cancelled_subscription" && payload.subscription_id !== undefined) {
       const subExtId = String(payload.subscription_id);
-      const [existingSub] = await tx
+      const activeFirstOrder = drizzleSql`CASE WHEN ${subscriptions.status} = 'ACTIVE' THEN 0 ELSE 1 END`;
+      let [existingSub] = await tx
         .select()
         .from(subscriptions)
-        .where(eq(subscriptions.externalSubscriptionId, subExtId))
+        .where(
+          externalRef
+            ? or(
+                eq(subscriptions.externalSubscriptionId, subExtId),
+                eq(subscriptions.externalSubscriptionId, externalRef),
+              )
+            : eq(subscriptions.externalSubscriptionId, subExtId),
+        )
+        .orderBy(activeFirstOrder, desc(subscriptions.createdAt))
         .limit(1);
 
+      if (!existingSub) {
+        const [linkedSess] = await tx
+          .select({
+            externalPaymentId: checkoutSessions.externalPaymentId,
+            projectId: checkoutSessions.projectId,
+            buyerId: checkoutSessions.buyerId,
+          })
+          .from(checkoutSessions)
+          .where(
+            drizzleSql`${checkoutSessions.metadataJson}->>'tributeSubscriptionId' = ${subExtId}`,
+          )
+          .orderBy(desc(checkoutSessions.createdAt))
+          .limit(1);
+
+        if (linkedSess) {
+          const [bySess] = await tx
+            .select()
+            .from(subscriptions)
+            .where(
+              or(
+                eq(subscriptions.externalSubscriptionId, linkedSess.externalPaymentId),
+                and(
+                  eq(subscriptions.projectId, linkedSess.projectId),
+                  eq(subscriptions.subscriberId, linkedSess.buyerId),
+                  eq(subscriptions.paymentRail, "TELEGRAM_TRIBUTE"),
+                ),
+              ),
+            )
+            .orderBy(activeFirstOrder, desc(subscriptions.createdAt))
+            .limit(1);
+          existingSub = bySess;
+        }
+      }
+
       if (existingSub) {
+        await acquireSubscriptionLock(tx, existingSub.projectId, existingSub.subscriberId);
+        const [lockedSub] = await tx
+          .select()
+          .from(subscriptions)
+          .where(eq(subscriptions.id, existingSub.id))
+          .for("update")
+          .limit(1);
+        if (lockedSub) {
+          existingSub = lockedSub;
+        }
+
         const now = new Date();
         const [updatedSub] = await tx
           .update(subscriptions)
@@ -2862,6 +3416,19 @@ export async function handleTributeWebhook(params: {
             .set({ activePatronsCount: uniquePatronsCount, updatedAt: now })
             .where(eq(projects.id, existingSub.projectId));
           await recalculateProjectDiscoveryScore(tx, existingSub.projectId);
+
+          const [projRow] = await tx
+            .select()
+            .from(projects)
+            .where(eq(projects.id, existingSub.projectId))
+            .limit(1);
+          if (projRow) {
+            cancelledSubEffect = {
+              project: projRow,
+              subscriberId: existingSub.subscriberId,
+            };
+          }
+
           return { ok: true, eventName, subscriptionId: updatedSub.id };
         }
       }
@@ -2872,6 +3439,107 @@ export async function handleTributeWebhook(params: {
 
   if (transferToNotify) {
     await emitTransferConfirmedSideEffects(transferToNotify);
+  }
+
+  if (activatedSubEffect) {
+    const subEff = activatedSubEffect as {
+      project: typeof projects.$inferSelect;
+      tier: typeof projectTiers.$inferSelect;
+      buyer: typeof users.$inferSelect;
+      amountUsdc: string;
+      downgradedFromPrivateBranch: boolean;
+    };
+    await evaluateProjectUnlocks(subEff.project.id);
+    await recordServerInteractionBestEffort({
+      userId: subEff.buyer.id,
+      projectId: subEff.project.id,
+      eventType: "SUBSCRIBE",
+      context: { tierId: subEff.tier.id },
+    });
+    await dispatchNotification({
+      userId: subEff.project.creatorId,
+      projectId: subEff.project.id,
+      type: "SUBSCRIPTION_CREATED",
+      title: `New Patron on ${subEff.project.title}`,
+      body: `${subEff.buyer.displayName} subscribed to "${subEff.tier.name}" (${subEff.amountUsdc} USDC via TELEGRAM_TRIBUTE).`,
+      payloadJson: {
+        projectSlug: subEff.project.slug,
+        tierId: subEff.tier.id,
+        amountUsdc: subEff.amountUsdc,
+        paymentRail: "TELEGRAM_TRIBUTE",
+      },
+    });
+    if (
+      subEff.tier.grantsPrivateBranch &&
+      subEff.buyer.githubLogin &&
+      subEff.project.githubRepoVerified === true &&
+      subEff.project.discoveryStatus === "PUBLIC" &&
+      subEff.buyer.id !== subEff.project.creatorId
+    ) {
+      const now = new Date();
+      await db
+        .insert(patronAccessRequests)
+        .values({
+          projectId: subEff.project.id,
+          patronId: subEff.buyer.id,
+          githubUsername: subEff.buyer.githubLogin,
+          status: "APPROVED",
+          reviewedById: subEff.project.creatorId,
+        })
+        .onConflictDoUpdate({
+          target: [patronAccessRequests.projectId, patronAccessRequests.patronId],
+          set: {
+            githubUsername: subEff.buyer.githubLogin,
+            status: "APPROVED",
+            reviewedById: subEff.project.creatorId,
+            updatedAt: now,
+          },
+        });
+      try {
+        const octokit = new OctokitClient({ token: env.GITHUB_TOKEN || undefined });
+        await octokit.addCollaborator(
+          subEff.project.githubOwner,
+          subEff.project.githubRepo,
+          subEff.buyer.githubLogin,
+          "pull",
+        );
+      } catch {
+        // Best-effort collaborator grant
+      }
+    } else if (subEff.downgradedFromPrivateBranch) {
+      await revokePatronPrivateRepoAccessIfIneligible(db, subEff.project, subEff.buyer.id).catch(
+        () => undefined,
+      );
+    }
+  }
+
+  if (activatedDonationEffect) {
+    const donEff = activatedDonationEffect as {
+      project: typeof projects.$inferSelect;
+      donorUserId: string | null;
+      amountUsdc: string;
+    };
+    await evaluateProjectUnlocks(donEff.project.id);
+    if (donEff.donorUserId) {
+      await recordServerInteractionBestEffort({
+        userId: donEff.donorUserId,
+        projectId: donEff.project.id,
+        eventType: "DONATE",
+        context: { amountUsdc: donEff.amountUsdc },
+      });
+    }
+  }
+
+  if (cancelledSubEffect) {
+    const cancelEff = cancelledSubEffect as {
+      project: typeof projects.$inferSelect;
+      subscriberId: string;
+    };
+    await revokePatronPrivateRepoAccessIfIneligible(
+      db,
+      cancelEff.project,
+      cancelEff.subscriberId,
+    ).catch(() => undefined);
   }
 
   return txResult;

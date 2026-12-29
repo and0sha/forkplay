@@ -144,14 +144,11 @@ describe("Round 2 Milestone M2 Regression Suite", () => {
   it("R2-HIGH-09 & R2-LOW-03: operational signers resolve independently and payouts history allows verified creator payoutAddress", async () => {
     const prevArb = env.ARBITRATOR_PRIVATE_KEY;
     const prevSlash = env.SLASHER_PRIVATE_KEY;
-    const prevRes = env.RESOLVER_PRIVATE_KEY;
     try {
       const arbKey = `0x${"5".repeat(64)}` as Hex;
       const slashKey = `0x${"6".repeat(64)}` as Hex;
-      const resKey = `0x${"7".repeat(64)}` as Hex;
       (env as { ARBITRATOR_PRIVATE_KEY: string }).ARBITRATOR_PRIVATE_KEY = arbKey;
       (env as { SLASHER_PRIVATE_KEY: string }).SLASHER_PRIVATE_KEY = slashKey;
-      (env as { RESOLVER_PRIVATE_KEY: string }).RESOLVER_PRIVATE_KEY = resKey;
 
       expect(blockchainClient.getArbitratorAccount().address).toBe(
         privateKeyToAccount(arbKey).address,
@@ -159,13 +156,10 @@ describe("Round 2 Milestone M2 Regression Suite", () => {
       expect(blockchainClient.getSlasherAccount().address).toBe(
         privateKeyToAccount(slashKey).address,
       );
-      expect(blockchainClient.getResolverAccount().address).toBe(
-        privateKeyToAccount(resKey).address,
-      );
+      expect("getResolverAccount" in blockchainClient).toBe(false);
     } finally {
       (env as { ARBITRATOR_PRIVATE_KEY: string }).ARBITRATOR_PRIVATE_KEY = prevArb;
       (env as { SLASHER_PRIVATE_KEY: string }).SLASHER_PRIVATE_KEY = prevSlash;
-      (env as { RESOLVER_PRIVATE_KEY: string }).RESOLVER_PRIVATE_KEY = prevRes;
     }
 
     // Verified creator payoutAddress distinct from login wallet is permitted in /api/payouts/history
@@ -456,6 +450,7 @@ describe("Round 2 Milestone M2 Regression Suite", () => {
     expect(childRes.statusCode).toBe(201);
     const childId = childRes.json().project.id as string;
     createdProjectIds.push(childId);
+    await db.update(projects).set({ discoveryStatus: "PUBLIC" }).where(eq(projects.id, childId));
 
     // R2-HIGH-14: root now has child fork -> changing defaultMinUpstreamBps MUST return 409 CONFLICT
     const patchParentRes = await app.inject({
@@ -1353,7 +1348,8 @@ describe("Round 2 Milestone M2 Regression Suite", () => {
           externalPaymentId: tributeSession.externalPaymentId,
         },
       });
-      expect(subRes.statusCode).toBe(201);
+      expect(subRes.statusCode).toBe(200);
+      expect(subRes.json().duplicate).toBe(true);
       expect(subRes.json().subscription.externalSubscriptionId).toBe(String(numericSubId));
 
       for (const periodId of ["period_rev_2", "period_rev_3"]) {

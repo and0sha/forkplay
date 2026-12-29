@@ -43,6 +43,7 @@ export function MediaGallery({
   const [activeIndex, setActiveIndex] = useState(0);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const displayItems = useMemo<ProjectMediaItem[]>(() => {
     if (items.length > 0) return items;
@@ -93,6 +94,7 @@ export function MediaGallery({
     setDeletingId(mediaId);
     try {
       await onDeleteMedia(mediaId);
+      setConfirmDeleteId(null);
     } finally {
       setDeletingId(null);
     }
@@ -180,22 +182,51 @@ export function MediaGallery({
             ) : null}
           </div>
 
-          {activeItem.caption ? (
+          {activeItem.caption ||
+          (canManage && items.length > 0 && activeItem.id !== "fallback-cover" && onDeleteMedia) ? (
             <div className="flex items-center justify-between gap-2 px-1">
-              <p className="truncate font-mono text-xs text-[#3a3e44]">{activeItem.caption}</p>
+              <p className="truncate font-mono text-xs text-[#3a3e44]">
+                {activeItem.caption ?? ""}
+              </p>
               {canManage &&
               items.length > 0 &&
               activeItem.id !== "fallback-cover" &&
               onDeleteMedia ? (
-                <button
-                  type="button"
-                  disabled={deletingId === activeItem.id}
-                  onClick={() => void handleDelete(activeItem.id)}
-                  className="hw-btn-danger inline-flex shrink-0 items-center gap-1 rounded px-2 py-1 font-mono text-[10px] font-bold uppercase"
-                >
-                  <Trash2 className="h-3 w-3" aria-hidden="true" />
-                  Delete
-                </button>
+                confirmDeleteId === activeItem.id ? (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={deletingId === activeItem.id}
+                      onClick={() => void handleDelete(activeItem.id)}
+                      className="hw-btn-danger inline-flex min-h-8 items-center gap-1 rounded px-2 py-1 font-mono text-[10px] font-bold uppercase"
+                    >
+                      {t.common.confirmDelete}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playKeyClick();
+                        setConfirmDeleteId(null);
+                      }}
+                      className="hw-btn-pill inline-flex min-h-8 items-center rounded px-2 py-1 font-mono text-[10px] font-bold uppercase"
+                    >
+                      {t.common.cancel}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={deletingId === activeItem.id}
+                    onClick={() => {
+                      playKeyClick();
+                      setConfirmDeleteId(activeItem.id);
+                    }}
+                    className="hw-btn-danger inline-flex min-h-8 shrink-0 items-center gap-1 rounded px-2 py-1 font-mono text-[10px] font-bold uppercase"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    {t.common.delete}
+                  </button>
+                )
               ) : null}
             </div>
           ) : null}

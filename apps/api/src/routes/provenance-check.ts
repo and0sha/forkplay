@@ -11,7 +11,7 @@ import { db, forkEdges, projectFingerprints, projects } from "../db/index.js";
 import { optionalAuth, requireAuth } from "../services/auth/session.js";
 import { selectWinnowingPrefilterSamples } from "../services/provenance.js";
 import { AppError } from "../utils/errors.js";
-import { getProjectBySlugOrThrow } from "./helpers.js";
+import { assertProjectVisibleToCaller, getProjectBySlugOrThrow } from "./helpers.js";
 
 const CheckLocalProvenanceRequestSchema = z.object({
   files: z.array(SourceFileSnapshotSchema).min(1).max(200),
@@ -54,7 +54,7 @@ export async function provenanceCheckRoutes(app: FastifyInstance): Promise<void>
   });
 
   app.post("/api/provenance/check-local", async (request) => {
-    await requireAuth(request);
+    const caller = await requireAuth(request);
     const body = CheckLocalProvenanceRequestSchema.parse(request.body);
     const localFp = fingerprintCodebase(body.files);
 
@@ -63,6 +63,7 @@ export async function provenanceCheckRoutes(app: FastifyInstance): Promise<void>
 
     if (body.parentSlug) {
       const parentProject = await getProjectBySlugOrThrow(body.parentSlug);
+      assertProjectVisibleToCaller(parentProject, caller);
       resolvedParentSlug = parentProject.slug;
       ancestorIds.add(parentProject.id);
 

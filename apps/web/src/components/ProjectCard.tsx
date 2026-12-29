@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Clock, GitFork, Play, Sparkles, TrendingUp, Users } from "lucide-react";
+import { getDictionary } from "@forkplay/shared/i18n";
 import type { ProjectListItem } from "@/lib/api";
 import { cn, formatBps, formatPlaytime, formatUsdc, getLineageBadgeMeta } from "@/lib/utils";
 import { GameCartridge } from "@/components/HardwarePrimitives";
@@ -13,8 +14,9 @@ export function ProjectCard({
   hasSandbox?: boolean;
   locale?: string | null;
 }) {
+  const dict = getDictionary(locale);
   const edge = project.forkEdge ?? project.parentEdge ?? null;
-  const lineageMeta = edge ? getLineageBadgeMeta(edge.badge) : null;
+  const lineageMeta = edge ? getLineageBadgeMeta(edge.badge, locale) : null;
   const sandboxReady = hasSandbox ?? project.hasSandbox ?? false;
 
   return (
@@ -39,16 +41,16 @@ export function ProjectCard({
           {sandboxReady ? (
             <Link
               href={`/projects/${encodeURIComponent(project.slug)}?play=1`}
-              className="inline-flex items-center gap-1 rounded border border-[#df9470] bg-[#fff3ec] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#b83600] hover:bg-[#ffe5d6]"
+              className="inline-flex items-center gap-1 rounded border border-[#df9470] bg-[#fff3ec] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#a33000] hover:bg-[#ffe5d6]"
             >
               <Play className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
-              Play
+              {dict.deck.playNow}
             </Link>
           ) : null}
           {project.buildFromScratch ? (
             <span className="inline-flex items-center gap-1 rounded border border-[#7cb0c4] bg-[#d7edf5] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#094359]">
               <Sparkles className="h-3 w-3" aria-hidden="true" />
-              From Scratch
+              {dict.project.fromScratch}
             </span>
           ) : null}
           {lineageMeta && edge ? (
@@ -59,7 +61,7 @@ export function ProjectCard({
               )}
             >
               <GitFork className="h-3 w-3" aria-hidden="true" />
-              {formatBps(edge.upstreamBps)} upstream
+              {formatBps(edge.upstreamBps)}
             </span>
           ) : null}
           {project.genre ? (
@@ -69,7 +71,7 @@ export function ProjectCard({
           ) : null}
         </div>
 
-        <h3 className="mt-2 truncate text-lg font-bold tracking-tight text-[#181a1d] group-hover:text-[#b83600]">
+        <h3 className="mt-2 truncate text-lg font-bold tracking-tight text-[#181a1d] group-hover:text-[#a33000]">
           <Link href={`/projects/${encodeURIComponent(project.slug)}`}>{project.title}</Link>
         </h3>
         <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#45494f]">
@@ -83,7 +85,7 @@ export function ProjectCard({
           <div>
             <dt className="flex items-center gap-1 font-mono text-[9px] font-bold uppercase text-[#1f422c]">
               <Clock className="h-3 w-3" aria-hidden="true" />
-              Playtime
+              {dict.creator.playtime}
             </dt>
             <dd className="mt-0.5 font-mono font-bold text-[#112418]">
               {formatPlaytime(project.verifiedPlaytimeSeconds, locale)}
@@ -101,7 +103,7 @@ export function ProjectCard({
           <div>
             <dt className="flex items-center gap-1 font-mono text-[9px] font-bold uppercase text-[#1f422c]">
               <Users className="h-3 w-3" aria-hidden="true" />
-              Patrons
+              {dict.creator.patrons}
             </dt>
             <dd className="mt-0.5 font-mono font-bold text-[#112418]">
               {project.activePatronsCount} ({formatUsdc(project.totalRaisedUsdc, 0, locale)})
@@ -113,9 +115,9 @@ export function ProjectCard({
           {project.creator ? (
             <Link
               href={`/creators/${encodeURIComponent(project.creator.githubLogin || project.creator.id)}`}
-              className="min-w-0 truncate py-1 text-[#45494f] hover:text-[#b83600]"
+              className="min-w-0 truncate py-1 text-[#45494f] hover:text-[#a33000]"
             >
-              by <span className="font-semibold text-[#181a1d]">{project.creator.displayName}</span>
+              <span className="font-semibold text-[#181a1d]">{project.creator.displayName}</span>
             </Link>
           ) : (
             <span className="min-w-0 truncate font-mono text-[11px] text-[#45494f]">
@@ -127,13 +129,13 @@ export function ProjectCard({
               href={`/projects/${encodeURIComponent(project.slug)}/forks`}
               className="hw-btn-pill rounded-md px-2.5 py-1.5 font-mono text-[11px] font-bold uppercase"
             >
-              Forks
+              {dict.project.forksAndAgents}
             </Link>
             <Link
               href={`/projects/${encodeURIComponent(project.slug)}`}
               className="hw-btn-dark rounded-md px-2.5 py-1.5 font-mono text-[11px] font-bold uppercase"
             >
-              Open
+              {dict.deck.open}
             </Link>
           </div>
         </div>

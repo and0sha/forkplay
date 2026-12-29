@@ -1868,4 +1868,27 @@ describe("@forkplay/mcp server, client, and CLI", () => {
       }
     });
   });
+
+  describe("R3-SEC-LOW-04 security regression", () => {
+    it("canonicalizes workspaceRoot with realpath in assertSafeUploadFileTarget when parent directory is symlinked", async () => {
+      const r3Base = path.join(tempDir, "r3-low04-base");
+      const realParent = path.join(r3Base, "real-parent");
+      const realWorkspace = path.join(realParent, "workspace");
+      const linkedParent = path.join(r3Base, "linked-parent");
+      await mkdir(realWorkspace, { recursive: true });
+      await symlink(realParent, linkedParent, process.platform === "win32" ? "junction" : "dir");
+
+      const symlinkedWorkspace = path.join(linkedParent, "workspace");
+      const shotPath = path.join(symlinkedWorkspace, "cover.png");
+      await writeFile(shotPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+      const mcp = createForkPlayMcpServer({ apiBaseUrl, workspaceRoot: symlinkedWorkspace });
+      const uploadRes = (await mcp.executeTool("scan_upload_file", {
+        filePath: "cover.png",
+        purpose: "COVER_IMAGE",
+        projectSlug: "coral-drift",
+      })) as { asset: { scanStatus: string } };
+      expect(uploadRes.asset.scanStatus).toBe("CLEAN");
+    });
+  });
 });

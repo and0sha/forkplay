@@ -165,6 +165,13 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
     let effectiveCuratorSplitBps = 0;
 
     if (stakeAmountNum === 0) {
+      if (body.txHash) {
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "txHash is only applicable when stakeAmountUsdc > 0",
+        );
+      }
       if (explicitCuratorSplitBps && body.curatorSplitBps > 0) {
         throw new AppError(
           400,
@@ -260,6 +267,21 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
           "On-chain CurationStaked amount is less than stakeAmountUsdc",
         );
       }
+
+      const liveStake = await readOnChainCurationStake(onChainStakeId as `0x${string}`);
+      if (
+        !liveStake.active ||
+        liveStake.slashed ||
+        liveStake.unbondingEndsAt !== 0n ||
+        liveStake.amount < parseUsdcToBaseUnits(body.stakeAmountUsdc)
+      ) {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          "On-chain curation stake is no longer active, is unbonding/slashed, or has insufficient amount",
+        );
+      }
+
       effectiveStakeUsdc = formatBaseUnitsToUsdc(eventAmount);
     }
 
@@ -275,21 +297,29 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
           payloadJson: verifiedStake.args,
         });
         if (!dedup.inserted) {
-          const [existingEntry] = onChainStakeId
+          const [existingByStake] = onChainStakeId
             ? await tx
                 .select()
                 .from(curationEntries)
                 .where(eq(curationEntries.onChainStakeId, onChainStakeId))
                 .limit(1)
             : [];
-          if (existingEntry) {
+          if (existingByStake) {
             if (
-              existingEntry.listId === list.id &&
-              existingEntry.projectId === project.id &&
-              existingEntry.curatorId === user.id
+              existingByStake.listId === list.id &&
+              existingByStake.projectId === project.id &&
+              existingByStake.curatorId === user.id &&
+              existingByStake.status === "ACTIVE"
             ) {
-              return { duplicate: true as const, entry: existingEntry };
+              return { duplicate: true as const, entry: existingByStake };
             }
+            throw new AppError(
+              409,
+              ApiErrorCode.CONFLICT,
+              `Curation stake ${onChainStakeId} or transaction ${body.txHash} has already been processed`,
+            );
+          }
+          if (!onChainStakeId) {
             throw new AppError(
               409,
               ApiErrorCode.CONFLICT,

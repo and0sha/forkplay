@@ -47,42 +47,22 @@ export interface PlaySandboxModalProps {
 
 const MAX_PENDING_SDK_RPCS = 32;
 
-const SANDBOX_MP_LABELS: Record<
+const SANDBOX_MP_ARIA: Record<
   Locale,
   {
-    room: string;
-    allow: string;
-    deny: string;
-    p2pOn: string;
-    p2pOff: string;
     p2pToggleAria: string;
     consentAria: string;
   }
 > = {
   en: {
-    room: "ROOM",
-    allow: "ALLOW",
-    deny: "DENY",
-    p2pOn: "P2P ON",
-    p2pOff: "P2P OFF",
     p2pToggleAria: "Toggle P2P WebRTC transport (shares IP with peers when enabled)",
     consentAria: "Multiplayer connection confirmation",
   },
   ru: {
-    room: "КОМНАТА",
-    allow: "ПУСТИТЬ",
-    deny: "ОТМЕНА",
-    p2pOn: "P2P ВКЛ",
-    p2pOff: "P2P ВЫКЛ",
     p2pToggleAria: "Включить P2P WebRTC (при включении раскрывает IP пирам)",
     consentAria: "Подтверждение подключения к комнате",
   },
   ja: {
-    room: "ルーム",
-    allow: "許可",
-    deny: "拒否",
-    p2pOn: "P2P オン",
-    p2pOff: "P2P オフ",
     p2pToggleAria: "P2P WebRTC 通信を切り替え（有効時はピアにIPを共有）",
     consentAria: "マルチプレイ接続の確認",
   },
@@ -253,9 +233,10 @@ export function PlaySandboxModal({
   onMultiplayerUpdated,
 }: PlaySandboxModalProps) {
   const t = getDictionary(locale);
-  const mpLabels = SANDBOX_MP_LABELS[locale] ?? SANDBOX_MP_LABELS.en;
+  const mpAria = SANDBOX_MP_ARIA[locale] ?? SANDBOX_MP_ARIA.en;
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const readyFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [reloadNonce, setReloadNonce] = useState(0);
   const [gameReady, setGameReady] = useState(false);
@@ -1303,10 +1284,33 @@ export function PlaySandboxModal({
     });
   }
 
+  function scheduleReadyFallback() {
+    if (readyFallbackTimerRef.current) {
+      clearTimeout(readyFallbackTimerRef.current);
+    }
+    readyFallbackTimerRef.current = setTimeout(() => {
+      setGameReady(true);
+    }, 1200);
+  }
+
+  useEffect(() => {
+    if (!open && readyFallbackTimerRef.current) {
+      clearTimeout(readyFallbackTimerRef.current);
+      readyFallbackTimerRef.current = null;
+    }
+    return () => {
+      if (readyFallbackTimerRef.current) {
+        clearTimeout(readyFallbackTimerRef.current);
+        readyFallbackTimerRef.current = null;
+      }
+    };
+  }, [open]);
+
   function handleIframeLoad() {
     if (!open) return;
     if (!iframeBootedRef.current) {
       iframeBootedRef.current = true;
+      scheduleReadyFallback();
       return;
     }
     iframeEpochRef.current += 1;
@@ -1316,6 +1320,7 @@ export function PlaySandboxModal({
     setGameReady(false);
     setSdkNotice(null);
     void teardownMultiplayerSession(true);
+    scheduleReadyFallback();
   }
 
   function handleFullscreen() {
@@ -1328,6 +1333,10 @@ export function PlaySandboxModal({
 
   function handleReload() {
     playKeyClick();
+    if (readyFallbackTimerRef.current) {
+      clearTimeout(readyFallbackTimerRef.current);
+      readyFallbackTimerRef.current = null;
+    }
     iframeBootedRef.current = false;
     iframeEpochRef.current += 1;
     hostInitiatedRoomsRef.current.clear();
@@ -1344,6 +1353,7 @@ export function PlaySandboxModal({
     open && healthResolved
       ? `${resolvedLaunchUrl}${resolvedLaunchUrl.includes("?") ? "&" : "?"}v=${reloadNonce}`
       : "about:blank";
+  const transportLabel = useP2pWebRtc ? t.sdk.p2pNotice : t.sdk.relayNotice;
 
   useEffect(() => {
     iframeBootedRef.current = false;
@@ -1354,7 +1364,7 @@ export function PlaySandboxModal({
       open={open}
       onClose={onClose}
       title={`${t.deck.playNow} // ${projectTitle}`}
-      subtitle={`CSP Opaque Sandbox · ${runtimeType} · SDK v2.0`}
+      subtitle={`${runtimeType} · ${transportLabel}`}
       maxWidthClass="max-w-5xl"
     >
       <div className="space-y-3">
@@ -1371,7 +1381,7 @@ export function PlaySandboxModal({
                 )}
                 aria-hidden="true"
               />
-              <span>{gameReady ? "LIVE TELEMETRY" : "BOOTING"}</span>
+              <span>{gameReady ? "LIVE" : "BOOTING"}</span>
               <span className="tabular-nums opacity-80">{formatMmSs(elapsedSeconds)}</span>
               {verifiedSeconds > 0 ? (
                 <span className="rounded bg-[#112418]/10 px-1.5 py-0.5 text-[10px]">
@@ -1382,14 +1392,14 @@ export function PlaySandboxModal({
 
             <span className="inline-flex items-center gap-1 rounded-md border border-[#bdbdb4] bg-[#f4f4f0] px-2 py-1 font-mono text-[10px] font-bold uppercase text-[#3a3e44]">
               <ShieldCheck className="h-3 w-3 text-[#0b6b49]" aria-hidden="true" />
-              {runtimeType}
+              {transportLabel}
             </span>
 
             {activeRoomBanner ? (
               <span className="inline-flex items-center gap-1.5 rounded-md border border-[#78a68a] bg-[#d4e8da] px-2 py-1 font-mono text-[10px] font-bold uppercase text-[#114429]">
                 <Radio className="h-3 w-3" aria-hidden="true" />
                 {activeRoomBanner.roomCode} · {activeRoomBanner.peerCount}P ·{" "}
-                {activeRoomBanner.mode}
+                {activeRoomBanner.mode === "WS_RELAY" ? t.sdk.relayNotice : t.sdk.p2pNotice}
               </span>
             ) : null}
 
@@ -1401,17 +1411,17 @@ export function PlaySandboxModal({
             ) : null}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               role="switch"
               aria-checked={useP2pWebRtc}
-              aria-label={mpLabels.p2pToggleAria}
+              aria-label={mpAria.p2pToggleAria}
               onClick={handleToggleP2pWebRtc}
               className={cn(
                 "inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[10px] font-bold uppercase transition",
                 useP2pWebRtc
-                  ? "border-[#c93b00] bg-[#fff3ec] text-[#b83600]"
+                  ? "border-[#c93b00] bg-[#fff3ec] text-[#a33000]"
                   : "border-[#bdbdb4] bg-[#f4f4f0] text-[#3a3e44]",
               )}
             >
@@ -1422,7 +1432,7 @@ export function PlaySandboxModal({
                 )}
                 aria-hidden="true"
               />
-              <span>{useP2pWebRtc ? mpLabels.p2pOn : mpLabels.p2pOff}</span>
+              <span>{useP2pWebRtc ? t.sdk.p2pOn : t.sdk.p2pOff}</span>
             </button>
             <button
               type="button"
@@ -1447,19 +1457,24 @@ export function PlaySandboxModal({
           <div
             role="region"
             aria-live="polite"
-            aria-label={mpLabels.consentAria}
+            aria-label={mpAria.consentAria}
             className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-[#c93b00] bg-[#fff3ec] px-3 py-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.8)]"
           >
             <div className="flex flex-wrap items-center gap-2 font-mono text-xs font-bold text-[#181a1d]">
               <Radio className="h-3.5 w-3.5 text-[#c93b00]" aria-hidden="true" />
+              <span className="rounded bg-[#c93b00] px-1.5 py-0.5 text-[10px] uppercase text-white">
+                {pendingConsent.action === "create" ? t.sdk.host : t.sdk.join}
+              </span>
               <span>
-                {mpLabels.room}: {pendingConsent.roomCode}
+                {t.sdk.room}: {pendingConsent.roomCode}
               </span>
               {pendingConsent.action === "join" && pendingConsent.roomName ? (
                 <span className="font-normal text-[#45494f]">({pendingConsent.roomName})</span>
               ) : null}
               <span className="rounded bg-[#25282c] px-1.5 py-0.5 text-[10px] text-[#ffd400]">
-                {useP2pWebRtc ? pendingConsent.mode : "WS_RELAY"}
+                {useP2pWebRtc && pendingConsent.mode !== "WS_RELAY"
+                  ? t.sdk.p2pNotice
+                  : t.sdk.relayNotice}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -1471,7 +1486,7 @@ export function PlaySandboxModal({
                 }}
                 className="hw-btn-orange min-h-8 rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase"
               >
-                {mpLabels.allow}
+                {t.sdk.allow}
               </button>
               <button
                 type="button"
@@ -1481,7 +1496,7 @@ export function PlaySandboxModal({
                 }}
                 className="hw-btn-pill min-h-8 rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase text-[#841426]"
               >
-                {mpLabels.deny}
+                {t.sdk.deny}
               </button>
             </div>
           </div>
@@ -1490,7 +1505,7 @@ export function PlaySandboxModal({
         {/* Sandboxed Game Viewport (strictly omits allow-same-origin) */}
         <div
           ref={containerRef}
-          className="relative aspect-video w-full overflow-hidden rounded-xl border-2 border-[#25282c] bg-[#101316] shadow-[inset_0_2px_10px_rgba(0,0,0,0.8)]"
+          className="relative aspect-video max-h-[58dvh] w-full overflow-hidden rounded-xl border-2 border-[#25282c] bg-[#101316] shadow-[inset_0_2px_10px_rgba(0,0,0,0.8)]"
         >
           {open ? (
             <iframe
@@ -1506,11 +1521,11 @@ export function PlaySandboxModal({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-wider text-[#4e5258]">
-          <span className="inline-flex items-center gap-1.5">
-            <Zap className="h-3 w-3 text-[#c93b00]" aria-hidden="true" />
-            {t.project.playtimeSdk}: 30s Auto-Heartbeat
+          <span className="inline-flex min-w-0 items-center gap-1.5 break-words">
+            <Zap className="h-3 w-3 shrink-0 text-[#c93b00]" aria-hidden="true" />
+            {t.project.playtimeSdk}
           </span>
-          <span>Opaque Null-Origin Isolation · Host WebRTC/WS Bridge</span>
+          <span className="min-w-0 break-words">{transportLabel}</span>
         </div>
       </div>
     </DialogModal>

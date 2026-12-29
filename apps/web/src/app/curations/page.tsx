@@ -33,8 +33,8 @@ export default function CurationsPage() {
   const { writeContractAsync } = useWriteContract();
 
   useEffect(() => {
-    document.title = "Curations — ForkPlay";
-  }, []);
+    document.title = `${dict.curations.title} — ForkPlay`;
+  }, [dict.curations.title]);
 
   const [lists, setLists] = useState<CurationListItem[]>([]);
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
@@ -282,7 +282,7 @@ export default function CurationsPage() {
       <div className="hw-plate flex flex-wrap items-center justify-between gap-4 p-5">
         <div>
           <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
-            <Sparkles className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
+            <Sparkles className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
             <span>{dict.curations.title}</span>
           </h1>
           <p className="mt-1 text-sm text-[#45494f]">
@@ -328,8 +328,8 @@ export default function CurationsPage() {
       {/* Vouch Project Bar */}
       <section className="hw-plate p-5">
         <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-          <Award className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-          Vouch for a Project
+          <Award className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+          {dict.curations.vouch}
         </h2>
         {!user ? (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-3 text-xs text-[#45494f]">
@@ -437,7 +437,7 @@ export default function CurationsPage() {
                 ) : (
                   <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {list.entries.map((entry) => {
-                      const statusMeta = getCurationStatusMeta(entry.status);
+                      const statusMeta = getCurationStatusMeta(entry.status, locale);
                       const unbondingReady =
                         entry.status === "UNBONDING" &&
                         (!entry.unbondingEndsAt ||
@@ -454,7 +454,7 @@ export default function CurationsPage() {
                                 {formatUsdc(entry.stakeAmountUsdc, 2, locale)}{" "}
                                 {dict.curations.staked}
                               </span>
-                              <span className="font-mono font-bold text-[#b83600]">
+                              <span className="font-mono font-bold text-[#a33000]">
                                 {formatBps(entry.curatorSplitBps)} {dict.curations.referral}
                               </span>
                             </div>
@@ -462,7 +462,7 @@ export default function CurationsPage() {
                               {entry.project ? (
                                 <Link
                                   href={`/projects/${encodeURIComponent(entry.project.slug)}`}
-                                  className="hover:text-[#b83600]"
+                                  className="hover:text-[#a33000]"
                                 >
                                   {entry.project.title}
                                 </Link>
@@ -499,14 +499,12 @@ export default function CurationsPage() {
                                       entry.onChainStakeId,
                                     )
                                   }
-                                  className="inline-flex items-center gap-1 font-mono font-bold text-[#b81d35] hover:underline"
+                                  className="inline-flex min-h-7 items-center gap-1 font-mono font-bold text-[#b81d35] hover:underline"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                                   {unstakeBusyId === entry.id
-                                    ? "Requesting…"
-                                    : Number.parseFloat(entry.stakeAmountUsdc) > 0
-                                      ? "Request Unstake (7d)"
-                                      : "Unstake"}
+                                    ? dict.common.loading
+                                    : dict.curations.unstake}
                                 </button>
                               ) : null}
 
@@ -522,9 +520,11 @@ export default function CurationsPage() {
                                       entry.onChainStakeId,
                                     )
                                   }
-                                  className="hw-btn-orange inline-flex items-center gap-1 rounded px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
+                                  className="hw-btn-orange inline-flex min-h-8 items-center gap-1 rounded px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
                                 >
-                                  {unstakeBusyId === entry.id ? "Unstaking…" : "Unstake"}
+                                  {unstakeBusyId === entry.id
+                                    ? dict.common.loading
+                                    : dict.curations.unstake}
                                 </button>
                               ) : null}
                             </div>
@@ -534,9 +534,7 @@ export default function CurationsPage() {
                             !unbondingReady ? (
                               <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#5c3d00]">
                                 <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>
-                                  Unlocks in {formatCountdown(entry.unbondingEndsAt, nowMs)}
-                                </span>
+                                <span>{formatCountdown(entry.unbondingEndsAt, nowMs, locale)}</span>
                               </div>
                             ) : null}
                           </div>
@@ -646,13 +644,13 @@ export default function CurationsPage() {
               ))}
             </select>
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label
                 htmlFor="stake-amt"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Stake Amount (USDC, min 5)
+                {dict.wallet.amount} (USDC, min 5)
               </label>
               <input
                 id="stake-amt"
@@ -670,7 +668,7 @@ export default function CurationsPage() {
                 htmlFor="stake-pct"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Referral Fee % (1–2%)
+                {dict.curations.referral} % (1–2%)
               </label>
               <input
                 id="stake-pct"
@@ -689,7 +687,7 @@ export default function CurationsPage() {
               htmlFor="stake-note"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Curator Review Note
+              {dict.wallet.note}
             </label>
             <textarea
               id="stake-note"
@@ -705,7 +703,7 @@ export default function CurationsPage() {
             disabled={stakeBusy}
             className="hw-btn-orange min-h-10 w-full rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
           >
-            {stakeBusy ? "Staking…" : `Stake ${formatUsdc(entryStakeUsdc)} & Add Pick`}
+            {stakeBusy ? dict.common.loading : dict.curations.stakeAddPick}
           </button>
         </form>
       </DialogModal>

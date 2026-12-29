@@ -1,8 +1,23 @@
 "use client";
 
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type CSSProperties, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { playKeyClick } from "@/lib/sfx";
+import { useT } from "@/components/I18nProvider";
+
+const MAX_WIDTH_MAP: Record<string, string> = {
+  "max-w-xs": "20rem",
+  "max-w-sm": "24rem",
+  "max-w-md": "28rem",
+  "max-w-lg": "32rem",
+  "max-w-xl": "36rem",
+  "max-w-2xl": "42rem",
+  "max-w-3xl": "48rem",
+  "max-w-4xl": "56rem",
+  "max-w-5xl": "64rem",
+  "max-w-6xl": "72rem",
+  "max-w-7xl": "80rem",
+};
 
 interface DialogModalProps {
   open: boolean;
@@ -21,10 +36,12 @@ export function DialogModal({
   children,
   maxWidthClass = "max-w-xl",
 }: DialogModalProps) {
+  const { dict } = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const pressedOutsideRef = useRef(false);
   const openRef = useRef(open);
+  const resolvedMaxW = MAX_WIDTH_MAP[maxWidthClass] ?? "36rem";
 
   useEffect(() => {
     openRef.current = open;
@@ -69,7 +86,8 @@ export function DialogModal({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      className={`fp-dialog ${maxWidthClass}`}
+      className="fp-dialog"
+      style={{ "--dialog-max-w": resolvedMaxW } as CSSProperties}
       {...({ closedby: "any" } as Record<string, string>)}
       onPointerDown={(e) => {
         const dialog = dialogRef.current;
@@ -85,14 +103,17 @@ export function DialogModal({
         pressedOutsideRef.current = false;
       }}
     >
-      <div className="flex items-start justify-between gap-4 border-b border-[#c4c4bb] bg-[#e5e5de] px-5 py-4">
-        <div>
+      <div className="flex shrink-0 items-start justify-between gap-4 border-b border-[#c4c4bb] bg-[#e5e5de] px-5 py-4">
+        <div className="min-w-0">
           <h2
             id={titleId}
             className="flex items-center gap-2 text-lg font-bold tracking-tight text-[#181a1d]"
           >
-            <span className="inline-block h-2 w-2 rounded-full bg-[#c93b00]" aria-hidden="true" />
-            <span>{title}</span>
+            <span
+              className="inline-block h-2 w-2 shrink-0 rounded-full bg-[#c93b00]"
+              aria-hidden="true"
+            />
+            <span className="truncate">{title}</span>
           </h2>
           {subtitle ? <p className="mt-1 text-xs text-[#45494f]">{subtitle}</p> : null}
         </div>
@@ -102,13 +123,13 @@ export function DialogModal({
             playKeyClick();
             dialogRef.current?.close();
           }}
-          aria-label="Close dialog"
-          className="hw-btn-pill inline-flex min-h-9 min-w-9 items-center justify-center rounded-lg text-[#181a1d]"
+          aria-label={dict.common.close}
+          className="hw-btn-pill inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-lg text-[#181a1d]"
         >
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
-      <div className="max-h-[75dvh] overflow-y-auto p-5">{children}</div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-5">{children}</div>
     </dialog>
   );
 }

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { Award, CheckCircle2, PlusCircle, ShieldCheck } from "lucide-react";
+import { Award, Check, CheckCircle2, Copy, PlusCircle, RefreshCw, ShieldCheck } from "lucide-react";
 import { useAccount, usePublicClient, useWriteContract } from "wagmi";
 import {
   ForkPlayManifestSchema,
@@ -29,8 +29,8 @@ export default function PublishProjectPage() {
   const { writeContractAsync } = useWriteContract();
 
   useEffect(() => {
-    document.title = "Publish Game — ForkPlay";
-  }, []);
+    document.title = `${dict.publish.title} — ForkPlay`;
+  }, [dict.publish.title]);
 
   const [step, setStep] = useState<1 | 2>(1);
   const [slug, setSlug] = useState("");
@@ -56,10 +56,16 @@ export default function PublishProjectPage() {
   const [bondAmount, setBondAmount] = useState("10");
   const [uploadedCover, setUploadedCover] = useState<UploadedAssetSummary | null>(null);
   const [uploadedBuild, setUploadedBuild] = useState<UploadedAssetSummary | null>(null);
+  const [savedPayoutAddress, setSavedPayoutAddress] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [stepProgress, setStepProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [pendingCoverRetry, setPendingCoverRetry] = useState<UploadedAssetSummary | null>(null);
+  const [pendingBuildRetry, setPendingBuildRetry] = useState<UploadedAssetSummary | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [createdSlug, setCreatedSlug] = useState<string | null>(null);
+  const [copiedVouch, setCopiedVouch] = useState(false);
 
   const inferredAgentDefaults = inferAgentContextDefaults(engine, language);
 
@@ -69,10 +75,80 @@ export default function PublishProjectPage() {
     }
   }, [user?.githubLogin, githubOwner]);
 
+  useEffect(() => {
+    if (!user?.id) {
+      setSavedPayoutAddress(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getCreator(user.id)
+      .then((res) => {
+        if (!cancelled) {
+          setSavedPayoutAddress(res.profile?.payoutAddress ?? null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSavedPayoutAddress(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
+
+  async function attachInitialAssets(
+    targetSlug: string,
+    targetTitle: string,
+    coverAsset: UploadedAssetSummary | null,
+    buildAsset: UploadedAssetSummary | null,
+  ) {
+    const failures: string[] = [];
+    let failedCover: UploadedAssetSummary | null = null;
+    let failedBuild: UploadedAssetSummary | null = null;
+
+    if (coverAsset) {
+      try {
+        await api.addMedia(targetSlug, {
+          kind: "COVER",
+          url: coverAsset.publicUrl,
+          storageKey: coverAsset.storageKey,
+          mimeType: coverAsset.mimeType,
+          caption: `${targetTitle} Cover`,
+          sortOrder: 0,
+        });
+      } catch (err) {
+        failedCover = coverAsset;
+        failures.push(err instanceof Error ? err.message : "Failed to attach cover");
+      }
+    }
+
+    if (buildAsset) {
+      try {
+        await api.createRelease(targetSlug, {
+          versionTag: "v0.1.0",
+          title: `${targetTitle} Initial Build`,
+          kind: "BUILD_BINARY",
+          uploadedAssetId: buildAsset.id,
+          isGated: false,
+          unlockConditionType: "NONE",
+        });
+      } catch (err) {
+        failedBuild = buildAsset;
+        failures.push(err instanceof Error ? err.message : "Failed to attach initial build");
+      }
+    }
+
+    setPendingCoverRetry(failedCover);
+    setPendingBuildRetry(failedBuild);
+    setAttachmentError(failures.length > 0 ? failures.join(" · ") : null);
+  }
+
   async function handleCreateDraft(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
+    setStepProgress(null);
     setError(null);
+    setAttachmentError(null);
     setFeedback(null);
 
     try {
@@ -111,37 +187,7 @@ export default function PublishProjectPage() {
         },
       });
 
-      let txHash: `0x${string}` | undefined;
-      if (walletAddress && publicClient) {
-        if (chainId && chainId !== contracts.chainId) {
-          throw new Error(
-            `Wallet is on chain ${chainId}; switch to chain ${contracts.chainId} first.`,
-          );
-        }
-        const sig = await api.createProjectRegistrationSig({
-          slug: cleanSlug,
-          payoutAddress: walletAddress,
-          upstreamBps: 0,
-          minUpstreamBps,
-        });
-        txHash = await writeContractAsync({
-          address: contracts.revenueSplitDag,
-          abi: revenueSplitDagAbi,
-          functionName: "registerProjectWithSig",
-          args: [
-            sig.projectId,
-            sig.payout,
-            sig.parentId,
-            sig.upstreamBps,
-            sig.minUpstreamBps,
-            BigInt(sig.deadline),
-            BigInt(sig.nonce),
-            sig.signature,
-          ],
-        });
-        await publicClient.waitForTransactionReceipt({ hash: txHash });
-      }
-
+      // Validate and create DB draft first so invalid fields or duplicate slugs never burn gas
       const res = await api.createProject({
         slug: cleanSlug,
         title: title.trim(),
@@ -156,39 +202,14 @@ export default function PublishProjectPage() {
         timeDelayedEnabled,
         defaultMinUpstreamBps: minUpstreamBps,
         forkplayJson: manifest,
-        ...(txHash ? { txHash } : {}),
       });
 
-      if (uploadedCover) {
-        await api
-          .addMedia(cleanSlug, {
-            kind: "COVER",
-            url: uploadedCover.publicUrl,
-            storageKey: uploadedCover.storageKey,
-            mimeType: uploadedCover.mimeType,
-            caption: `${title.trim()} Cover`,
-            sortOrder: 0,
-          })
-          .catch(() => undefined);
-      }
-
-      if (uploadedBuild) {
-        await api
-          .createRelease(cleanSlug, {
-            versionTag: "v0.1.0",
-            title: `${title.trim()} Initial Build`,
-            kind: "BUILD_BINARY",
-            uploadedAssetId: uploadedBuild.id,
-            isGated: false,
-            unlockConditionType: "NONE",
-          })
-          .catch(() => undefined);
-      }
+      await attachInitialAssets(cleanSlug, title.trim(), uploadedCover, uploadedBuild);
 
       setCreatedSlug(res.project.slug);
       setStep(2);
       setFeedback(
-        `Project "${res.project.title}" created in ${res.project.discoveryStatus} status. Post a Listing Bond or receive a Vouch to go PUBLIC.`,
+        `Draft "${res.project.title}" saved (${res.project.discoveryStatus}). Post a refundable Listing Bond or share a Vouch Link to list publicly.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create project");
@@ -197,9 +218,26 @@ export default function PublishProjectPage() {
     }
   }
 
+  async function handleRetryAttachments() {
+    if (!createdSlug) return;
+    setBusy(true);
+    setAttachmentError(null);
+    try {
+      await attachInitialAssets(
+        createdSlug,
+        title.trim() || createdSlug,
+        pendingCoverRetry,
+        pendingBuildRetry,
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handlePostBondAndPublish() {
     if (!createdSlug) return;
     setBusy(true);
+    setStepProgress(null);
     setError(null);
     setFeedback(null);
 
@@ -207,6 +245,11 @@ export default function PublishProjectPage() {
       if (!walletAddress || !publicClient) {
         throw new Error(
           "Connect your Web3 wallet in Account settings to post the refundable USDC listing bond.",
+        );
+      }
+      if (chainId && chainId !== contracts.chainId) {
+        throw new Error(
+          `Wallet is on chain ${chainId}; switch to chain ${contracts.chainId} first.`,
         );
       }
 
@@ -232,13 +275,14 @@ export default function PublishProjectPage() {
       const isRegistered = node[6];
 
       if (!isRegistered) {
+        setStepProgress("1/3 Register");
         const parsedPct = Number.parseFloat(minUpstreamPct);
         const minUpstreamBps = Math.max(
           0,
           Math.min(5000, Math.round((Number.isFinite(parsedPct) ? parsedPct : 10) * 100)),
         );
         const sig = await api.createSlugRegistrationSig(createdSlug, {
-          payoutAddress: walletAddress,
+          ...(!savedPayoutAddress && walletAddress ? { payoutAddress: walletAddress } : {}),
           upstreamBps: 0,
           minUpstreamBps,
         });
@@ -269,6 +313,7 @@ export default function PublishProjectPage() {
       })) as bigint;
 
       if (allowance < amountUnits) {
+        setStepProgress("2/3 Approve");
         const approveHash = await writeContractAsync({
           address: contracts.mockUsdc,
           abi: mockUsdcAbi,
@@ -278,6 +323,7 @@ export default function PublishProjectPage() {
         await publicClient.waitForTransactionReceipt({ hash: approveHash });
       }
 
+      setStepProgress("3/3 Bond");
       const usePostFor =
         registeredPayout && registeredPayout.toLowerCase() !== walletAddress.toLowerCase();
 
@@ -308,15 +354,16 @@ export default function PublishProjectPage() {
       setError(err instanceof Error ? err.message : "Bond/publish failed");
     } finally {
       setBusy(false);
+      setStepProgress(null);
     }
   }
 
-  async function handleVouchAndPublish() {
-    if (!createdSlug) return;
+  async function handleModeratorVouchAndPublish() {
+    if (!createdSlug || !user?.isModerator) return;
     setBusy(true);
     setError(null);
     try {
-      await api.vouchProject(createdSlug, "Vouched by verified creator/curator");
+      await api.vouchProject(createdSlug, "Moderator vouch");
       await api.publishProject(createdSlug);
       setFeedback("Project vouched and published to PUBLIC Discovery!");
       router.push(`/projects/${encodeURIComponent(createdSlug)}`);
@@ -327,11 +374,30 @@ export default function PublishProjectPage() {
     }
   }
 
+  const vouchRelativePath = createdSlug
+    ? `/projects/${encodeURIComponent(createdSlug)}?action=vouch`
+    : "";
+
+  async function handleCopyVouchLink() {
+    if (!vouchRelativePath) return;
+    const url =
+      typeof window !== "undefined"
+        ? `${window.location.origin}${vouchRelativePath}`
+        : vouchRelativePath;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedVouch(true);
+      setTimeout(() => setCopiedVouch(false), 2000);
+    } catch {
+      setError("Clipboard copy failed; select and copy the vouch link manually.");
+    }
+  }
+
   return (
     <div className="mx-auto max-w-3xl space-y-6">
       <div className="hw-plate p-5">
         <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
-          <PlusCircle className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
+          <PlusCircle className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
           <span>{dict.publish.title}</span>
         </h1>
         <p className="mt-1 text-sm text-[#45494f]">
@@ -376,7 +442,7 @@ export default function PublishProjectPage() {
           aria-current={step === 1 ? "step" : undefined}
           className={`rounded-full border px-3.5 py-1.5 ${
             step === 1
-              ? "border-[#b83600] bg-[#fff3ec] text-[#8c2b00]"
+              ? "border-[#a33000] bg-[#fff3ec] text-[#8c2b00]"
               : "border-[#bdbdb4] bg-[#ecece6] text-[#45494f]"
           }`}
         >
@@ -386,7 +452,7 @@ export default function PublishProjectPage() {
           aria-current={step === 2 ? "step" : undefined}
           className={`rounded-full border px-3.5 py-1.5 ${
             step === 2
-              ? "border-[#b83600] bg-[#fff3ec] text-[#8c2b00]"
+              ? "border-[#a33000] bg-[#fff3ec] text-[#8c2b00]"
               : "border-[#bdbdb4] bg-[#ecece6] text-[#45494f]"
           }`}
         >
@@ -706,7 +772,7 @@ export default function PublishProjectPage() {
               disabled={busy || !user}
               className="hw-btn-orange min-h-11 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
             >
-              {busy ? "Creating Project…" : `${dict.common.createProjectContinue} →`}
+              {busy ? dict.common.loading : dict.common.continue}
             </button>
           </div>
         </form>
@@ -716,15 +782,33 @@ export default function PublishProjectPage() {
             <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
             <h2 className="text-lg font-bold text-[#181a1d]">
               Unlock Public Discovery for{" "}
-              <span className="font-mono text-[#b83600]">{createdSlug}</span>
+              <span className="font-mono text-[#a33000]">{createdSlug}</span>
             </h2>
           </div>
+
+          {attachmentError ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c9a32a] bg-[#fff1b8] p-3.5 text-xs font-medium text-[#5c3d00]"
+            >
+              <span>Attachment upload incomplete: {attachmentError}</span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleRetryAttachments()}
+                className="hw-btn-pill inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Retry
+              </button>
+            </div>
+          ) : null}
 
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-3 rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-4">
               <h3 className="flex items-center gap-2 font-mono text-xs font-bold uppercase text-[#181a1d]">
                 <ShieldCheck className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
-                Option A: Post Refundable USDC Bond
+                Option A: {dict.publish.postBond}
               </h3>
               <p className="text-xs text-[#45494f]">
                 Anti-spam listing bond (min 10 USDC), self-releasable after 30 days of clean
@@ -750,37 +834,57 @@ export default function PublishProjectPage() {
                 disabled={busy}
                 className="hw-btn-orange min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
               >
-                {busy ? dict.common.loading : dict.publish.postBond}
+                {busy ? stepProgress || dict.common.loading : dict.publish.postBond}
               </button>
             </div>
 
             <div className="flex flex-col justify-between space-y-3 rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-4">
               <div>
                 <h3 className="flex items-center gap-2 font-mono text-xs font-bold uppercase text-[#181a1d]">
-                  <Award className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                  Option B: Verified Creator / Curator Vouch
+                  <Award className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+                  Option B: {dict.publish.vouchLink}
                 </h3>
                 <p className="mt-1 text-xs text-[#45494f]">
-                  Another verified creator, verified curator, or moderator can vouch for{" "}
-                  <code className="font-bold text-[#181a1d]">{createdSlug}</code> to unlock
-                  discovery without posting a bond.
+                  {user?.isModerator
+                    ? `As a moderator, you can vouch and publish ${createdSlug} immediately.`
+                    : `Creators cannot vouch for their own game. Share this vouch link with another verified creator, curator, or moderator to publish ${createdSlug} without a bond.`}
                 </p>
               </div>
               <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => void handleVouchAndPublish()}
-                  disabled={busy}
-                  className="hw-btn-dark min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
-                >
-                  Vouch &amp; Publish Now
-                </button>
+                {user?.isModerator ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleModeratorVouchAndPublish()}
+                    disabled={busy}
+                    className="hw-btn-dark min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
+                  >
+                    {dict.publish.vouchPublish}
+                  </button>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="rounded-lg border border-[#c4c4bb] bg-[#ecece5] px-2.5 py-2 font-mono text-[11px] break-all text-[#2d3138]">
+                      {vouchRelativePath}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyVouchLink()}
+                      className="hw-btn-dark inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg px-4 font-mono text-xs font-bold uppercase"
+                    >
+                      {copiedVouch ? (
+                        <Check className="h-3.5 w-3.5 text-[#78a68a]" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
+                      )}
+                      {copiedVouch ? dict.common.copied : dict.publish.copyVouchLink}
+                    </button>
+                  </div>
+                )}
                 {createdSlug ? (
                   <Link
                     href={`/projects/${encodeURIComponent(createdSlug)}`}
-                    className="block text-center font-mono text-xs font-semibold text-[#45494f] hover:text-[#b83600]"
+                    className="block text-center font-mono text-xs font-semibold text-[#45494f] hover:text-[#a33000]"
                   >
-                    Skip &amp; open draft Project Hub →
+                    {dict.checkout.returnProject} →
                   </Link>
                 ) : null}
               </div>

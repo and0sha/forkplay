@@ -3,6 +3,7 @@ import {
   ApiSessionClient,
   expect,
   fundEphemeralWallet,
+  postListingBondOnChain,
   registerProjectOnChain,
   test,
   uniqueSuffix,
@@ -51,6 +52,26 @@ test.describe("Scenario 4: Fork Registration, Monotonic minUpstreamBps & Creator
       }),
     });
     expect(parentCreateRes.status).toBeLessThan(300);
+
+    // Bond and publish parent project so non-creator forkCreator can query sigs & fork (R3-SEC-LOW-02 / R3-SEC-LOW-08)
+    const parentBondTx = await postListingBondOnChain({
+      creatorPrivateKey: parentWallet.privateKey,
+      slug: parentSlug,
+      amountUsdc: "10",
+    });
+    const parentBondConfirm = await parentCreator.request(
+      `/api/projects/${parentSlug}/bond-confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify({ txHash: parentBondTx }),
+      },
+    );
+    expect(parentBondConfirm.ok).toBe(true);
+    const parentPubRes = await parentCreator.request(`/api/projects/${parentSlug}/publish`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    expect(parentPubRes.ok).toBe(true);
 
     // 2. Attempt to register fork with upstreamBps = 500 (< 2000 minUpstreamBps) -> rejected
     const invalidForkManifest: ForkPlayManifestInput = {

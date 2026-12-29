@@ -48,7 +48,12 @@ export default function BountiesPage() {
   const [initialAmount, setInitialAmount] = useState("50");
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [failedFundingBountyId, setFailedFundingBountyId] = useState<string | null>(null);
   const projectInitRef = useRef(false);
+
+  useEffect(() => {
+    document.title = `${dict.bounties.title} — ForkPlay`;
+  }, [dict.bounties.title]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -91,7 +96,9 @@ export default function BountiesPage() {
     e.preventDefault();
     setCreateBusy(true);
     setCreateError(null);
+    setFailedFundingBountyId(null);
 
+    let createdBountyId: string | null = null;
     try {
       const parsedIssueNum = Number.parseInt(issueNumber, 10);
       if (!Number.isFinite(parsedIssueNum) || parsedIssueNum <= 0) {
@@ -111,6 +118,7 @@ export default function BountiesPage() {
         description: bountyDesc.trim(),
         deadline: deadlineIso,
       });
+      createdBountyId = created.bounty.id;
 
       // Step 2: If initial amount > 0 and wallet connected, create + fund on-chain with createBountyWithSig
       if (amountNum > 0 && walletAddress && publicClient) {
@@ -165,6 +173,9 @@ export default function BountiesPage() {
       setBountyDesc("");
       await loadData();
     } catch (err) {
+      if (createdBountyId) {
+        setFailedFundingBountyId(createdBountyId);
+      }
       setCreateError(err instanceof Error ? err.message : "Failed to create bounty");
     } finally {
       setCreateBusy(false);
@@ -176,7 +187,7 @@ export default function BountiesPage() {
       <div className="hw-plate flex flex-wrap items-center justify-between gap-4 p-5">
         <div>
           <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
-            <Trophy className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
+            <Trophy className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
             <span>{dict.bounties.title}</span>
           </h1>
           <p className="mt-1 text-sm text-[#45494f]">
@@ -210,11 +221,11 @@ export default function BountiesPage() {
               data-active={statusFilter === st ? "true" : undefined}
               onClick={() => setStatusFilter(st)}
               className={cn(
-                "hw-btn-pill rounded-full px-3.5 py-1.5 font-mono text-[11px] font-bold uppercase",
-                statusFilter === st && "border-[#b83600] text-[#b83600]",
+                "hw-btn-pill min-h-8 rounded-full px-3.5 py-1.5 font-mono text-[11px] font-bold uppercase",
+                statusFilter === st && "border-[#a33000] text-[#a33000]",
               )}
             >
-              {st ? st.replaceAll("_", " ") : dict.bounties.allBounties}
+              {st ? getBountyStatusMeta(st, locale).label : dict.bounties.allBounties}
             </button>
           ),
         )}
@@ -242,7 +253,7 @@ export default function BountiesPage() {
       ) : (
         <div className="grid gap-4 md:grid-cols-2">
           {bounties.map((bounty) => {
-            const st = getBountyStatusMeta(bounty.status);
+            const st = getBountyStatusMeta(bounty.status, locale);
             return (
               <article
                 key={bounty.id}
@@ -266,7 +277,7 @@ export default function BountiesPage() {
                   <h2 className="mt-3 text-lg font-bold text-[#181a1d]">
                     <Link
                       href={`/bounties/${encodeURIComponent(bounty.id)}`}
-                      className="hover:text-[#b83600]"
+                      className="hover:text-[#a33000]"
                     >
                       {bounty.title}
                     </Link>
@@ -280,7 +291,7 @@ export default function BountiesPage() {
                       {bounty.githubIssueOwner}/{bounty.githubIssueRepo}#{bounty.githubIssueNumber}
                     </div>
                     <div className="flex items-center gap-1 text-[11px]">
-                      <CalendarClock className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                      <CalendarClock className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
                       <span>
                         {dict.bounties.deadline}: {formatRelativeDate(bounty.deadline, locale)}
                       </span>
@@ -288,7 +299,7 @@ export default function BountiesPage() {
                   </div>
                   <Link
                     href={`/bounties/${encodeURIComponent(bounty.id)}`}
-                    className="hw-btn-dark inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-[11px] font-bold uppercase"
+                    className="hw-btn-dark inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-[11px] font-bold uppercase"
                   >
                     <GitPullRequest className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
                     {dict.common.open}
@@ -303,16 +314,43 @@ export default function BountiesPage() {
       <DialogModal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
-        title="New Bounty"
+        title={dict.bounties.newBounty}
         subtitle="Link a GitHub issue on the selected project and fund its reward pool."
       >
         <form onSubmit={handleCreateBounty} className="space-y-3">
           {createError ? (
             <div
               role="alert"
-              className="rounded-lg border border-[#d67a8a] bg-[#fde2e6] p-3 text-xs font-medium text-[#841426]"
+              className="space-y-2 rounded-lg border border-[#d67a8a] bg-[#fde2e6] p-3 text-xs font-medium text-[#841426]"
             >
-              {createError}
+              <div>{createError}</div>
+              {failedFundingBountyId ? (
+                <Link
+                  href={`/bounties/${encodeURIComponent(failedFundingBountyId)}`}
+                  className="hw-btn-orange inline-flex min-h-8 items-center rounded-md px-3 py-1 font-mono text-[11px] font-bold uppercase"
+                >
+                  {dict.bounties.fund} →
+                </Link>
+              ) : null}
+            </div>
+          ) : null}
+
+          {Number.parseFloat(initialAmount || "0") > 0 && !walletAddress ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#c9a32a] bg-[#fff1b8] p-3 text-xs font-medium text-[#5c3d00]"
+            >
+              <span>
+                {dict.wallet.connect} ({formatUsdc(initialAmount)} USDC) — creates $0 off-chain
+                without wallet.
+              </span>
+              <button
+                type="button"
+                onClick={openAuthModal}
+                className="hw-btn-pill min-h-7 rounded px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
+              >
+                {dict.common.connect}
+              </button>
             </div>
           ) : null}
 
@@ -338,7 +376,7 @@ export default function BountiesPage() {
             </select>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <div>
               <label
                 htmlFor="bounty-owner"
@@ -426,13 +464,13 @@ export default function BountiesPage() {
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label
                 htmlFor="bounty-deadline"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Escrow Deadline
+                {dict.bounties.deadline}
               </label>
               <input
                 id="bounty-deadline"
@@ -448,7 +486,7 @@ export default function BountiesPage() {
                 htmlFor="bounty-init-usdc"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Initial USDC (if wallet connected)
+                Initial USDC
               </label>
               <input
                 id="bounty-init-usdc"
@@ -464,7 +502,7 @@ export default function BountiesPage() {
             disabled={createBusy}
             className="hw-btn-orange min-h-10 w-full rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
           >
-            {createBusy ? "Publishing…" : "Publish"}
+            {createBusy ? dict.common.loading : dict.publish.publishNow}
           </button>
         </form>
       </DialogModal>

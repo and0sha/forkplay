@@ -203,7 +203,7 @@ test.describe("Browser UI & Console-Error-Free E2E", () => {
     await page.locator("#pub-arch-notes").fill("Modular Godot 4 scene tree with mod loader.");
     await page.locator("#pub-mod-hooks").fill("mods/, scripts/hooks.gd");
 
-    const submitBtn = page.getByRole("button", { name: /Create Project & Continue/i });
+    const submitBtn = page.getByRole("button", { name: /^Continue$/i });
     await expect(submitBtn).toBeEnabled();
     await submitBtn.click();
 
@@ -234,7 +234,7 @@ test.describe("Browser UI & Console-Error-Free E2E", () => {
     await expect(dialog.locator("h2")).toHaveCount(1);
     await expect(dialog.locator("h1")).toHaveCount(0);
 
-    const noraPresetBtn = dialog.locator("button", { hasText: /Nora/i }).first();
+    const noraPresetBtn = dialog.getByRole("button", { name: /Nora — Coral Drift/i }).first();
     await expect(noraPresetBtn).toBeVisible();
     await noraPresetBtn.click();
 
@@ -283,7 +283,10 @@ test.describe("Browser UI & Console-Error-Free E2E", () => {
     await expect(page.locator("body")).toContainText(/Volumetric God-Rays/i);
     await expect(page.locator("body")).toContainText(/\$(500|1,000)(\.00)?\s*USDC/i);
 
-    const firstBountyLink = page.locator('a[href^="/bounties/"]').first();
+    const firstBountyLink = page
+      .locator('a[href^="/bounties/"]')
+      .filter({ hasText: /Volumetric God-Rays/i })
+      .first();
     await expect(firstBountyLink).toBeVisible();
     await firstBountyLink.click();
     await page.waitForLoadState("networkidle");

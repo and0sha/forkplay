@@ -264,7 +264,7 @@ export async function notificationRoutes(app: FastifyInstance): Promise<void> {
       verificationRequired: requiresVerification && !config?.verifiedAt,
       verificationInstructions:
         requiresVerification && !config?.verifiedAt
-          ? `Submit your verification token via POST /api/notifications/channels/${body.channel}/verify within 30 minutes to activate ${body.channel} delivery.`
+          ? "Verification code sent. Enter it below within 30 minutes to activate delivery."
           : null,
       ...(rawVerificationToken && env.NODE_ENV !== "production"
         ? { verificationTokenPreview: rawVerificationToken }
@@ -358,6 +358,30 @@ export async function notificationRoutes(app: FastifyInstance): Promise<void> {
         verified: true,
       },
       alreadyVerified: false,
+    };
+  });
+
+  app.delete("/api/notifications/channels/:channel", async (request) => {
+    const user = await requireAuth(request);
+    const { channel } = VerifyChannelParamsSchema.parse(request.params);
+
+    const deleted = await db
+      .delete(notificationChannelConfigs)
+      .where(
+        and(
+          eq(notificationChannelConfigs.userId, user.id),
+          eq(notificationChannelConfigs.channel, channel),
+        ),
+      )
+      .returning({ id: notificationChannelConfigs.id });
+
+    if (deleted.length === 0) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, `No ${channel} channel configuration found`);
+    }
+
+    return {
+      deleted: true,
+      channel,
     };
   });
 }

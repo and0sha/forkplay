@@ -90,6 +90,7 @@ export default function BountyDetailPage() {
   const [submitBusy, setSubmitBusy] = useState(false);
   const [simBusy, setSimBusy] = useState<number | null>(null);
   const [settlementBusy, setSettlementBusy] = useState(false);
+  const [challengeStep, setChallengeStep] = useState<string | null>(null);
   const [withdrawBusy, setWithdrawBusy] = useState(false);
   const walletInitRef = useRef(false);
 
@@ -99,8 +100,10 @@ export default function BountyDetailPage() {
   }, []);
 
   useEffect(() => {
-    document.title = detail ? `${detail.bounty.title} — Bounty — ForkPlay` : "Bounty — ForkPlay";
-  }, [detail]);
+    document.title = detail
+      ? `${detail.bounty.title} — ${dict.bounties.title} — ForkPlay`
+      : `${dict.bounties.title} — ForkPlay`;
+  }, [detail, dict.bounties.title]);
 
   const loadBounty = useCallback(async () => {
     setLoading(true);
@@ -364,6 +367,7 @@ export default function BountyDetailPage() {
       return;
     }
     setSettlementBusy(true);
+    setChallengeStep(null);
     setError(null);
     try {
       const bond = (await publicClient.readContract({
@@ -381,6 +385,7 @@ export default function BountyDetailPage() {
         })) as bigint;
 
         if (allowance < bond) {
+          setChallengeStep(dict.modals.stepApprove);
           const approveHash = await writeContractAsync({
             address: contracts.mockUsdc,
             abi: mockUsdcAbi,
@@ -391,6 +396,7 @@ export default function BountyDetailPage() {
         }
       }
 
+      setChallengeStep(dict.modals.stepConfirm);
       const hash = await writeContractAsync({
         address: contracts.bountyEscrow,
         abi: bountyEscrowAbi,
@@ -406,6 +412,7 @@ export default function BountyDetailPage() {
       setError(err instanceof Error ? err.message : "Challenge failed");
     } finally {
       setSettlementBusy(false);
+      setChallengeStep(null);
     }
   }
 
@@ -465,16 +472,25 @@ export default function BountyDetailPage() {
     try {
       let txHash: `0x${string}` | undefined;
       if (walletAddress && publicClient) {
-        txHash = await writeContractAsync({
+        const onChainData = (await publicClient.readContract({
           address: contracts.bountyEscrow,
           abi: bountyEscrowAbi,
-          functionName: "cancelBounty",
+          functionName: "bounties",
           args: [onChainBountyId],
-        });
-        await publicClient.waitForTransactionReceipt({ hash: txHash });
+        })) as readonly [bigint, bigint, `0x${string}`, number, boolean, bigint];
+        const existsOnChain = Boolean(onChainData && onChainData[2].toLowerCase() !== ZERO_ADDRESS);
+        if (existsOnChain) {
+          txHash = await writeContractAsync({
+            address: contracts.bountyEscrow,
+            abi: bountyEscrowAbi,
+            functionName: "cancelBounty",
+            args: [onChainBountyId],
+          });
+          await publicClient.waitForTransactionReceipt({ hash: txHash });
+        }
       }
       await api.cancelBounty(bountyId, txHash);
-      setFeedback("Bounty cancelled. Contributors can now claim refunds.");
+      setFeedback("Bounty cancelled.");
       await loadBounty();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Cancel failed");
@@ -517,9 +533,29 @@ export default function BountyDetailPage() {
   }
 
   const { bounty, contributions, submissions } = detail;
-  const st = getBountyStatusMeta(bounty.status);
-  const isExpired = new Date(bounty.deadline).getTime() <= Date.now();
-  const canRefund = bounty.status === "CANCELLED" || (bounty.status === "OPEN" && isExpired);
+  const st = getBountyStatusMeta(bounty.status, locale);
+  const CLAIM_GRACE_PERIOD_SEC = 7 * 86400;
+  const deadlineSec = Math.floor(new Date(bounty.deadline).getTime() / 1000);
+  const nowSec = Math.floor(nowMs / 1000);
+  const isPastDeadline = nowSec > deadlineSec;
+  const isInGracePeriod =
+    bounty.status === "OPEN" && isPastDeadline && nowSec <= deadlineSec + CLAIM_GRACE_PERIOD_SEC;
+  const graceEndsIso = new Date((deadlineSec + CLAIM_GRACE_PERIOD_SEC) * 1000).toISOString();
+  const canRefund =
+    bounty.status === "CANCELLED" ||
+    (bounty.status === "OPEN" && nowSec > deadlineSec + CLAIM_GRACE_PERIOD_SEC);
+  const activeWalletLower = (walletAddress || user?.walletAddress || "").toLowerCase();
+  const hasExternalContributors = contributions.some(
+    (c) =>
+      !c.refunded &&
+      (!activeWalletLower || c.contributorWallet.toLowerCase() !== activeWalletLower),
+  );
+  const prSubmittedLock = submissions.length > 0;
+  const cancelDisabledReason = hasExternalContributors
+    ? "External contributions locked"
+    : prSubmittedLock
+      ? "PR submission locked"
+      : null;
   const isContributor = Boolean(
     walletAddress &&
     contributions.some(
@@ -536,9 +572,9 @@ export default function BountyDetailPage() {
     <div className="space-y-6">
       <Link
         href="/bounties"
-        className="font-mono text-xs font-bold uppercase text-[#b83600] hover:underline"
+        className="inline-flex min-h-6 items-center font-mono text-xs font-bold uppercase text-[#a33000] hover:underline"
       >
-        ← Back to Bounties
+        ← {dict.bounties.allBounties}
       </Link>
 
       {error ? (
@@ -580,7 +616,7 @@ export default function BountyDetailPage() {
             className="hw-btn-orange inline-flex min-h-10 items-center gap-2 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
           >
             <ArrowDownToLine className="h-4 w-4" aria-hidden="true" />
-            {withdrawBusy ? "Withdrawing…" : "Withdraw Bounty Payout"}
+            {withdrawBusy ? dict.common.loading : dict.bounties.withdraw}
           </button>
         </div>
       ) : null}
@@ -599,7 +635,7 @@ export default function BountyDetailPage() {
                   {pendingClaim?.challenged
                     ? "This claim has been challenged and is locked pending moderator review."
                     : effectiveExecutableAtIso
-                      ? `Challenge window closes in ${formatCountdown(effectiveExecutableAtIso, nowMs)} (${formatRelativeDate(effectiveExecutableAtIso)}).`
+                      ? `${formatCountdown(effectiveExecutableAtIso, nowMs, locale)} (${formatRelativeDate(effectiveExecutableAtIso, locale)}).`
                       : "Waiting for challenge window finalization."}
                 </p>
               </div>
@@ -607,22 +643,28 @@ export default function BountyDetailPage() {
 
             <div className="flex flex-wrap items-center gap-2">
               {isContributor && !pendingClaim?.challenged && !canFinalizeSettlement ? (
-                <>
-                  {challengeBondUnits !== undefined && challengeBondUnits > 0n ? (
-                    <span className="hw-lcd px-2.5 py-1 font-mono text-xs font-bold text-[#112418]">
-                      {dict.bounties.challengeBond}: {formatUsdc(challengeBondUnits, 2, locale)}
-                    </span>
-                  ) : null}
-                  <button
-                    type="button"
-                    disabled={settlementBusy}
-                    onClick={() => void handleChallengeClaim()}
-                    className="hw-btn-danger inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
-                  >
-                    <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-                    {settlementBusy ? dict.common.loading : dict.bounties.challengeClaim}
-                  </button>
-                </>
+                <div className="flex flex-col items-end gap-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {challengeBondUnits !== undefined && challengeBondUnits > 0n ? (
+                      <span className="hw-lcd px-2.5 py-1 font-mono text-xs font-bold text-[#112418]">
+                        {dict.bounties.challengeBond}: {formatUsdc(challengeBondUnits, 2, locale)}
+                      </span>
+                    ) : null}
+                    <button
+                      type="button"
+                      disabled={settlementBusy}
+                      onClick={() => void handleChallengeClaim()}
+                      className="hw-btn-danger inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                      {challengeStep ??
+                        (settlementBusy ? dict.common.loading : dict.bounties.challengeClaim)}
+                    </button>
+                  </div>
+                  <span className="font-mono text-[10px] font-medium text-[#5c3d00]">
+                    {dict.bounties.forfeitNotice}
+                  </span>
+                </div>
               ) : null}
               {canFinalizeSettlement ? (
                 <button
@@ -658,9 +700,9 @@ export default function BountyDetailPage() {
               {detail.project?.slug || bounty.project?.slug ? (
                 <Link
                   href={`/projects/${encodeURIComponent((detail.project?.slug || bounty.project?.slug)!)}`}
-                  className="font-mono text-xs font-bold text-[#b83600] hover:underline"
+                  className="font-mono text-xs font-bold text-[#a33000] hover:underline"
                 >
-                  Project: {detail.project?.title || bounty.project?.title}
+                  {detail.project?.title || bounty.project?.title}
                 </Link>
               ) : null}
             </div>
@@ -668,12 +710,12 @@ export default function BountyDetailPage() {
             <p className="max-w-3xl text-sm text-[#45494f]">{bounty.description}</p>
             <div className="flex flex-wrap items-center gap-4 pt-1 font-mono text-xs text-[#45494f]">
               <span className="flex items-center gap-1">
-                <CalendarClock className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                <CalendarClock className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
                 {dict.bounties.deadline}: {formatRelativeDate(bounty.deadline, locale)}
               </span>
               {bounty.payoutTxHash ? (
                 <span className="font-bold text-[#0b6b49]">
-                  Payout Tx: {shortenAddress(bounty.payoutTxHash, 8)}
+                  Tx: {shortenAddress(bounty.payoutTxHash, 8)}
                 </span>
               ) : null}
             </div>
@@ -690,24 +732,36 @@ export default function BountyDetailPage() {
               {bounty.status === "OPEN" && user?.id === bounty.creatorId ? (
                 <button
                   type="button"
+                  disabled={Boolean(cancelDisabledReason)}
+                  title={cancelDisabledReason ?? undefined}
                   onClick={() => void handleCancelBounty()}
-                  className="hw-btn-danger inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-mono text-xs font-bold uppercase"
+                  className="hw-btn-danger inline-flex min-h-8 items-center gap-1 rounded-md px-2.5 py-1 font-mono text-xs font-bold uppercase"
                 >
                   <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                  Cancel Bounty
+                  {dict.bounties.cancelBounty}
                 </button>
               ) : null}
               {canRefund ? (
                 <button
                   type="button"
                   onClick={() => void handleRefund()}
-                  className="hw-btn-yellow inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-mono text-xs font-bold uppercase"
+                  className="hw-btn-yellow inline-flex min-h-8 items-center gap-1 rounded-md px-2.5 py-1 font-mono text-xs font-bold uppercase"
                 >
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Claim Refund
+                  {dict.bounties.claimRefund}
                 </button>
+              ) : isInGracePeriod ? (
+                <span className="inline-flex items-center gap-1 rounded border border-[#c9a32a] bg-[#fff1b8] px-2 py-1 font-mono text-[10px] font-bold text-[#5c3d00]">
+                  <Clock className="h-3 w-3" aria-hidden="true" />
+                  {dict.bounties.graceNotice}: {formatCountdown(graceEndsIso, nowMs, locale)}
+                </span>
               ) : null}
             </div>
+            {cancelDisabledReason && bounty.status === "OPEN" && user?.id === bounty.creatorId ? (
+              <div className="mt-1 font-mono text-[10px] text-[#5c3d00]">
+                {cancelDisabledReason}
+              </div>
+            ) : null}
           </div>
         </div>
       </section>
@@ -717,15 +771,12 @@ export default function BountyDetailPage() {
         <div className="min-w-0 space-y-6 lg:col-span-2">
           <section className="hw-plate p-5">
             <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-              <GitPullRequest className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-              Competing Pull Requests ({submissions.length})
+              <GitPullRequest className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+              {dict.bounties.submitPr} ({submissions.length})
             </h2>
 
             {submissions.length === 0 ? (
-              <p className="mt-3 text-sm text-[#45494f]">
-                No PR submissions yet. Open a PR fixing #{bounty.githubIssueNumber} and sign with
-                your payout wallet below.
-              </p>
+              <p className="mt-3 text-sm text-[#45494f]">#{bounty.githubIssueNumber}</p>
             ) : (
               <div
                 className="table-wrapper mt-4"
@@ -735,7 +786,7 @@ export default function BountyDetailPage() {
               >
                 <table>
                   <caption id="bounty-prs-caption" className="visually-hidden">
-                    Competing pull request submissions for bounty {bounty.title}
+                    {bounty.title}
                   </caption>
                   <thead>
                     <tr className="text-left font-mono text-[11px] font-bold uppercase tracking-wider text-[#2d3138]">
@@ -755,7 +806,7 @@ export default function BountyDetailPage() {
                   </thead>
                   <tbody className="divide-y divide-[#d4d4cc] text-xs">
                     {submissions.map((sub) => {
-                      const ci = getCiStatusMeta(sub.ciStatus);
+                      const ci = getCiStatusMeta(sub.ciStatus, locale);
                       return (
                         <tr key={sub.id}>
                           <th
@@ -766,7 +817,7 @@ export default function BountyDetailPage() {
                               href={toSafeHref(sub.prUrl) ?? "#"}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center gap-1 text-[#b83600] hover:underline"
+                              className="inline-flex items-center gap-1 text-[#a33000] hover:underline"
                             >
                               PR #{sub.prNumber}
                               <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -996,7 +1047,7 @@ export default function BountyDetailPage() {
                       className="hw-btn-orange inline-flex min-h-10 items-center gap-2 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
                     >
                       <GitPullRequest className="h-4 w-4" aria-hidden="true" />
-                      {submitBusy ? "Signing & Submitting…" : "Sign & Submit PR"}
+                      {submitBusy ? dict.common.loading : dict.bounties.submitPr}
                     </button>
                   </div>
                 </form>
@@ -1010,7 +1061,7 @@ export default function BountyDetailPage() {
           {bounty.status === "OPEN" ? (
             <section className="hw-plate p-5">
               <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-                <Coins className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                <Coins className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
                 {dict.bounties.fund}
               </h2>
               <p className="mt-1 text-xs text-[#45494f]">
@@ -1022,7 +1073,7 @@ export default function BountyDetailPage() {
                     htmlFor="fund-usdc"
                     className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                   >
-                    Amount (USDC)
+                    {dict.wallet.amount} (USDC)
                   </label>
                   <input
                     id="fund-usdc"
@@ -1037,7 +1088,9 @@ export default function BountyDetailPage() {
                   disabled={fundBusy}
                   className="hw-btn-orange min-h-10 w-full rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
                 >
-                  {fundBusy ? "Escrowing USDC…" : `Contribute ${formatUsdc(fundAmount)}`}
+                  {fundBusy
+                    ? dict.common.loading
+                    : `${dict.bounties.fund} ${formatUsdc(fundAmount, 2, locale)}`}
                 </button>
               </form>
             </section>

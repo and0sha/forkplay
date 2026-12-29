@@ -35,7 +35,13 @@ interface NativeAssetSummary {
   trustTier: string;
 }
 
-export function NativeDeckPanel({ slug }: { slug: string }) {
+export function NativeDeckPanel({
+  slug,
+  refreshKey,
+}: {
+  slug: string;
+  refreshKey?: string | number | boolean;
+}) {
   const { user } = useAuth();
   const { locale, dict } = useT();
   const [desktopMode, setDesktopMode] = useState(false);
@@ -92,7 +98,7 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
     return () => {
       cancelled = true;
     };
-  }, [slug]);
+  }, [slug, user?.id, refreshKey]);
 
   useEffect(() => {
     if (!desktopMode) return;
@@ -224,7 +230,7 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
           id="native-deck-heading"
           className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]"
         >
-          <Cpu className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+          <Cpu className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
           {dict.desktop.nativeDeck}
         </h2>
         <span className="rounded bg-[#25282c] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#ffd400]">
@@ -252,7 +258,7 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
           <button
             type="button"
             onClick={() => void handleCopySha()}
-            className="mt-1.5 inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#45494f] hover:text-[#b83600]"
+            className="mt-1.5 inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#45494f] hover:text-[#a33000]"
           >
             {copiedSha ? (
               <Check className="h-3.5 w-3.5 text-[#0b6b49]" aria-hidden="true" />
@@ -380,10 +386,12 @@ export function NativeDeckPanel({ slug }: { slug: string }) {
               className="hw-btn-dark inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 font-mono text-xs font-bold uppercase"
             >
               <Download className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
-              {dict.desktop.install}
+              {dict.desktop.download}
             </a>
           )}
-          <span className="font-mono text-[10px] uppercase text-[#4e5258]">Tauri v2</span>
+          <span className="font-mono text-[10px] uppercase text-[#4e5258]">
+            {dict.desktop.desktopApp}
+          </span>
         </div>
       )}
     </section>

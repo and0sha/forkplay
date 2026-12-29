@@ -119,7 +119,17 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
     const matchesUserWallet =
       Boolean(user.walletAddress) && user.walletAddress!.toLowerCase() === normalizedPayout;
 
-    if (!matchesUserWallet) {
+    const [existingProfile] = await db
+      .select({ payoutAddress: creatorProfiles.payoutAddress })
+      .from(creatorProfiles)
+      .where(eq(creatorProfiles.userId, user.id))
+      .limit(1);
+
+    const matchesExistingPayout = Boolean(
+      existingProfile && existingProfile.payoutAddress.toLowerCase() === normalizedPayout,
+    );
+
+    if (!matchesUserWallet && !matchesExistingPayout) {
       if (!body.payoutSignature) {
         throw new AppError(
           400,

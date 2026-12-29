@@ -20,6 +20,7 @@ import {
   checkoutSessions,
   closeDb,
   cryptoTransfers,
+  custodialObligations,
   db,
   donations,
   indexedEvents,
@@ -127,6 +128,9 @@ describe("Wave 1 Milestone M1.3 Security Regression Suite (CRIT-03..07, CRIT-10)
         .where(inArray(splitLedgerEntries.projectId, createdProjectIds));
       await db.delete(subscriptions).where(inArray(subscriptions.projectId, createdProjectIds));
       await db.delete(donations).where(inArray(donations.projectId, createdProjectIds));
+      await db
+        .delete(custodialObligations)
+        .where(inArray(custodialObligations.projectId, createdProjectIds));
       await db.delete(cryptoTransfers).where(inArray(cryptoTransfers.projectId, createdProjectIds));
       await db
         .delete(splitRecipients)
@@ -134,6 +138,18 @@ describe("Wave 1 Milestone M1.3 Security Regression Suite (CRIT-03..07, CRIT-10)
       await db.delete(splitConfigs).where(inArray(splitConfigs.projectId, createdProjectIds));
       await db.delete(projectTiers).where(inArray(projectTiers.projectId, createdProjectIds));
       await db.delete(projects).where(inArray(projects.id, createdProjectIds));
+    }
+    const m13Transfers = await db
+      .select({ id: cryptoTransfers.id })
+      .from(cryptoTransfers)
+      .where(like(cryptoTransfers.memo, "m13-reg-%"));
+    if (m13Transfers.length > 0) {
+      await db.delete(custodialObligations).where(
+        inArray(
+          custodialObligations.transferId,
+          m13Transfers.map((t) => t.id),
+        ),
+      );
     }
     await db.delete(cryptoTransfers).where(like(cryptoTransfers.memo, "m13-reg-%"));
     if (createdUserIds.length > 0) {
@@ -548,16 +564,25 @@ describe("Wave 1 Milestone M1.3 Security Regression Suite (CRIT-03..07, CRIT-10)
       expect(dbRow?.metadataJson).toMatchObject({
         custodialEscrow: true,
         settledToPlatformTreasury: true,
-        payableToRecipientUserId: bob.user.id,
       });
+      expect(
+        (dbRow?.metadataJson as Record<string, unknown> | null)?.payableToRecipientUserId,
+      ).toBeUndefined();
 
-      const [ledgerRow] = await db
+      const [obligationRow] = await db
+        .select()
+        .from(custodialObligations)
+        .where(eq(custodialObligations.transferId, transferA!.id))
+        .limit(1);
+      expect(obligationRow).toBeTruthy();
+      expect(obligationRow?.beneficiaryUserId).toBe(bob.user.id);
+      expect(obligationRow?.status).toBe("ACCRUED");
+
+      const ledgerRows = await db
         .select()
         .from(splitLedgerEntries)
-        .where(eq(splitLedgerEntries.paymentId, transferA!.id))
-        .limit(1);
-      expect(ledgerRow).toBeTruthy();
-      expect(ledgerRow?.recipientUserId).toBe(bob.user.id);
+        .where(eq(splitLedgerEntries.paymentId, transferA!.id));
+      expect(ledgerRows).toHaveLength(0);
     } finally {
       fetchSpy.mockRestore();
       (env as { TELEGRAM_WALLET_PAY_API_KEY: string }).TELEGRAM_WALLET_PAY_API_KEY = prevWpayKey;

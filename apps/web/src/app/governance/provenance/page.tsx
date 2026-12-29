@@ -20,8 +20,8 @@ export default function ProvenanceQueuePage() {
   const [feedback, setFeedback] = useState<string | null>(null);
 
   useEffect(() => {
-    document.title = "Provenance & Disputes — ForkPlay";
-  }, []);
+    document.title = `${dict.provenance.title} — ForkPlay`;
+  }, [dict.provenance.title]);
 
   // Scan trigger form
   const [scanSlug, setScanSlug] = useState("");
@@ -183,8 +183,8 @@ export default function ProvenanceQueuePage() {
         {/* Run Provenance Scan */}
         <section className="hw-plate p-5">
           <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-            <FileSearch className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-            Check Code Lineage
+            <FileSearch className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
+            {dict.provenance.reports}
           </h2>
           <form onSubmit={handleRunScan} className="mt-3 flex flex-wrap gap-2">
             <label htmlFor="scan-slug" className="visually-hidden">
@@ -214,7 +214,10 @@ export default function ProvenanceQueuePage() {
             <Gavel className="h-4 w-4 text-[#b81d35]" aria-hidden="true" />
             {dict.provenance.openDispute}
           </h2>
-          <form onSubmit={handleCreateDispute} className="mt-3 grid gap-2 sm:grid-cols-3">
+          <form
+            onSubmit={handleCreateDispute}
+            className="mt-3 grid gap-2 sm:grid-cols-[1fr_2fr_auto]"
+          >
             <input
               aria-label="Project slug to dispute"
               required
@@ -246,7 +249,7 @@ export default function ProvenanceQueuePage() {
       {/* Disputes Queue */}
       <section className="space-y-4">
         <h2 className="font-mono text-base font-bold uppercase tracking-wider text-[#181a1d]">
-          Active &amp; Historical Disputes ({disputes.length})
+          {dict.provenance.disputes} ({disputes.length})
         </h2>
         {loading ? (
           <div className="hw-plate h-48 animate-pulse" />
@@ -277,7 +280,7 @@ export default function ProvenanceQueuePage() {
                         {d.project ? (
                           <Link
                             href={`/projects/${encodeURIComponent(d.project.slug)}`}
-                            className="text-base font-bold text-[#181a1d] hover:text-[#b83600]"
+                            className="text-base font-bold text-[#181a1d] hover:text-[#a33000]"
                           >
                             {d.project.title} ({d.project.slug})
                           </Link>
@@ -396,7 +399,7 @@ export default function ProvenanceQueuePage() {
           </div>
 
           {outcome === "RESOLVED_ATTACH_SPLIT" ? (
-            <div className="hw-well grid grid-cols-3 gap-2 p-3">
+            <div className="hw-well grid grid-cols-1 gap-2 p-3 sm:grid-cols-3">
               <div>
                 <label
                   htmlFor="res-parent"
@@ -480,7 +483,7 @@ export default function ProvenanceQueuePage() {
             className="hw-btn-orange inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
           >
             <GitFork className="h-4 w-4" aria-hidden="true" />
-            {resolveBusy ? "Applying…" : "Confirm"}
+            {resolveBusy ? dict.common.loading : dict.common.confirm}
           </button>
         </form>
       </DialogModal>

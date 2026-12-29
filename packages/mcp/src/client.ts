@@ -396,15 +396,16 @@ const UPLOAD_PURPOSE_ALLOWED_EXTENSIONS: Record<UploadPurpose, readonly string[]
   SOURCE_ARCHIVE: [".zip", ".tar.gz", ".tgz", ".tar"],
 };
 
-function assertSafeUploadFileTarget(
+async function assertSafeUploadFileTarget(
   rawFilePath: string,
   safePath: string,
   workspaceRoot: string,
   purpose: UploadPurpose,
-): void {
+): Promise<void> {
   const resolvedRoot = path.resolve(workspaceRoot);
+  const realRoot = await realpath(resolvedRoot);
   const rawRel = path.relative(resolvedRoot, path.resolve(resolvedRoot, rawFilePath));
-  const realRel = path.relative(resolvedRoot, safePath);
+  const realRel = path.relative(realRoot, safePath);
 
   for (const rel of [rawRel, realRel]) {
     const segments = rel.split(/[\\/]+/).filter(Boolean);
@@ -1162,7 +1163,7 @@ export class ForkPlayApiClient {
       expectedType: "file",
       maxBytes: effectiveMaxBytes,
     });
-    assertSafeUploadFileTarget(params.filePath, safePath, workspaceRoot, params.purpose);
+    await assertSafeUploadFileTarget(params.filePath, safePath, workspaceRoot, params.purpose);
     const bytes = await readFileBounded(safePath, effectiveMaxBytes);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const filename = path.basename(safePath);

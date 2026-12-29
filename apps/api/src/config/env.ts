@@ -79,10 +79,10 @@ const EnvSchema = z.object({
     .optional()
     .default(ANVIL_DEFAULT_KEY_0),
   REGISTRAR_PRIVATE_KEY: OptionalPrivateKeySchema,
+  REGISTRAR_SIGNER_PRIVATE_KEY: OptionalPrivateKeySchema,
   LOCKER_PRIVATE_KEY: OptionalPrivateKeySchema,
   ARBITRATOR_PRIVATE_KEY: OptionalPrivateKeySchema,
   SLASHER_PRIVATE_KEY: OptionalPrivateKeySchema,
-  RESOLVER_PRIVATE_KEY: OptionalPrivateKeySchema,
   MANIFEST_SIGNING_PRIVATE_KEY: z.string().optional().default(""),
   SANDBOX_PUBLIC_URL: z.string().optional().default(""),
 
@@ -126,6 +126,8 @@ const EnvSchema = z.object({
   LOCAL_UPLOAD_DIR: z.string().default(".forkplay-uploads"),
   S3_ENDPOINT: z.string().optional().default(""),
   S3_BUCKET: z.string().optional().default(""),
+  S3_PRIVATE_BUCKET: z.string().optional().default(""),
+  S3_PRIVATE_ENDPOINT: z.string().optional().default(""),
   S3_REGION: z.string().default("auto"),
   S3_ACCESS_KEY_ID: z.string().optional().default(""),
   S3_SECRET_ACCESS_KEY: z.string().optional().default(""),
@@ -244,10 +246,14 @@ export function validateProductionEnv(
   } else if (parsed.SLASHER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
     errors.push("SLASHER_PRIVATE_KEY must not use the default Anvil #0 key in production");
   }
-  if (!parsed.RESOLVER_PRIVATE_KEY) {
-    errors.push("RESOLVER_PRIVATE_KEY must be configured in production");
-  } else if (parsed.RESOLVER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0) {
-    errors.push("RESOLVER_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  if (
+    parsed.REGISTRAR_SIGNER_PRIVATE_KEY &&
+    parsed.REGISTRAR_SIGNER_PRIVATE_KEY.toLowerCase() === ANVIL_DEFAULT_KEY_0
+  ) {
+    errors.push("REGISTRAR_SIGNER_PRIVATE_KEY must not use the default Anvil #0 key in production");
+  }
+  if (parsed.STORAGE_BACKEND === "s3" && !parsed.S3_PRIVATE_BUCKET.trim()) {
+    errors.push("S3_PRIVATE_BUCKET must be configured when STORAGE_BACKEND === 's3' in production");
   }
   if (!parsed.MANIFEST_SIGNING_PRIVATE_KEY || !parsed.MANIFEST_SIGNING_PRIVATE_KEY.trim()) {
     errors.push("MANIFEST_SIGNING_PRIVATE_KEY must be configured in production");

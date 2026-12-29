@@ -451,7 +451,8 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
     expect(wpayUnlinked.json().payLink).toContain("t.me/wallet");
 
     // 5. TELEGRAM_WALLET_USDT builds valid TEP-74 Jetton 0xf8a7ea5 transfer cell BOC
-    const usdtCreate = await app.inject({
+    //    Non-creator recipient (bob) with projectSlug="coral-drift" is rejected (403); P2P tip without projectSlug succeeds.
+    const spoofedUsdtCreate = await app.inject({
       method: "POST",
       url: "/api/transfers",
       headers: { authorization: `Bearer ${alice.token}` },
@@ -461,6 +462,20 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
         amount: "15.25",
         recipientUserId: bob.user.id,
         projectSlug: "coral-drift",
+        memo: "Should fail because bob is not coral-drift creator",
+      },
+    });
+    expect(spoofedUsdtCreate.statusCode).toBe(403);
+
+    const usdtCreate = await app.inject({
+      method: "POST",
+      url: "/api/transfers",
+      headers: { authorization: `Bearer ${alice.token}` },
+      payload: {
+        rail: "TELEGRAM_WALLET_USDT",
+        asset: "USDT",
+        amount: "15.25",
+        recipientUserId: bob.user.id,
         memo: "Co-op netcode appreciation",
       },
     });
@@ -968,7 +983,8 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
         provider: string;
       };
       expect(subSession.externalPaymentId.startsWith("tribute_")).toBe(true);
-      expect(subSession.checkoutUrl).toBe("https://t.me/tribute/app?startapp=s_nora_reef");
+      expect(subSession.checkoutUrl).toContain("https://t.me/tribute/app?startapp=s_nora_reef");
+      expect(subSession.checkoutUrl).toContain(`external_id=${subSession.externalPaymentId}`);
       expect(subSession.provider).toBe("telegram-tribute");
 
       // Unconfigured TRIBUTE_API_KEY fails closed with 501 on webhook
@@ -1033,7 +1049,7 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
       expect(dupSubWebhook.statusCode).toBe(200);
       expect(dupSubWebhook.json().duplicate).toBe(true);
 
-      // Finalize Tribute subscription on project
+      // Finalize Tribute subscription on project (already activated idempotently by handleTributeWebhook)
       const subscribeRes = await app.inject({
         method: "POST",
         url: "/api/projects/coral-drift/subscribe",
@@ -1044,7 +1060,8 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
           externalPaymentId: subSession.externalPaymentId,
         },
       });
-      expect(subscribeRes.statusCode).toBe(201);
+      expect(subscribeRes.statusCode).toBe(200);
+      expect(subscribeRes.json().duplicate).toBe(true);
       expect(subscribeRes.json().subscription.paymentRail).toBe("TELEGRAM_TRIBUTE");
 
       // 4. Cancelled subscription webhook marks subscription CANCELED
@@ -1075,7 +1092,8 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
       });
       expect(donSessionRes.statusCode).toBe(201);
       const donSession = donSessionRes.json() as { externalPaymentId: string; checkoutUrl: string };
-      expect(donSession.checkoutUrl).toBe("https://t.me/tribute/app?startapp=d_nora_reef");
+      expect(donSession.checkoutUrl).toContain("https://t.me/tribute/app?startapp=d_nora_reef");
+      expect(donSession.checkoutUrl).toContain(`external_id=${donSession.externalPaymentId}`);
 
       const devCompleteRes = await app.inject({
         method: "POST",

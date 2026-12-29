@@ -7,6 +7,7 @@ import { Bot, Check, Copy, FileText, GitFork, PlusCircle, Terminal, Trophy } fro
 import { useAccount, usePublicClient, useWriteContract } from "wagmi";
 import {
   ForkPlayManifestSchema,
+  computeOnChainProjectId,
   revenueSplitDagAbi,
   type ForkDiffResponse,
   type ForkType,
@@ -69,10 +70,17 @@ function ProjectForksInner() {
   const [minChildUpstreamBps, setMinChildUpstreamBps] = useState(1000);
   const [registerOnChain, setRegisterOnChain] = useState(true);
   const [registerBusy, setRegisterBusy] = useState(false);
+  const [registerProgress, setRegisterProgress] = useState<string | null>(null);
   const [registerError, setRegisterError] = useState<string | null>(null);
   const [registerSuccess, setRegisterSuccess] = useState<string | null>(null);
+  const [savedPayoutAddress, setSavedPayoutAddress] = useState<string | null>(null);
   const formInitRef = useRef(false);
   const ownerInitRef = useRef(false);
+  const tabRefs = useRef<Record<HubTab, HTMLButtonElement | null>>({
+    dag: null,
+    agent: null,
+    register: null,
+  });
 
   useEffect(() => {
     formInitRef.current = false;
@@ -147,6 +155,27 @@ function ProjectForksInner() {
     }
   }, [user?.githubLogin]);
 
+  useEffect(() => {
+    if (!user?.id) {
+      setSavedPayoutAddress(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getCreator(user.id)
+      .then((res) => {
+        if (!cancelled) {
+          setSavedPayoutAddress(res.profile?.payoutAddress ?? null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSavedPayoutAddress(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
+
   const titleById = useMemo(() => {
     const map: Record<string, string> = {};
     for (const n of graph?.nodes ?? []) {
@@ -182,6 +211,7 @@ function ProjectForksInner() {
     e.preventDefault();
     if (!detail) return;
     setRegisterBusy(true);
+    setRegisterProgress(null);
     setRegisterError(null);
     setRegisterSuccess(null);
 
@@ -235,31 +265,51 @@ function ProjectForksInner() {
             `Wallet is on chain ${chainId}; switch to chain ${contracts.chainId} first.`,
           );
         }
+        // Validate slug availability, parent visibility, and royalty bounds via API before any on-chain tx
         const sig = await api.createProjectRegistrationSig({
           slug: cleanSlug,
-          payoutAddress: walletAddress,
+          ...(!savedPayoutAddress ? { payoutAddress: walletAddress } : {}),
           parentSlug: detail.project.slug,
           upstreamBps: clampedUpstream,
           minUpstreamBps: clampedMinChild,
         });
-        txHash = await writeContractAsync({
+        const onChainId = computeOnChainProjectId(cleanSlug);
+        const node = (await publicClient.readContract({
           address: contracts.revenueSplitDag,
           abi: revenueSplitDagAbi,
-          functionName: "registerProjectWithSig",
-          args: [
-            sig.projectId,
-            sig.payout,
-            sig.parentId,
-            sig.upstreamBps,
-            sig.minUpstreamBps,
-            BigInt(sig.deadline),
-            BigInt(sig.nonce),
-            sig.signature,
-          ],
-        });
-        await publicClient.waitForTransactionReceipt({ hash: txHash });
+          functionName: "nodes",
+          args: [onChainId],
+        })) as readonly [
+          `0x${string}`,
+          `0x${string}`,
+          `0x${string}`,
+          number,
+          number,
+          number,
+          boolean,
+        ];
+        if (!node[6]) {
+          setRegisterProgress("1/2 Register");
+          txHash = await writeContractAsync({
+            address: contracts.revenueSplitDag,
+            abi: revenueSplitDagAbi,
+            functionName: "registerProjectWithSig",
+            args: [
+              sig.projectId,
+              sig.payout,
+              sig.parentId,
+              sig.upstreamBps,
+              sig.minUpstreamBps,
+              BigInt(sig.deadline),
+              BigInt(sig.nonce),
+              sig.signature,
+            ],
+          });
+          await publicClient.waitForTransactionReceipt({ hash: txHash });
+        }
       }
 
+      setRegisterProgress(txHash ? "2/2 Confirm" : dict.common.loading);
       const res = await api.registerFork(slug, {
         slug: cleanSlug,
         title: forkTitle.trim(),
@@ -283,6 +333,7 @@ function ProjectForksInner() {
       setRegisterError(err instanceof Error ? err.message : "Fork registration failed");
     } finally {
       setRegisterBusy(false);
+      setRegisterProgress(null);
     }
   }
 
@@ -309,12 +360,12 @@ function ProjectForksInner() {
         <div className="min-w-0">
           <Link
             href={`/projects/${encodeURIComponent(slug)}`}
-            className="font-mono text-xs font-bold uppercase text-[#b83600] hover:underline"
+            className="font-mono text-xs font-bold uppercase text-[#a33000] hover:underline"
           >
             ← Back to {detail.project.title}
           </Link>
           <h1 className="mt-1 flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
-            <GitFork className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
+            <GitFork className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
             <span>{dict.project.forksAndAgents}</span>
           </h1>
           <p className="mt-1 text-sm text-[#45494f]">
@@ -327,50 +378,80 @@ function ProjectForksInner() {
           </p>
         </div>
 
-        <div role="tablist" aria-label="Fork hub views" className="flex flex-wrap gap-2">
+        <div
+          role="tablist"
+          aria-label="Fork hub views"
+          className="flex flex-wrap gap-2"
+          onKeyDown={(e) => {
+            const order: HubTab[] = ["dag", "agent", "register"];
+            const idx = order.indexOf(tab);
+            let next: HubTab | null = null;
+            if (e.key === "ArrowRight") next = order[(idx + 1) % order.length]!;
+            else if (e.key === "ArrowLeft") next = order[(idx - 1 + order.length) % order.length]!;
+            else if (e.key === "Home") next = order[0]!;
+            else if (e.key === "End") next = order[order.length - 1]!;
+            if (next) {
+              e.preventDefault();
+              setTab(next);
+              tabRefs.current[next]?.focus();
+            }
+          }}
+        >
           <button
+            ref={(el) => {
+              tabRefs.current.dag = el;
+            }}
             id={`${tabBaseId}-tab-dag`}
             type="button"
             role="tab"
             aria-selected={tab === "dag"}
             aria-controls={`${tabBaseId}-panel-dag`}
+            tabIndex={tab === "dag" ? 0 : -1}
             data-active={tab === "dag" ? "true" : undefined}
             onClick={() => setTab("dag")}
             className={cn(
               "hw-btn-pill inline-flex min-h-10 items-center gap-2 rounded-full px-4 py-2 font-mono text-xs font-bold uppercase",
-              tab === "dag" && "border-[#b83600] text-[#b83600]",
+              tab === "dag" && "border-[#a33000] text-[#a33000]",
             )}
           >
             <GitFork className="h-4 w-4" aria-hidden="true" />
             {dict.forks.forkGraph}
           </button>
           <button
+            ref={(el) => {
+              tabRefs.current.agent = el;
+            }}
             id={`${tabBaseId}-tab-agent`}
             type="button"
             role="tab"
             aria-selected={tab === "agent"}
             aria-controls={`${tabBaseId}-panel-agent`}
+            tabIndex={tab === "agent" ? 0 : -1}
             data-active={tab === "agent" ? "true" : undefined}
             onClick={() => setTab("agent")}
             className={cn(
               "hw-btn-pill inline-flex min-h-10 items-center gap-2 rounded-full px-4 py-2 font-mono text-xs font-bold uppercase",
-              tab === "agent" && "border-[#b83600] text-[#b83600]",
+              tab === "agent" && "border-[#a33000] text-[#a33000]",
             )}
           >
             <Bot className="h-4 w-4" aria-hidden="true" />
             {dict.forks.agentPack}
           </button>
           <button
+            ref={(el) => {
+              tabRefs.current.register = el;
+            }}
             id={`${tabBaseId}-tab-register`}
             type="button"
             role="tab"
             aria-selected={tab === "register"}
             aria-controls={`${tabBaseId}-panel-register`}
+            tabIndex={tab === "register" ? 0 : -1}
             data-active={tab === "register" ? "true" : undefined}
             onClick={() => setTab("register")}
             className={cn(
               "hw-btn-pill inline-flex min-h-10 items-center gap-2 rounded-full px-4 py-2 font-mono text-xs font-bold uppercase",
-              tab === "register" && "border-[#b83600] text-[#b83600]",
+              tab === "register" && "border-[#a33000] text-[#a33000]",
             )}
           >
             <PlusCircle className="h-4 w-4" aria-hidden="true" />
@@ -393,11 +474,11 @@ function ProjectForksInner() {
                 <div className="flex items-center justify-between gap-2">
                   <Link
                     href={`/projects/${encodeURIComponent(n.slug)}`}
-                    className="truncate font-bold text-[#181a1d] hover:text-[#b83600]"
+                    className="truncate font-bold text-[#181a1d] hover:text-[#a33000]"
                   >
                     {n.title}
                   </Link>
-                  <span className="shrink-0 font-mono font-bold text-[#b83600]">
+                  <span className="shrink-0 font-mono font-bold text-[#a33000]">
                     {n.depth === 0 ? "ROOT" : `DEPTH ${n.depth}`}
                   </span>
                 </div>
@@ -453,7 +534,7 @@ function ProjectForksInner() {
             <div className="hw-plate p-5">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
-                  <Bot className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                  <Bot className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
                   Agent Prompt
                 </h2>
                 <button
@@ -512,7 +593,7 @@ function ProjectForksInner() {
 
             <div className="hw-plate p-5">
               <h2 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
-                <Trophy className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                <Trophy className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
                 Open Bounties Summary
               </h2>
               {agentContext.openBounties.length === 0 ? (
@@ -526,7 +607,7 @@ function ProjectForksInner() {
                     >
                       <Link
                         href={`/bounties/${encodeURIComponent(b.id)}`}
-                        className="min-w-0 truncate font-bold text-[#181a1d] hover:text-[#b83600]"
+                        className="min-w-0 truncate font-bold text-[#181a1d] hover:text-[#a33000]"
                       >
                         {b.githubIssueOwner}/{b.githubIssueRepo}#{b.githubIssueNumber} — {b.title}
                       </Link>
@@ -562,7 +643,7 @@ function ProjectForksInner() {
             <div className="hw-plate p-5">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
-                  <FileText className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
+                  <FileText className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
                   License Terms
                 </h2>
                 <button
@@ -841,7 +922,7 @@ function ProjectForksInner() {
                 className="hw-btn-orange inline-flex min-h-11 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
               >
                 <GitFork className="h-4 w-4" aria-hidden="true" />
-                {registerBusy ? "Registering Fork…" : "Register Fork & Generate Split"}
+                {registerBusy ? registerProgress || dict.common.loading : dict.forks.registerFork}
               </button>
             </div>
           </form>

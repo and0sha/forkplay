@@ -1,0 +1,14 @@
+{
+  "identifier": "dev",
+  "description": "Development-only capability for local ForkPlay web origins",
+  "windows": ["main"],
+  "remote": {
+    "urls": [
+      "http://localhost:3000/*",
+      "https://localhost:3000/*",
+      "http://127.0.0.1:3000/*",
+      "https://127.0.0.1:3000/*"
+    ]
+  },
+  "permissions": ["core:app:allow-version", "core:event:allow-listen", "core:event:allow-unlisten"]
+}

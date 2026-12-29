@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useId, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
   Check,
@@ -154,6 +154,7 @@ function WalletPageInner() {
 
   // Active pending transfer response
   const [activePending, setActivePending] = useState<CreateCryptoTransferResponse | null>(null);
+  const [manualTxInput, setManualTxInput] = useState("");
 
   // Ledger state
   const [transfers, setTransfers] = useState<CryptoTransferItem[]>([]);
@@ -162,10 +163,51 @@ function WalletPageInner() {
 
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const historyTabRefs = useRef<Record<"all" | "sent" | "received", HTMLButtonElement | null>>({
+    all: null,
+    sent: null,
+    received: null,
+  });
 
   useEffect(() => {
-    document.title = "Wallet — ForkPlay";
-  }, []);
+    document.title = `${dict.wallet.title} — ForkPlay`;
+  }, [dict.wallet.title]);
+
+  function isRailSupportedForRecipient(
+    targetRail: TransferRail,
+    rec: RecipientSearchItem | null,
+  ): boolean {
+    if (!rec) return true;
+    if (rec.supportedRails && rec.supportedRails.length > 0) {
+      if (!rec.supportedRails.includes(targetRail)) return false;
+    }
+    if (targetRail === "TELEGRAM_WALLET_TON" || targetRail === "TELEGRAM_WALLET_USDT") {
+      if (rec.hasTonWallet !== undefined) return rec.hasTonWallet;
+      return Boolean(rec.tonWalletAddress || rec.supportedRails.includes(targetRail));
+    }
+    if (targetRail === "EVM_USDC_P2P") {
+      if (rec.hasEvmWallet !== undefined) return rec.hasEvmWallet;
+      return Boolean(rec.walletAddress || rec.supportedRails.includes(targetRail));
+    }
+    if (targetRail === "TELEGRAM_WALLET_PAY") {
+      if (rec.hasTelegram !== undefined) return rec.hasTelegram;
+      return Boolean(rec.telegramUsername || rec.supportedRails.includes(targetRail));
+    }
+    return true;
+  }
+
+  // Auto-select supported rail when recipient changes
+  useEffect(() => {
+    if (!selectedRecipient) return;
+    if (!isRailSupportedForRecipient(rail, selectedRecipient)) {
+      const firstSupported = RAIL_OPTIONS.find((opt) =>
+        isRailSupportedForRecipient(opt.rail, selectedRecipient),
+      );
+      if (firstSupported) {
+        setRail(firstSupported.rail);
+      }
+    }
+  }, [selectedRecipient, rail]);
 
   // Ensure asset matches selected rail
   useEffect(() => {
@@ -401,6 +443,46 @@ function WalletPageInner() {
     }
   }
 
+  async function handleConfirmTxHash(transferId: string) {
+    const txHash = manualTxInput.trim();
+    if (!txHash) return;
+    setConfirmingId(transferId);
+    setError(null);
+    setFeedback(null);
+    try {
+      const confirmed = await api.confirmTransfer(transferId, { txHash });
+      if (activePending?.transfer.id === transferId) {
+        setActivePending(null);
+      }
+      setManualTxInput("");
+      setFeedback(
+        `Confirmed ${confirmed.transfer.amount} ${confirmed.transfer.asset} (${shortenAddress(confirmed.transfer.txHash ?? txHash)}).`,
+      );
+      await Promise.all([loadTransfers(), refreshNotifications()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to confirm transfer");
+    } finally {
+      setConfirmingId(null);
+    }
+  }
+
+  function handleHistoryTabKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    const order: Array<"all" | "sent" | "received"> = ["all", "sent", "received"];
+    const idx = order.indexOf(direction);
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % order.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + order.length) % order.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = order.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const nextDir = order[nextIdx]!;
+      playKeyClick();
+      setDirection(nextDir);
+      historyTabRefs.current[nextDir]?.focus();
+    }
+  }
+
   const compatibleAssets = useMemo(() => RAIL_COMPATIBLE_ASSETS[rail], [rail]);
 
   const confirmedCount = useMemo(
@@ -413,17 +495,16 @@ function WalletPageInner() {
       {/* Header Module (Strictly 1 H1) */}
       <section className="hw-plate flex flex-wrap items-center justify-between gap-4 p-5 sm:p-6">
         <div className="min-w-0 space-y-1">
-          <div className="font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-[#b83600]">
+          <div className="font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-[#a33000]">
             TON · TRIBUTE · P2P
           </div>
           <h1 className="flex items-center gap-2.5 text-2xl font-bold tracking-tight text-[#181a1d] sm:text-3xl">
-            <Send className="h-6 w-6 shrink-0 text-[#b83600]" aria-hidden="true" />
+            <Send className="h-6 w-6 shrink-0 text-[#a33000]" aria-hidden="true" />
             <span>{dict.wallet.title}</span>
           </h1>
           <p className="max-w-xl text-sm text-[#45494f]">
-            Send TON, USDT, USDC or support creators via Telegram{" "}
-            <code className="font-mono font-bold">@wallet</code> and{" "}
-            <code className="font-mono font-bold">@tribute</code>.
+            TON, USDT, USDC · <code className="font-mono font-bold">@wallet</code> ·{" "}
+            <code className="font-mono font-bold">@tribute</code>
           </p>
         </div>
 
@@ -496,7 +577,7 @@ function WalletPageInner() {
                   )}
                   aria-hidden="true"
                 />
-                {tgConnected ? "LINKED" : "STANDBY"}
+                {tgConnected ? dict.wallet.linked : dict.wallet.standby}
               </span>
             }
             className="flex h-full flex-col justify-between gap-4"
@@ -505,8 +586,8 @@ function WalletPageInner() {
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-1">
                 <LcdReadout
                   label="TELEGRAM"
-                  value={telegramUsername ? `@${telegramUsername}` : "NOT LINKED"}
-                  sublabel={isTelegramMiniApp ? "MINI APP" : tgConnected ? "READY" : "GUEST"}
+                  value={telegramUsername ? `@${telegramUsername}` : dict.account.notLinked}
+                  sublabel={tgConnected ? dict.wallet.ready : dict.wallet.guest}
                   ledColor={tgConnected ? "green" : "yellow"}
                 />
                 <div className="hw-lcd px-3.5 py-2.5">
@@ -525,7 +606,7 @@ function WalletPageInner() {
                         ) : (
                           <Copy className="h-3 w-3" aria-hidden="true" />
                         )}
-                        {copiedKey === "ton" ? "COPIED" : "COPY"}
+                        {copiedKey === "ton" ? dict.common.copied : dict.common.copy}
                       </button>
                     ) : null}
                   </div>
@@ -535,7 +616,7 @@ function WalletPageInner() {
                 </div>
               </div>
 
-              {/* Primary TON Connect / Mini App buttons */}
+              {/* Primary TON Connect buttons */}
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
@@ -660,7 +741,7 @@ function WalletPageInner() {
         <div className="min-w-0 lg:col-span-7">
           <HardwarePanel
             rivets
-            header="SEND"
+            header={dict.wallet.send.toUpperCase()}
             rightSlot={
               <span className="font-mono text-[10px] font-bold uppercase text-[#0b6b49]">P2P</span>
             }
@@ -673,7 +754,7 @@ function WalletPageInner() {
                   htmlFor="wallet-recipient-search"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#45494f]"
                 >
-                  Recipient
+                  {dict.wallet.recipient}
                 </label>
                 <div className="relative">
                   <Search
@@ -698,16 +779,26 @@ function WalletPageInner() {
 
                 {selectedRecipient ? (
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#78a68a] bg-[#d4e8da] px-3 py-2 text-xs text-[#114429]">
-                    <div className="min-w-0">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <span className="font-bold">{selectedRecipient.displayName}</span>
                       {selectedRecipient.telegramUsername ? (
-                        <span className="ml-2 font-mono font-bold">
+                        <span className="font-mono font-bold">
                           @{selectedRecipient.telegramUsername}
                         </span>
                       ) : null}
-                      {selectedRecipient.tonWalletAddress ? (
-                        <span className="ml-2 font-mono text-[11px]">
-                          {shortenTonAddress(selectedRecipient.tonWalletAddress)}
+                      {selectedRecipient.hasTonWallet ? (
+                        <span className="rounded border border-[#78a68a] bg-[#e7f3eb] px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase">
+                          TON
+                        </span>
+                      ) : null}
+                      {selectedRecipient.hasEvmWallet ? (
+                        <span className="rounded border border-[#7cb0c4] bg-[#d7edf5] px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-[#094359]">
+                          EVM
+                        </span>
+                      ) : null}
+                      {selectedRecipient.hasTelegram ? (
+                        <span className="rounded border border-[#c9a32a] bg-[#fff1b8] px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-[#5c3d00]">
+                          @TG
                         </span>
                       ) : null}
                     </div>
@@ -719,7 +810,7 @@ function WalletPageInner() {
                       }}
                       className="font-mono text-[10px] font-bold uppercase underline"
                     >
-                      Clear
+                      {dict.common.cancel}
                     </button>
                   </div>
                 ) : recipientResults.length > 0 ? (
@@ -737,11 +828,11 @@ function WalletPageInner() {
                               : r.githubLogin || r.displayName,
                           );
                         }}
-                        className="hw-btn-pill inline-flex max-w-full items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                        className="hw-btn-pill inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
                       >
                         <span className="truncate">{r.displayName}</span>
                         {r.telegramUsername ? (
-                          <span className="font-mono text-[10px] font-bold text-[#b83600]">
+                          <span className="font-mono text-[10px] font-bold text-[#a33000]">
                             @{r.telegramUsername}
                           </span>
                         ) : null}
@@ -750,7 +841,7 @@ function WalletPageInner() {
                   </div>
                 ) : searchingRecipients ? (
                   <p className="mt-1.5 font-mono text-[11px] text-[#4e5258]">
-                    Searching recipients…
+                    {dict.common.loading}
                   </p>
                 ) : null}
               </div>
@@ -758,30 +849,34 @@ function WalletPageInner() {
               {/* Rail Selector */}
               <fieldset className="space-y-2">
                 <legend className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#45494f]">
-                  Rail
+                  {dict.wallet.rail}
                 </legend>
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                   {RAIL_OPTIONS.map((opt) => {
                     const selected = rail === opt.rail;
+                    const supported = isRailSupportedForRecipient(opt.rail, selectedRecipient);
                     return (
                       <button
                         key={opt.rail}
                         type="button"
+                        disabled={!supported}
                         onClick={() => {
                           playKeyClick();
                           setRail(opt.rail);
                         }}
                         className={cn(
                           "rounded-xl border p-2.5 text-left transition",
-                          selected
-                            ? "border-[#c93b00] bg-[#fff3ec] shadow-[inset_0_1px_0_rgba(255,255,255,0.8)]"
-                            : "border-[#bdbdb4] bg-[#f7f7f4] hover:border-[#181a1d]",
+                          !supported
+                            ? "cursor-not-allowed border-[#c9c9c0] bg-[#ecece6] opacity-55"
+                            : selected
+                              ? "border-[#c93b00] bg-[#fff3ec] shadow-[inset_0_1px_0_rgba(255,255,255,0.8)]"
+                              : "border-[#bdbdb4] bg-[#f7f7f4] hover:border-[#181a1d]",
                         )}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-bold text-[#181a1d]">{opt.label}</span>
                           <span className="rounded bg-[#25282c] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#ffd400]">
-                            {opt.badge}
+                            {supported ? opt.badge : "N/A"}
                           </span>
                         </div>
                         <p className="mt-1 text-[11px] text-[#45494f]">{opt.description}</p>
@@ -798,7 +893,7 @@ function WalletPageInner() {
                     htmlFor="transfer-asset"
                     className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#45494f]"
                   >
-                    Asset
+                    {dict.wallet.asset}
                   </label>
                   <select
                     id="transfer-asset"
@@ -819,7 +914,7 @@ function WalletPageInner() {
                     htmlFor="transfer-amount"
                     className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#45494f]"
                   >
-                    Amount ({asset})
+                    {dict.wallet.amount} ({asset})
                   </label>
                   <input
                     id="transfer-amount"
@@ -838,7 +933,7 @@ function WalletPageInner() {
                     htmlFor="transfer-project"
                     className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#45494f]"
                   >
-                    Project
+                    {dict.wallet.colProjectMemo}
                   </label>
                   <select
                     id="transfer-project"
@@ -846,7 +941,7 @@ function WalletPageInner() {
                     onChange={(e) => setProjectSlug(e.target.value)}
                     className="hw-input min-h-10 w-full px-3 text-sm"
                   >
-                    <option value="">Direct P2P</option>
+                    <option value="">P2P</option>
                     {projects.map((p) => (
                       <option key={p.id} value={p.slug}>
                         {p.title}
@@ -861,7 +956,7 @@ function WalletPageInner() {
                   htmlFor="transfer-memo"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase tracking-wider text-[#45494f]"
                 >
-                  Note
+                  {dict.wallet.note}
                 </label>
                 <input
                   id="transfer-memo"
@@ -880,11 +975,10 @@ function WalletPageInner() {
                     <button
                       type="button"
                       onClick={openAuthModal}
-                      className="font-bold text-[#b83600] underline"
+                      className="font-bold text-[#a33000] underline"
                     >
-                      Sign in
-                    </button>{" "}
-                    to send transfers.
+                      {dict.nav.signIn}
+                    </button>
                   </p>
                 ) : (
                   <span className="font-mono text-[11px] text-[#45494f]">
@@ -943,6 +1037,19 @@ function WalletPageInner() {
                     >
                       TON Connect
                     </button>
+                  ) : activePending.tonConnectTx && !tonConnectActive ? (
+                    <button
+                      type="button"
+                      disabled={tgBusy}
+                      onClick={() => {
+                        playKeyClick();
+                        void connectTonWallet();
+                      }}
+                      className="hw-btn-orange inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+                    >
+                      <Wallet className="h-3.5 w-3.5" aria-hidden="true" />
+                      {dict.wallet.connect} TON
+                    </button>
                   ) : null}
 
                   {activePending.transfer.rail === "EVM_USDC_P2P" ? (
@@ -964,9 +1071,42 @@ function WalletPageInner() {
                       className="hw-btn-yellow inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      {confirmingId === activePending.transfer.id ? "Confirming…" : "Confirm"}
+                      {confirmingId === activePending.transfer.id
+                        ? dict.common.loading
+                        : dict.wallet.confirm}
                     </button>
                   ) : null}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playKeyClick();
+                      void loadTransfers();
+                    }}
+                    className="hw-btn-pill inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    {dict.common.refresh}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 border-t border-[#c9c9c0] pt-2.5">
+                  <input
+                    type="text"
+                    value={manualTxInput}
+                    onChange={(e) => setManualTxInput(e.target.value)}
+                    placeholder="Tx hash"
+                    aria-label="Tx hash"
+                    className="hw-input min-h-9 min-w-0 flex-1 px-3 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={confirmingId === activePending.transfer.id || !manualTxInput.trim()}
+                    onClick={() => void handleConfirmTxHash(activePending.transfer.id)}
+                    className="hw-btn-dark inline-flex min-h-9 shrink-0 items-center rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
+                  >
+                    {dict.wallet.confirm}
+                  </button>
                 </div>
               </div>
             ) : null}
@@ -979,21 +1119,30 @@ function WalletPageInner() {
         rivets
         header={dict.wallet.history.toUpperCase()}
         rightSlot={
-          <div className="flex items-center gap-1" role="tablist" aria-label="Transfer direction">
+          <div
+            className="flex items-center gap-1"
+            role="tablist"
+            aria-label={dict.wallet.history}
+            onKeyDown={handleHistoryTabKeyDown}
+          >
             {(["all", "sent", "received"] as const).map((dir) => (
               <button
                 key={dir}
+                ref={(el) => {
+                  historyTabRefs.current[dir] = el;
+                }}
                 id={`${historyTabBaseId}-tab-${dir}`}
                 type="button"
                 role="tab"
                 aria-selected={direction === dir}
                 aria-controls={`${historyTabBaseId}-panel`}
+                tabIndex={direction === dir ? 0 : -1}
                 data-active={direction === dir ? "true" : undefined}
                 onClick={() => {
                   playKeyClick();
                   setDirection(dir);
                 }}
-                className="hw-btn-pill rounded-full px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
+                className="hw-btn-pill min-h-7 rounded-full px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
               >
                 {dict.wallet[dir]}
               </button>
@@ -1009,10 +1158,7 @@ function WalletPageInner() {
           {!user ? (
             <div className="hw-well flex flex-wrap items-center justify-between gap-3 p-5">
               <div className="space-y-1">
-                <p className="text-sm font-bold text-[#181a1d]">Sign in to view history</p>
-                <p className="text-xs text-[#45494f]">
-                  Sent and received transfers appear here once authenticated.
-                </p>
+                <p className="text-sm font-bold text-[#181a1d]">{dict.wallet.signInHistory}</p>
               </div>
               <button
                 type="button"
@@ -1025,36 +1171,34 @@ function WalletPageInner() {
           ) : loadingTransfers ? (
             <div className="h-32 animate-pulse rounded-lg bg-[#dcdcd5]" />
           ) : transfers.length === 0 ? (
-            <div className="hw-well p-6 text-center text-sm text-[#45494f]">
-              No crypto transfers recorded in this view yet.
-            </div>
+            <div className="hw-well p-6 text-center text-sm text-[#45494f]">—</div>
           ) : (
             <div
               className="table-wrapper"
               role="region"
-              aria-label="Crypto transfer history"
+              aria-label={dict.wallet.history}
               tabIndex={0}
             >
               <table>
                 <thead>
                   <tr className="text-left font-mono text-[11px] font-bold uppercase tracking-wider text-[#2d3138]">
                     <th scope="col" className="px-4 py-3">
-                      Status
+                      {dict.wallet.colStatus}
                     </th>
                     <th scope="col" className="px-4 py-3">
-                      Rail / Asset
+                      {dict.wallet.colRailAsset}
                     </th>
                     <th scope="col" className="px-4 py-3">
-                      Amount
+                      {dict.wallet.colAmount}
                     </th>
                     <th scope="col" className="px-4 py-3">
-                      Counterparty
+                      {dict.wallet.colCounterparty}
                     </th>
                     <th scope="col" className="px-4 py-3">
-                      Project / Memo
+                      {dict.wallet.colProjectMemo}
                     </th>
                     <th scope="col" className="px-4 py-3">
-                      Tx / Action
+                      {dict.wallet.colTxAction}
                     </th>
                   </tr>
                 </thead>
@@ -1097,7 +1241,7 @@ function WalletPageInner() {
                           <div className="text-[10px] text-[#4e5258]">{tx.rail}</div>
                         </td>
                         <td className="px-4 py-3 font-mono font-bold">
-                          <span className={isOutgoing ? "text-[#b83600]" : "text-[#0b6b49]"}>
+                          <span className={isOutgoing ? "text-[#a33000]" : "text-[#0b6b49]"}>
                             {isOutgoing ? "−" : "+"}
                             {tx.amount} {tx.asset}
                           </span>
@@ -1147,7 +1291,7 @@ function WalletPageInner() {
                               {confirmingId === tx.id ? dict.common.loading : dict.wallet.confirm}
                             </button>
                           ) : (
-                            <span className="text-[#4e5258]">Awaiting tx</span>
+                            <span className="text-[#4e5258]">{dict.wallet.awaitingTx}</span>
                           )}
                         </td>
                       </tr>

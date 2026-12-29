@@ -44,6 +44,7 @@ export async function proposalRoutes(app: FastifyInstance): Promise<void> {
     const user = await requireAuth(request);
     const { slug } = request.params as { slug: string };
     const project = await getProjectBySlugOrThrow(slug);
+    assertProjectVisibleToCaller(project, user);
     const body = CreateProposalRequestSchema.parse(request.body);
 
     const isCreatorOrMod = user.id === project.creatorId || user.isModerator;

@@ -180,23 +180,6 @@ export function Navbar({ appName }: NavbarProps) {
     }
   }
 
-  async function handleConnectWalletOnly() {
-    setBusyAction("connect");
-    setErrorMessage(null);
-    try {
-      const injectedConnector = connectors[0];
-      if (!injectedConnector) {
-        throw new Error("No browser wallet found.");
-      }
-      await connectAsync({ connector: injectedConnector });
-      setStatusMessage("Wallet connected.");
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Wallet connection failed");
-    } finally {
-      setBusyAction(null);
-    }
-  }
-
   async function handleMintFaucet() {
     const target = address ?? user?.walletAddress;
     if (!target) {
@@ -260,10 +243,19 @@ export function Navbar({ appName }: NavbarProps) {
 
   const totalClaimableUsdc =
     claimableBaseUnits + bountyClaimableBaseUnits > 0n
-      ? formatUsdc(claimableBaseUnits + bountyClaimableBaseUnits)
+      ? formatUsdc(claimableBaseUnits + bountyClaimableBaseUnits, 2, locale)
       : null;
 
   const showFaucet = features.devAuthEnabled && (chainId ?? targetChainId) === 31337 && isConnected;
+
+  const activeDemoTelegramHandle = (() => {
+    if (user?.telegramUsername) return user.telegramUsername;
+    const login = user?.githubLogin?.toLowerCase() ?? "";
+    if (login.includes("sol")) return "sol_ton";
+    if (login.includes("kevin")) return "kevin_ton";
+    if (login.includes("daniel")) return "daniel_ton";
+    return "nora_ton";
+  })();
 
   return (
     <>
@@ -304,7 +296,7 @@ export function Navbar({ appName }: NavbarProps) {
                       data-active={active ? "true" : undefined}
                       className={cn(
                         "hw-btn-pill inline-flex items-center gap-1 whitespace-nowrap rounded-full px-1.5 py-1.5 font-mono text-[10px] font-bold tracking-[0.03em] xl:gap-1.5 xl:px-3 xl:text-[11px] xl:tracking-[0.06em]",
-                        active && "border-[#b83600] text-[#b83600]",
+                        active && "border-[#a33000] text-[#a33000]",
                       )}
                     >
                       <span
@@ -356,7 +348,7 @@ export function Navbar({ appName }: NavbarProps) {
               aria-label={`Notifications (${unreadCount} unread)`}
               className={cn(
                 "hw-btn-pill relative inline-flex min-h-8 min-w-8 items-center justify-center rounded-full text-[#181a1d] sm:min-h-10 sm:min-w-10",
-                pathname.startsWith("/notifications") && "border-[#b83600]",
+                pathname.startsWith("/notifications") && "border-[#a33000]",
               )}
             >
               <Bell className="h-4 w-4" aria-hidden="true" />
@@ -463,6 +455,22 @@ export function Navbar({ appName }: NavbarProps) {
               })}
             </ul>
 
+            {totalClaimableUsdc ? (
+              <Link
+                href="/dashboard/payouts"
+                onClick={() => {
+                  playKeyClick();
+                  setMobileMenuOpen(false);
+                }}
+                className="hw-lcd mt-3 flex min-h-9 items-center justify-center gap-1.5 px-3 py-1.5 font-mono text-xs font-bold text-[#112418]"
+              >
+                <Coins className="h-3.5 w-3.5 text-[#0b6b49]" aria-hidden="true" />
+                <span>
+                  {dict.payouts.claimable}: {totalClaimableUsdc}
+                </span>
+              </Link>
+            ) : null}
+
             <div className="mt-3 flex items-center justify-between border-t border-[#c9c9c0] pt-3 sm:hidden">
               <span className="font-mono text-xs font-bold uppercase text-[#45494f]">
                 Hardware Click SFX
@@ -496,11 +504,11 @@ export function Navbar({ appName }: NavbarProps) {
       <DialogModal
         open={authModalOpen}
         onClose={closeAuthModal}
-        title="Account"
+        title={dict.account.title}
         subtitle={
           features.devAuthEnabled
-            ? "Connect your wallet, sign in with GitHub, or switch local test accounts."
-            : "Connect your Web3 wallet or GitHub account to sign in."
+            ? `${dict.account.walletSection} · ${dict.account.telegramSection} · ${dict.account.testAccounts}`
+            : `${dict.account.walletSection} · ${dict.account.telegramSection}`
         }
       >
         <div className="space-y-5">
@@ -525,10 +533,10 @@ export function Navbar({ appName }: NavbarProps) {
           {user ? (
             <div className="hw-well p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm font-bold text-[#181a1d]">{user.displayName}</p>
-                  <p className="font-mono text-xs text-[#45494f]">
-                    {user.walletAddress ?? "No wallet linked"}
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-bold text-[#181a1d]">{user.displayName}</p>
+                  <p className="truncate font-mono text-xs text-[#45494f]">
+                    {user.walletAddress ?? dict.account.notLinked}
                     {user.githubLogin ? ` · @${user.githubLogin}` : ""}
                   </p>
                   <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[10px] font-bold uppercase">
@@ -549,12 +557,16 @@ export function Navbar({ appName }: NavbarProps) {
                     ) : null}
                   </div>
                 </div>
-                <div className="hw-lcd px-3 py-2 text-right font-mono text-xs">
-                  <div>WALLET: {formatUsdc(usdcBalanceFormatted)}</div>
-                  <div className="font-bold">ROYALTIES: {formatUsdc(claimableUsdc)}</div>
+                <div className="hw-lcd shrink-0 px-3 py-2 text-right font-mono text-xs">
+                  <div>
+                    {dict.payouts.balance}: {formatUsdc(usdcBalanceFormatted, 2, locale)}
+                  </div>
+                  <div className="font-bold">
+                    {dict.payouts.claimable}: {formatUsdc(claimableUsdc, 2, locale)}
+                  </div>
                   {bountyClaimableBaseUnits > 0n ? (
                     <div className="font-bold text-[#0b6b49]">
-                      BOUNTIES: {formatUsdc(bountyClaimableUsdc)}
+                      {dict.bounties.title}: {formatUsdc(bountyClaimableUsdc, 2, locale)}
                     </div>
                   ) : null}
                 </div>
@@ -568,10 +580,10 @@ export function Navbar({ appName }: NavbarProps) {
                       playKeyClick();
                       closeAuthModal();
                     }}
-                    className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold"
+                    className="hw-btn-pill inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold"
                   >
                     <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    Profile
+                    {dict.account.profile}
                   </Link>
                 ) : null}
                 <button
@@ -581,10 +593,10 @@ export function Navbar({ appName }: NavbarProps) {
                     void handleLogout();
                   }}
                   disabled={busyAction === "logout"}
-                  className="hw-btn-danger inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold"
+                  className="hw-btn-danger inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold"
                 >
                   <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                  Sign Out
+                  {dict.nav.signOut}
                 </button>
               </div>
             </div>
@@ -592,7 +604,7 @@ export function Navbar({ appName }: NavbarProps) {
 
           <section className="space-y-2.5">
             <h3 className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#45494f]">
-              Wallet &amp; OAuth
+              {dict.account.walletSection}
             </h3>
             <div className="flex flex-wrap gap-2">
               {!isConnected ? (
@@ -600,38 +612,41 @@ export function Navbar({ appName }: NavbarProps) {
                   type="button"
                   onClick={() => {
                     playKeyClick();
-                    void handleConnectWalletOnly();
+                    void handleSiweLogin();
                   }}
                   disabled={busyAction !== null}
-                  className="hw-btn-pill inline-flex min-h-10 items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold"
+                  className="hw-btn-orange inline-flex min-h-10 items-center gap-2 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase"
                 >
-                  <Wallet className="h-4 w-4 text-[#b83600]" aria-hidden="true" />
-                  {busyAction === "connect" ? "Connecting…" : "Connect Wallet"}
+                  <Wallet className="h-4 w-4" aria-hidden="true" />
+                  {busyAction === "siwe" ? dict.common.loading : dict.account.signInWallet}
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    playKeyClick();
-                    disconnect();
-                  }}
-                  className="hw-btn-pill inline-flex min-h-10 items-center gap-2 rounded-lg px-3.5 py-2 font-mono text-xs font-bold"
-                >
-                  {shortenAddress(address)} · Disconnect
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playKeyClick();
+                      disconnect();
+                    }}
+                    className="hw-btn-pill inline-flex min-h-10 items-center gap-2 whitespace-nowrap rounded-lg px-3.5 py-2 font-mono text-xs font-bold"
+                  >
+                    {shortenAddress(address)} · {dict.account.disconnect}
+                  </button>
+                  {!user || user.walletAddress?.toLowerCase() !== address?.toLowerCase() ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playKeyClick();
+                        void handleSiweLogin();
+                      }}
+                      disabled={busyAction !== null}
+                      className="hw-btn-orange inline-flex min-h-10 items-center gap-2 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase"
+                    >
+                      {busyAction === "siwe" ? dict.common.loading : dict.account.signInWallet}
+                    </button>
+                  ) : null}
+                </>
               )}
-
-              <button
-                type="button"
-                onClick={() => {
-                  playKeyClick();
-                  void handleSiweLogin();
-                }}
-                disabled={busyAction !== null}
-                className="hw-btn-orange inline-flex min-h-10 items-center gap-2 rounded-lg px-3.5 py-2 font-mono text-xs font-bold uppercase"
-              >
-                {busyAction === "siwe" ? "Signing…" : "Wallet Sign-In"}
-              </button>
 
               {features.githubOAuthConfigured ? (
                 <a
@@ -654,7 +669,7 @@ export function Navbar({ appName }: NavbarProps) {
                   disabled={busyAction !== null}
                   className="hw-btn-yellow inline-flex min-h-10 items-center gap-2 rounded-lg px-3.5 py-2 font-mono text-xs font-bold"
                 >
-                  {busyAction === "mint" ? "Minting…" : "+1k USDC"}
+                  {busyAction === "mint" ? dict.common.loading : "+1k USDC"}
                 </button>
               ) : null}
             </div>
@@ -663,7 +678,7 @@ export function Navbar({ appName }: NavbarProps) {
           <section className="space-y-2.5 border-t border-[#c4c4bb] pt-4">
             <div className="flex items-center justify-between gap-2">
               <h3 className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#45494f]">
-                Telegram
+                {dict.account.telegramSection}
               </h3>
               <Link
                 href="/wallet"
@@ -671,9 +686,9 @@ export function Navbar({ appName }: NavbarProps) {
                   playKeyClick();
                   closeAuthModal();
                 }}
-                className="font-mono text-[11px] font-bold uppercase text-[#b83600] hover:underline"
+                className="inline-flex min-h-6 items-center font-mono text-[11px] font-bold uppercase text-[#a33000] hover:underline"
               >
-                Wallet →
+                {dict.wallet.title} →
               </Link>
             </div>
 
@@ -687,7 +702,7 @@ export function Navbar({ appName }: NavbarProps) {
               <div className="hw-lcd flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-mono text-xs">
                 <div className="min-w-0">
                   <div className="font-bold text-[#112418]">
-                    {telegramUsername ? `@${telegramUsername}` : "TON Wallet Connected"}
+                    {telegramUsername ? `@${telegramUsername}` : "TON"}
                   </div>
                   {tonAddress ? (
                     <div className="text-[11px] text-[#1f422c]">
@@ -702,9 +717,9 @@ export function Navbar({ appName }: NavbarProps) {
                     playKeyClick();
                     void disconnectTonWallet();
                   }}
-                  className="hw-btn-pill rounded-md px-2.5 py-1 text-[10px] font-bold uppercase"
+                  className="hw-btn-pill min-h-8 rounded-md px-2.5 py-1 text-[10px] font-bold uppercase"
                 >
-                  Disconnect
+                  {dict.account.disconnect}
                 </button>
               </div>
             ) : null}
@@ -715,12 +730,13 @@ export function Navbar({ appName }: NavbarProps) {
                 disabled={tgBusy}
                 onClick={() => {
                   playKeyClick();
+                  closeAuthModal();
                   void connectTonWallet();
                 }}
                 className="hw-btn-dark inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
               >
                 <Send className="h-3.5 w-3.5 text-[#ffd400]" aria-hidden="true" />
-                Connect
+                {dict.common.connect}
               </button>
               <a
                 href="https://t.me/wallet?attach=wallet"
@@ -736,9 +752,9 @@ export function Navbar({ appName }: NavbarProps) {
                   disabled={tgBusy}
                   onClick={() => {
                     playKeyClick();
-                    void connectDemoWallet("nora_ton")
+                    void connectDemoWallet(activeDemoTelegramHandle)
                       .then(() => {
-                        setStatusMessage("Connected @nora_ton");
+                        setStatusMessage(`Connected @${activeDemoTelegramHandle}`);
                       })
                       .catch((err) => {
                         setErrorMessage(
@@ -748,7 +764,7 @@ export function Navbar({ appName }: NavbarProps) {
                   }}
                   className="hw-btn-yellow inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
                 >
-                  Demo
+                  Demo (@{activeDemoTelegramHandle})
                 </button>
               ) : null}
             </div>
@@ -757,7 +773,7 @@ export function Navbar({ appName }: NavbarProps) {
           {features.devAuthEnabled ? (
             <section className="space-y-2.5">
               <h3 className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#45494f]">
-                Test Accounts
+                {dict.account.testAccounts}
               </h3>
               <div className="grid gap-2">
                 {DEV_ACCOUNT_PRESETS.map((preset) => {
@@ -779,11 +795,13 @@ export function Navbar({ appName }: NavbarProps) {
                           : "border-[#bdbdb4] bg-[#f6f6f2] hover:border-[#181a1d] hover:bg-white",
                       )}
                     >
-                      <div>
-                        <div className="text-sm font-bold text-[#181a1d]">{preset.label}</div>
-                        <div className="text-xs text-[#45494f]">{preset.role}</div>
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-bold text-[#181a1d]">
+                          {preset.label}
+                        </div>
+                        <div className="truncate text-xs text-[#45494f]">{preset.role}</div>
                       </div>
-                      <span className="rounded border border-[#c8c8bf] bg-[#e9e9e2] px-2 py-0.5 font-mono text-xs font-semibold text-[#181a1d]">
+                      <span className="shrink-0 whitespace-nowrap rounded border border-[#c8c8bf] bg-[#e9e9e2] px-2 py-0.5 font-mono text-xs font-semibold text-[#181a1d]">
                         {shortenAddress(preset.walletAddress)}
                       </span>
                     </button>
@@ -799,7 +817,7 @@ export function Navbar({ appName }: NavbarProps) {
               className="space-y-3 border-t border-[#c4c4bb] pt-4"
             >
               <h3 className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#45494f]">
-                Profile
+                {dict.account.profile}
               </h3>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
@@ -807,7 +825,7 @@ export function Navbar({ appName }: NavbarProps) {
                     htmlFor="nav-display-name"
                     className="mb-1 block font-mono text-[11px] font-semibold uppercase text-[#45494f]"
                   >
-                    Display Name
+                    {dict.account.displayName}
                   </label>
                   <input
                     id="nav-display-name"
@@ -820,16 +838,18 @@ export function Navbar({ appName }: NavbarProps) {
                 </div>
                 <div>
                   <div className="mb-1 font-mono text-[11px] font-semibold uppercase text-[#45494f]">
-                    GitHub Account (OAuth Verified)
+                    {dict.account.githubAccount}
                   </div>
                   <div className="flex min-h-10 items-center justify-between rounded-lg border border-[#bdbdb4] bg-[#ecece6] px-3 py-2 font-mono text-xs text-[#181a1d]">
-                    <span>{user.githubLogin ? `@${user.githubLogin}` : "Not linked"}</span>
+                    <span>
+                      {user.githubLogin ? `@${user.githubLogin}` : dict.account.notLinked}
+                    </span>
                     {features.githubOAuthConfigured && !user.githubLogin ? (
                       <a
                         href="/api/auth/github"
-                        className="font-bold text-[#b83600] hover:underline"
+                        className="font-bold text-[#a33000] hover:underline"
                       >
-                        Link GitHub
+                        {dict.account.linkGithub}
                       </a>
                     ) : null}
                   </div>
@@ -840,7 +860,7 @@ export function Navbar({ appName }: NavbarProps) {
                 disabled={busyAction === "profile" || !displayNameInput.trim()}
                 className="hw-btn-dark inline-flex min-h-9 items-center rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
               >
-                {busyAction === "profile" ? "Saving…" : "Save"}
+                {busyAction === "profile" ? dict.common.loading : dict.common.save}
               </button>
             </form>
           ) : null}

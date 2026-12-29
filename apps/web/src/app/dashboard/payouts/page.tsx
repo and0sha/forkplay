@@ -29,8 +29,21 @@ export default function PayoutsDashboardPage() {
   const { writeContractAsync } = useWriteContract();
 
   useEffect(() => {
-    document.title = "Payouts — ForkPlay";
-  }, []);
+    document.title = `${dict.payouts.title} — ForkPlay`;
+  }, [dict.payouts.title]);
+
+  function formatPaymentRailLabel(rail: string): string {
+    switch (rail) {
+      case "USDC_ONCHAIN":
+        return dict.modals.usdc;
+      case "FIAT_ADAPTER":
+        return dict.modals.card;
+      case "TELEGRAM_TRIBUTE":
+        return dict.modals.tribute;
+      default:
+        return rail;
+    }
+  }
 
   const [history, setHistory] = useState<PayoutHistoryEntry[]>([]);
   const [subscriptions, setSubscriptions] = useState<UserSubscriptionItem[]>([]);
@@ -143,7 +156,7 @@ export default function PayoutsDashboardPage() {
       <div className="hw-plate flex flex-wrap items-center justify-between gap-4 p-5">
         <div>
           <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
-            <Coins className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
+            <Coins className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
             <span>{dict.payouts.title}</span>
           </h1>
           <p className="mt-1 text-sm text-[#45494f]">
@@ -187,7 +200,7 @@ export default function PayoutsDashboardPage() {
             className="hw-btn-orange inline-flex min-h-10 items-center gap-2 rounded-lg px-5 py-2 font-mono text-xs font-bold uppercase"
           >
             <Wallet className="h-4 w-4" aria-hidden="true" />
-            Sign In
+            {dict.nav.signIn}
           </button>
         </div>
       ) : null}
@@ -216,25 +229,37 @@ export default function PayoutsDashboardPage() {
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="hw-lcd min-w-0 flex-1 px-4 py-3">
               <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#1f422c]">
-                CLAIMABLE ROYALTIES
+                {dict.payouts.claimable}
               </div>
               <div className="mt-1 font-mono text-3xl font-bold text-[#112418]">
                 {formatUsdc(claimableUsdc, 2, locale)}
               </div>
               <div className="mt-1 font-mono text-xs text-[#1f422c]">
-                Wallet: {activeAddress ? shortenAddress(activeAddress, 6) : "Sign in to view"}
+                {dict.wallet.title}:{" "}
+                {activeAddress ? shortenAddress(activeAddress, 6) : dict.payouts.signInPrompt}
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void handleWithdrawUsdc()}
-              disabled={withdrawing || claimableBaseUnits <= 0n}
-              className="hw-btn-orange inline-flex min-h-12 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
-            >
-              <ArrowDownToLine className="h-4 w-4" aria-hidden="true" />
-              {withdrawing ? dict.common.loading : dict.payouts.withdraw}
-            </button>
+            {!connectedWallet ? (
+              <button
+                type="button"
+                onClick={openAuthModal}
+                className="hw-btn-orange inline-flex min-h-12 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+              >
+                <Wallet className="h-4 w-4" aria-hidden="true" />
+                {dict.common.connect}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleWithdrawUsdc()}
+                disabled={withdrawing || claimableBaseUnits <= 0n}
+                className="hw-btn-orange inline-flex min-h-12 items-center gap-2 rounded-lg px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider"
+              >
+                <ArrowDownToLine className="h-4 w-4" aria-hidden="true" />
+                {withdrawing ? dict.common.loading : dict.payouts.withdraw}
+              </button>
+            )}
           </div>
         </div>
 
@@ -277,7 +302,10 @@ export default function PayoutsDashboardPage() {
 
       {/* Creator Analytics (Sankey Revenue + D1/D7/D30 Cohorts) */}
       {user || connectedWallet ? (
-        <CreatorAnalyticsSection creatorHandleOrId={user?.id || connectedWallet || undefined} />
+        <CreatorAnalyticsSection
+          creatorHandleOrId={user?.id || connectedWallet || undefined}
+          layout="full"
+        />
       ) : null}
 
       {/* Active Subscriptions */}
@@ -314,7 +342,8 @@ export default function PayoutsDashboardPage() {
                   </strong>
                 </div>
                 <div className="mt-2 font-mono text-[11px] text-[#45494f]">
-                  Rail: {sub.paymentRail} · Expires: {formatRelativeDate(sub.expiresAt, locale)}
+                  {formatPaymentRailLabel(sub.paymentRail)} ·{" "}
+                  {formatRelativeDate(sub.expiresAt, locale)}
                 </div>
               </div>
             ))}
@@ -376,7 +405,7 @@ export default function PayoutsDashboardPage() {
                       {entry.projectSlug ? (
                         <Link
                           href={`/projects/${encodeURIComponent(entry.projectSlug)}`}
-                          className="font-bold text-[#b83600] hover:underline"
+                          className="font-bold text-[#a33000] hover:underline"
                         >
                           {entry.projectTitle || entry.projectSlug}
                         </Link>
@@ -387,7 +416,9 @@ export default function PayoutsDashboardPage() {
                     <td className="px-4 py-3 font-mono text-[#2d3138]">
                       {entry.role || entry.source}
                     </td>
-                    <td className="px-4 py-3 font-mono text-[#45494f]">{entry.paymentRail}</td>
+                    <td className="px-4 py-3 font-mono text-[#45494f]">
+                      {formatPaymentRailLabel(entry.paymentRail)}
+                    </td>
                     <td className="px-4 py-3 font-mono font-bold text-[#0b6b49]">
                       {formatUsdc(entry.amountUsdc, 2, locale)}
                     </td>

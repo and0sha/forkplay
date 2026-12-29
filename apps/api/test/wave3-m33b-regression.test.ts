@@ -1006,7 +1006,7 @@ describe("Wave 3 Milestone M3.3b Security Regression Suite (MED-02, MED-11..MED-
       createdProjectIds.push(adoptedProject.id);
       expect(adoptedProject.defaultMinUpstreamBps).toBe(1500);
 
-      // 1c. On-chain PENDING_BOND permits POST /bounties, GET /bounties/:id, and POST /forks; FROZEN rejects with 403
+      // 1c. R3-SEC-LOW-08: Non-creators get uniform 404 on PENDING_BOND projects in POST /forks, POST /bounties, and GET /bounties/:id; FROZEN rejects with 403
       const onChainPendSlug = `m33b-onchain-pend-${randomUUID().slice(0, 8)}`;
       const onChainPendId = computeOnChainProjectId(onChainPendSlug);
       const [onChainPendProj] = await db
@@ -1015,7 +1015,7 @@ describe("Wave 3 Milestone M3.3b Security Regression Suite (MED-02, MED-11..MED-
           creatorId: alice.user.id,
           slug: onChainPendSlug,
           title: "On-Chain Pending Bond Project",
-          description: "Eligible for forks and bounties before bond posting.",
+          description: "Visible only to creator/moderator before bond posting.",
           engine: "Godot 4",
           language: "GDScript",
           githubOwner: "nora-reef",
@@ -1029,7 +1029,6 @@ describe("Wave 3 Milestone M3.3b Security Regression Suite (MED-02, MED-11..MED-
       createdProjectIds.push(onChainPendProj!.id);
 
       const pendForkSlug = `m33b-pend-fork-${randomUUID().slice(0, 8)}`;
-      createdSlugs.push(pendForkSlug);
       const pendForkRes = await app.inject({
         method: "POST",
         url: `/api/projects/${onChainPendSlug}/forks`,
@@ -1037,7 +1036,7 @@ describe("Wave 3 Milestone M3.3b Security Regression Suite (MED-02, MED-11..MED-
         payload: {
           slug: pendForkSlug,
           title: "Fork on On-Chain Pending Bond",
-          description: "Should succeed on PENDING_BOND with onChainProjectId.",
+          description: "Non-creator must get 404 on PENDING_BOND even with onChainProjectId.",
           engine: "Godot 4",
           language: "GDScript",
           githubOwner: "sol-whale",
@@ -1047,10 +1046,9 @@ describe("Wave 3 Milestone M3.3b Security Regression Suite (MED-02, MED-11..MED-
           defaultMinUpstreamBps: 1000,
         },
       });
-      expect(pendForkRes.statusCode).toBe(201);
-      createdProjectIds.push(pendForkRes.json().project.id as string);
+      expect(pendForkRes.statusCode).toBe(404);
 
-      const pendBountyRes = await app.inject({
+      const pendBountyNonCreatorRes = await app.inject({
         method: "POST",
         url: "/api/bounties",
         headers: { authorization: `Bearer ${bob.token}` },
@@ -1060,7 +1058,23 @@ describe("Wave 3 Milestone M3.3b Security Regression Suite (MED-02, MED-11..MED-
           githubIssueRepo: onChainPendSlug,
           githubIssueNumber: Math.floor(100_000 + Math.random() * 800_000),
           title: "Bounty on On-Chain Pending Bond",
-          description: "Should succeed and be readable via GET /api/bounties/:id.",
+          description: "Non-creator must get 404 on PENDING_BOND.",
+          deadline: new Date(Date.now() + 7 * 86400_000).toISOString(),
+        },
+      });
+      expect(pendBountyNonCreatorRes.statusCode).toBe(404);
+
+      const pendBountyRes = await app.inject({
+        method: "POST",
+        url: "/api/bounties",
+        headers: { authorization: `Bearer ${alice.token}` },
+        payload: {
+          projectSlug: onChainPendSlug,
+          githubIssueOwner: "nora-reef",
+          githubIssueRepo: onChainPendSlug,
+          githubIssueNumber: Math.floor(100_000 + Math.random() * 800_000),
+          title: "Creator Bounty on On-Chain Pending Bond",
+          description: "Creator can create on PENDING_BOND, non-creator still gets 404.",
           deadline: new Date(Date.now() + 7 * 86400_000).toISOString(),
         },
       });
@@ -1068,12 +1082,19 @@ describe("Wave 3 Milestone M3.3b Security Regression Suite (MED-02, MED-11..MED-
       const pendBountyId = pendBountyRes.json().bounty.id as string;
       createdBountyIds.push(pendBountyId);
 
-      const pendBountyGet = await app.inject({
+      const pendBountyGetNonCreator = await app.inject({
         method: "GET",
         url: `/api/bounties/${pendBountyId}`,
         headers: { authorization: `Bearer ${dave.token}` },
       });
-      expect(pendBountyGet.statusCode).toBe(200);
+      expect(pendBountyGetNonCreator.statusCode).toBe(404);
+
+      const pendBountyGetCreator = await app.inject({
+        method: "GET",
+        url: `/api/bounties/${pendBountyId}`,
+        headers: { authorization: `Bearer ${alice.token}` },
+      });
+      expect(pendBountyGetCreator.statusCode).toBe(200);
 
       const frozenSlug = `m33b-frozen-${randomUUID().slice(0, 8)}`;
       const [frozenProj] = await db

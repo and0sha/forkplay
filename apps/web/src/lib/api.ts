@@ -491,6 +491,9 @@ export interface ProjectDetailResponse {
     subscriptionExpiresAt?: string | null;
     activeTierId?: string | null;
     vouchCount?: number;
+    liked?: boolean;
+    bookmarked?: boolean;
+    bondReleaseEligibleAt?: string | null;
   };
   openBounties?: BountyListItem[];
   curatorEntries?: Array<{
@@ -1358,6 +1361,14 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ verificationToken }),
+      },
+    ),
+
+  deleteNotificationChannel: (channel: NotificationChannel) =>
+    requestJson<{ deleted: boolean; channel: NotificationChannel }>(
+      `/api/notifications/channels/${encodeURIComponent(channel)}`,
+      {
+        method: "DELETE",
       },
     ),
 

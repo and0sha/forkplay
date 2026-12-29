@@ -83,7 +83,6 @@ describe("Gate 2 Challenger: Isolated Env & SIWE Session Unit Probes", () => {
       LOCKER_PRIVATE_KEY: `0x${"4".repeat(64)}`,
       ARBITRATOR_PRIVATE_KEY: `0x${"5".repeat(64)}`,
       SLASHER_PRIVATE_KEY: `0x${"6".repeat(64)}`,
-      RESOLVER_PRIVATE_KEY: `0x${"7".repeat(64)}`,
       MANIFEST_SIGNING_PRIVATE_KEY: "test-prod-ed25519-manifest-key",
       SESSION_SECRET: "a-very-strong-random-production-session-secret-64chars",
       GITHUB_WEBHOOK_SECRET: "prod-github-webhook-secret",
@@ -117,8 +116,12 @@ describe("Gate 2 Challenger: Isolated Env & SIWE Session Unit Probes", () => {
 
     expect(() => loadEnv({ ...baseProd, SLASHER_PRIVATE_KEY: "" })).toThrow(/SLASHER_PRIVATE_KEY/);
 
-    expect(() => loadEnv({ ...baseProd, RESOLVER_PRIVATE_KEY: "" })).toThrow(
-      /RESOLVER_PRIVATE_KEY/,
+    expect(() =>
+      loadEnv({ ...baseProd, REGISTRAR_SIGNER_PRIVATE_KEY: ANVIL_DEFAULT_KEY_0 }),
+    ).toThrow(/REGISTRAR_SIGNER_PRIVATE_KEY/);
+
+    expect(() => loadEnv({ ...baseProd, STORAGE_BACKEND: "s3", S3_PRIVATE_BUCKET: "" })).toThrow(
+      /S3_PRIVATE_BUCKET/,
     );
 
     expect(() => loadEnv({ ...baseProd, MANIFEST_SIGNING_PRIVATE_KEY: "" })).toThrow(

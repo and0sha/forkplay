@@ -407,7 +407,7 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
     expect(sandboxAttr).toContain("allow-scripts");
     expect(sandboxAttr).not.toContain("allow-same-origin");
     await dialog
-      .getByRole("button", { name: /Close dialog/i })
+      .getByRole("button", { name: /^Close$/i })
       .first()
       .click();
     await expect(dialog).toBeHidden();
@@ -427,7 +427,7 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
     expect(sqSandboxAttr).toContain("allow-pointer-lock");
     expect(sqSandboxAttr).not.toContain("allow-same-origin");
     await sqDialog
-      .getByRole("button", { name: /Close dialog/i })
+      .getByRole("button", { name: /^Close$/i })
       .first()
       .click();
     await expect(sqDialog).toBeHidden();
@@ -671,7 +671,7 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
     await expect(page.locator("#multiplayer-lobby-heading")).toHaveText("Lobby");
     await expect(page.locator("#native-deck-heading")).toHaveText("Native Deck");
     await expect(page.locator('section[aria-labelledby="native-deck-heading"]')).toContainText(
-      "Install",
+      "Download",
     );
 
     // Switch to RU
@@ -682,7 +682,7 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
     await expect(page.locator("#multiplayer-lobby-heading")).toHaveText("Лобби");
     await expect(page.locator("#native-deck-heading")).toHaveText("Десктоп");
     await expect(page.locator('section[aria-labelledby="native-deck-heading"]')).toContainText(
-      "Установить",
+      "Скачать",
     );
 
     // Switch to JA
@@ -693,7 +693,7 @@ test.describe("Scenario 9 — ForkPlay v3 Features (Neural Search, SDK v2.0, Ana
     await expect(page.locator("#multiplayer-lobby-heading")).toHaveText("ロビー");
     await expect(page.locator("#native-deck-heading")).toHaveText("ネイティブ");
     await expect(page.locator('section[aria-labelledby="native-deck-heading"]')).toContainText(
-      "導入",
+      "入手",
     );
 
     // Restore EN

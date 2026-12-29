@@ -407,6 +407,12 @@ contract BountyEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             emit ChallengeBondForfeited(bountyId, challenger, bond);
         }
 
+        if (block.timestamp < pc.executableAt) {
+            pc.challenged = false;
+            emit BountyChallengeResolved(bountyId, false);
+            return;
+        }
+
         address[] memory recipients = pc.recipients;
         uint16[] memory bps = pc.bps;
         uint256 prNumber = pc.prNumber;

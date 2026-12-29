@@ -1,12 +1,36 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { Bell, Check, Mail, Send, Wallet, Webhook } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Bell, Check, Edit3, Mail, RefreshCw, Send, Trash2, Wallet, Webhook } from "lucide-react";
 import type { NotificationChannel } from "@forkplay/shared";
 import { api, type NotificationChannelConfigItem, type NotificationItem } from "@/lib/api";
 import { cn, formatNotificationType, formatRelativeDate } from "@/lib/utils";
+import { playKeyClick } from "@/lib/sfx";
 import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
+
+function maskTarget(channel: NotificationChannel, raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "—";
+  if (channel === "EMAIL") {
+    const at = trimmed.indexOf("@");
+    if (at > 1) {
+      return `${trimmed[0]}***${trimmed.slice(at)}`;
+    }
+    return trimmed;
+  }
+  if (channel === "TELEGRAM") {
+    if (trimmed.length <= 4) return `${trimmed[0] ?? "*"}***`;
+    return `${trimmed.slice(0, 3)}***${trimmed.slice(-2)}`;
+  }
+  try {
+    const u = new URL(trimmed);
+    const pathPart = u.pathname.length > 8 ? `${u.pathname.slice(0, 6)}…` : u.pathname;
+    return `${u.origin}${pathPart}`;
+  } catch {
+    return trimmed.length > 24 ? `${trimmed.slice(0, 20)}…` : trimmed;
+  }
+}
 
 export default function NotificationsPage() {
   const { user, openAuthModal, refreshNotifications } = useAuth();
@@ -18,8 +42,8 @@ export default function NotificationsPage() {
   const [feedback, setFeedback] = useState<string | null>(null);
 
   useEffect(() => {
-    document.title = "Notifications — ForkPlay";
-  }, []);
+    document.title = `${dict.notifications.title} — ForkPlay`;
+  }, [dict.notifications.title]);
 
   const [channel, setChannel] = useState<NotificationChannel>("WEBHOOK");
   const [target, setTarget] = useState("");
@@ -28,6 +52,12 @@ export default function NotificationsPage() {
   const [savingConfig, setSavingConfig] = useState(false);
   const [verifyTokens, setVerifyTokens] = useState<Record<string, string>>({});
   const [verifyingChannel, setVerifyingChannel] = useState<string | null>(null);
+  const [confirmRemoveChannel, setConfirmRemoveChannel] = useState<NotificationChannel | null>(
+    null,
+  );
+  const [removingChannel, setRemovingChannel] = useState<NotificationChannel | null>(null);
+  const [resendingChannel, setResendingChannel] = useState<NotificationChannel | null>(null);
+  const targetInputRef = useRef<HTMLInputElement>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -37,11 +67,11 @@ export default function NotificationsPage() {
       setItems(res.notifications);
       setConfigs(res.channelConfigs);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Sign in to view your notifications.");
+      setError(err instanceof Error ? err.message : dict.notifications.title);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [dict.notifications.title]);
 
   useEffect(() => {
     if (user) {
@@ -78,9 +108,9 @@ export default function NotificationsPage() {
         setVerifyTokens((prev) => ({ ...prev, [channel]: res.verificationTokenPreview! }));
       }
       setFeedback(
-        res.verificationRequired && res.verificationInstructions
-          ? res.verificationInstructions
-          : `Saved ${channel} notification channel.`,
+        res.verificationRequired
+          ? dict.notifications.verifyInstructions
+          : `${channel}: ${dict.notifications.active}`,
       );
       setTarget("");
       setSecret("");
@@ -89,6 +119,52 @@ export default function NotificationsPage() {
       setError(err instanceof Error ? err.message : "Failed to save channel config");
     } finally {
       setSavingConfig(false);
+    }
+  }
+
+  async function handleResendChannel(cfg: NotificationChannelConfigItem) {
+    setResendingChannel(cfg.channel);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await api.updateNotificationChannel({
+        channel: cfg.channel,
+        endpointOrTarget: cfg.endpointOrTarget,
+        enabled: cfg.enabled,
+      });
+      if (res.verificationTokenPreview) {
+        setVerifyTokens((prev) => ({ ...prev, [cfg.channel]: res.verificationTokenPreview! }));
+      }
+      setFeedback(dict.notifications.verifyInstructions);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Resend failed");
+    } finally {
+      setResendingChannel(null);
+    }
+  }
+
+  function handleEditChannel(cfg: NotificationChannelConfigItem) {
+    playKeyClick();
+    setChannel(cfg.channel);
+    setTarget(cfg.endpointOrTarget);
+    setEnabled(cfg.enabled);
+    targetInputRef.current?.focus();
+  }
+
+  async function handleRemoveChannel(ch: NotificationChannel) {
+    setRemovingChannel(ch);
+    setError(null);
+    setFeedback(null);
+    try {
+      await api.deleteNotificationChannel(ch);
+      setConfirmRemoveChannel(null);
+      setFeedback(`${ch}: ${dict.notifications.remove}`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove channel");
+    } finally {
+      setRemovingChannel(null);
     }
   }
 
@@ -118,23 +194,19 @@ export default function NotificationsPage() {
     <div className="space-y-6">
       <div className="hw-plate p-5">
         <h1 className="flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
-          <Bell className="h-6 w-6 text-[#b83600]" aria-hidden="true" />
+          <Bell className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
           <span>{dict.notifications.title}</span>
         </h1>
         <p className="mt-1 text-sm text-[#45494f]">
-          Forks, bounties, new pledges, and release updates.
+          {dict.notifications.inbox} · {dict.notifications.channels}
         </p>
       </div>
 
       {!user ? (
         <div className="hw-plate flex flex-wrap items-center justify-between gap-4 p-6">
           <div className="space-y-1">
-            <h2 className="text-base font-bold text-[#181a1d]">
-              Sign In to View Your Notifications
-            </h2>
-            <p className="text-sm text-[#45494f]">
-              Inspect your inbox and configure Webhook, Telegram, or Email delivery alerts.
-            </p>
+            <h2 className="text-base font-bold text-[#181a1d]">{dict.notifications.title}</h2>
+            <p className="text-sm text-[#45494f]">{dict.notifications.channels}</p>
           </div>
           <button
             type="button"
@@ -142,7 +214,7 @@ export default function NotificationsPage() {
             className="hw-btn-orange inline-flex min-h-10 items-center gap-2 rounded-lg px-5 py-2 font-mono text-xs font-bold uppercase"
           >
             <Wallet className="h-4 w-4" aria-hidden="true" />
-            Sign In
+            {dict.nav.signIn}
           </button>
         </div>
       ) : (
@@ -173,21 +245,19 @@ export default function NotificationsPage() {
               {loading ? (
                 <div className="hw-plate h-48 animate-pulse" />
               ) : items.length === 0 ? (
-                <div className="hw-plate p-6 text-sm text-[#45494f]">
-                  Your notification inbox is empty.
-                </div>
+                <div className="hw-plate p-6 text-sm text-[#45494f]">—</div>
               ) : (
                 <ul className="space-y-2.5">
                   {items.map((item) => (
                     <li
                       key={item.id}
-                      className={cn("hw-plate p-4", !item.isRead && "border-[#b83600]")}
+                      className={cn("hw-plate p-4", !item.isRead && "border-[#a33000]")}
                     >
                       <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2 text-xs">
                             <span className="rounded bg-[#25282c] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#ffd400]">
-                              {formatNotificationType(item.type)}
+                              {formatNotificationType(item.type, locale)}
                             </span>
                             <span className="font-mono text-[#45494f]">
                               {formatRelativeDate(item.createdAt, locale)}
@@ -201,7 +271,7 @@ export default function NotificationsPage() {
                           <button
                             type="button"
                             onClick={() => void handleMarkRead(item.id)}
-                            className="hw-btn-orange inline-flex items-center gap-1 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
+                            className="hw-btn-orange inline-flex min-h-8 items-center gap-1 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
                           >
                             <Check className="h-3.5 w-3.5" aria-hidden="true" />
                             {dict.notifications.markRead}
@@ -229,7 +299,7 @@ export default function NotificationsPage() {
                       htmlFor="notif-ch"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                     >
-                      Channel
+                      {dict.notifications.channel}
                     </label>
                     <select
                       id="notif-ch"
@@ -247,9 +317,10 @@ export default function NotificationsPage() {
                       htmlFor="notif-target"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                     >
-                      Endpoint URL / Chat ID / Email
+                      {dict.notifications.endpointPlaceholder}
                     </label>
                     <input
+                      ref={targetInputRef}
                       id="notif-target"
                       required
                       value={target}
@@ -269,7 +340,7 @@ export default function NotificationsPage() {
                       htmlFor="notif-secret"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                     >
-                      HMAC Secret / Bot Token (optional)
+                      {dict.notifications.secretPlaceholder}
                     </label>
                     <input
                       id="notif-secret"
@@ -285,7 +356,7 @@ export default function NotificationsPage() {
                       checked={enabled}
                       onChange={(e) => setEnabled(e.target.checked)}
                     />
-                    <span>Channel Enabled</span>
+                    <span>{dict.notifications.active}</span>
                   </label>
                   <button
                     type="submit"
@@ -309,7 +380,7 @@ export default function NotificationsPage() {
                       const statusClass = !c.enabled
                         ? "font-mono text-[#4e5258]"
                         : requiresVerify
-                          ? "font-mono font-bold text-[#9e7b00]"
+                          ? "font-mono font-bold text-[#5c3d00]"
                           : "font-mono font-bold text-[#0b6b49]";
 
                       return (
@@ -321,18 +392,77 @@ export default function NotificationsPage() {
                             <span className="flex items-center gap-1.5 font-mono font-bold text-[#181a1d]">
                               {c.channel === "WEBHOOK" ? (
                                 <Webhook
-                                  className="h-3.5 w-3.5 text-[#b83600]"
+                                  className="h-3.5 w-3.5 text-[#a33000]"
                                   aria-hidden="true"
                                 />
                               ) : c.channel === "TELEGRAM" ? (
-                                <Send className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                                <Send className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
                               ) : (
-                                <Mail className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                                <Mail className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
                               )}
                               {c.channel}
                             </span>
                             <span className={statusClass}>{statusLabel}</span>
                           </div>
+
+                          <div className="truncate font-mono text-[11px] text-[#45494f]">
+                            {maskTarget(c.channel, c.endpointOrTarget)}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {requiresVerify ? (
+                              <button
+                                type="button"
+                                disabled={resendingChannel === c.channel}
+                                onClick={() => void handleResendChannel(c)}
+                                className="hw-btn-pill inline-flex min-h-7 items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-bold uppercase"
+                              >
+                                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                                {dict.notifications.resend}
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              onClick={() => handleEditChannel(c)}
+                              className="hw-btn-pill inline-flex min-h-7 items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-bold uppercase"
+                            >
+                              <Edit3 className="h-3 w-3" aria-hidden="true" />
+                              {dict.notifications.edit}
+                            </button>
+                            {confirmRemoveChannel === c.channel ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={removingChannel === c.channel}
+                                  onClick={() => void handleRemoveChannel(c.channel)}
+                                  aria-label={dict.notifications.confirmRemove}
+                                  className="hw-btn-danger inline-flex min-h-7 items-center rounded px-2 py-0.5 font-mono text-[10px] font-bold uppercase"
+                                >
+                                  {dict.common.confirmDelete}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRemoveChannel(null)}
+                                  className="hw-btn-pill inline-flex min-h-7 items-center rounded px-2 py-0.5 font-mono text-[10px] font-bold uppercase"
+                                >
+                                  {dict.common.cancel}
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playKeyClick();
+                                  setConfirmRemoveChannel(c.channel);
+                                }}
+                                className="hw-btn-pill inline-flex min-h-7 items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#841426]"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                {dict.notifications.remove}
+                              </button>
+                            )}
+                          </div>
+
                           {requiresVerify ? (
                             <div className="flex items-center gap-1.5">
                               <input

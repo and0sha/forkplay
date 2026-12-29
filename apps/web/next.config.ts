@@ -47,6 +47,15 @@ const rpcOrigins = uniqueTokens([
   ...(isDev ? ["http://127.0.0.1:8545", "http://localhost:8545"] : []),
 ]);
 
+const allowInsecureWs =
+  isDev ||
+  [
+    process.env.SANDBOX_PUBLIC_URL,
+    process.env.NEXT_PUBLIC_SANDBOX_URL,
+    process.env.API_PUBLIC_URL,
+    process.env.NEXT_PUBLIC_API_URL,
+  ].some((u) => Boolean(u?.trim().startsWith("http://")));
+
 const cspHeader = [
   "default-src 'self'",
   isDev ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'" : "script-src 'self' 'unsafe-inline'",
@@ -63,7 +72,8 @@ const cspHeader = [
     "'self'",
     apiPublicOrigin,
     sandboxOrigin,
-    ...(isDev ? ["http://127.0.0.1:3001", "http://localhost:3001", "ws:"] : []),
+    ...(isDev ? ["http://127.0.0.1:3001", "http://localhost:3001"] : []),
+    ...(allowInsecureWs ? ["ws:"] : []),
     rpcOrigins,
     "wss:",
     "https:",

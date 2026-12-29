@@ -210,11 +210,15 @@ export async function resolveImageBytes(input: {
 
     const baseMime = (assetRow.mimeType || "").split(";")[0]!.trim().toLowerCase();
     const detail = (assetRow.scanDetailJson ?? {}) as { purpose?: string };
+    const strippedKey = safeKey.replace(/^(?:quarantine|clean)\//, "");
+    const hasImageKeyPrefix =
+      strippedKey.startsWith("cover_image/") || strippedKey.startsWith("media_screenshot/");
     if (
       !baseMime.startsWith("image/") ||
       (detail.purpose !== undefined &&
         detail.purpose !== "COVER_IMAGE" &&
-        detail.purpose !== "MEDIA_SCREENSHOT")
+        detail.purpose !== "MEDIA_SCREENSHOT") ||
+      !hasImageKeyPrefix
     ) {
       throw new AppError(
         400,

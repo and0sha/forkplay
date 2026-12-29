@@ -149,13 +149,13 @@ test.describe("Scenario 8 — Platform v2 Features (Sandbox, Media, Social, Fork
     expect(sandboxAttr).toContain("allow-scripts");
     expect(sandboxAttr).not.toContain("allow-same-origin");
 
-    // Verify interactive canvas renders inside sandbox iframe & GAME_READY activates LIVE TELEMETRY
+    // Verify interactive canvas renders inside sandbox iframe & GAME_READY activates LIVE
     const frame = dialog.frameLocator("iframe[sandbox]");
     await expect(frame.locator("canvas").first()).toBeVisible({ timeout: 15_000 });
-    await expect(dialog).toContainText(/LIVE TELEMETRY/i, { timeout: 15_000 });
+    await expect(dialog.getByText(/^LIVE$/i)).toBeVisible({ timeout: 15_000 });
 
     await dialog
-      .getByRole("button", { name: /Close dialog/i })
+      .getByRole("button", { name: /^Close$/i })
       .first()
       .click();
     await expect(dialog).toBeHidden();
@@ -179,9 +179,9 @@ test.describe("Scenario 8 — Platform v2 Features (Sandbox, Media, Social, Fork
     await expect(hubDialog.frameLocator("iframe[sandbox]").locator("canvas").first()).toBeVisible({
       timeout: 15_000,
     });
-    await expect(hubDialog).toContainText(/LIVE TELEMETRY/i, { timeout: 15_000 });
+    await expect(hubDialog.getByText(/^LIVE$/i)).toBeVisible({ timeout: 15_000 });
     await hubDialog
-      .getByRole("button", { name: /Close dialog/i })
+      .getByRole("button", { name: /^Close$/i })
       .first()
       .click();
 
@@ -345,7 +345,7 @@ test.describe("Scenario 8 — Platform v2 Features (Sandbox, Media, Social, Fork
     await expect(dialog.locator("#rel-url")).toHaveValue(/\/api\/uploads\/files\//);
     await expect(dialog.locator("#rel-sha")).toHaveValue(/^[0-9a-f]{64}$/);
 
-    await dialog.getByRole("button", { name: /^Publish Release$/i }).click();
+    await dialog.getByRole("button", { name: /^Add Release$/i }).click();
     await expect(dialog).toBeHidden({ timeout: 15_000 });
     await expect(page.locator("body")).toContainText(`Clean Upload ${versionTag}`);
 

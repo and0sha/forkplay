@@ -4,6 +4,7 @@ import {
   ApiErrorCode,
   buildBountyPrSigningMessage,
   computeOnChainProjectId,
+  computeRequiredUpstreamBps,
   MAX_DAG_DEPTH,
   MAX_UPSTREAM_BPS,
   RegisterForkRequestSchema,
@@ -34,7 +35,6 @@ import { recalculateProjectDiscoveryScore } from "../services/discovery.js";
 import { dispatchNotification } from "../services/notifications/dispatcher.js";
 import { upsertProjectFingerprint } from "../services/provenance.js";
 import { recordServerInteractionBestEffort } from "../services/recommendations.js";
-import { upsertProjectEmbedding } from "../services/semantic-search.js";
 import { AppError } from "../utils/errors.js";
 import { buildForkPlayManifestJsonSchema, buildOpenApiDocument } from "../utils/schemas.js";
 import {
@@ -44,6 +44,8 @@ import {
   getProjectBySlugOrThrow,
   getProjectPayoutAddress,
   isProjectVisibleToCaller,
+  resolveRootInfoForProject,
+  upsertProjectEmbeddingBounded,
 } from "./helpers.js";
 
 function deriveNeutralAgentDefaults(engine: string, language: string) {
@@ -405,10 +407,7 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
         `Cannot fork ${parentProject.discoveryStatus} project "${parentSlug}"`,
       );
     }
-    if (
-      parentProject.discoveryStatus !== "PUBLIC" &&
-      !(parentProject.discoveryStatus === "PENDING_BOND" && Boolean(parentProject.onChainProjectId))
-    ) {
+    if (parentProject.discoveryStatus !== "PUBLIC") {
       assertProjectVisibleToCaller(parentProject, user);
     }
     const body = RegisterForkRequestSchema.parse(request.body);
@@ -507,6 +506,20 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
         400,
         ApiErrorCode.VALIDATION_ERROR,
         `Maximum DAG depth (${MAX_DAG_DEPTH}) exceeded`,
+      );
+    }
+
+    const rootInfo = await resolveRootInfoForProject(parentProject.id);
+    const requiredUpstreamBps = computeRequiredUpstreamBps(
+      rootInfo.depth + 1,
+      rootInfo.effectiveMinUpstreamBps,
+      rootInfo.rootMinUpstreamBps,
+    );
+    if (body.upstreamBps < requiredUpstreamBps) {
+      throw new AppError(
+        400,
+        ApiErrorCode.VALIDATION_ERROR,
+        `upstreamBps (${body.upstreamBps}) is below required minimum (${requiredUpstreamBps}) for fork depth ${rootInfo.depth + 1}`,
       );
     }
 
@@ -726,7 +739,7 @@ export async function forkRoutes(app: FastifyInstance): Promise<void> {
     });
 
     await recalculateProjectDiscoveryScore(db, created.childProject.id);
-    await upsertProjectEmbedding(db, created.childProject.id).catch(() => undefined);
+    await upsertProjectEmbeddingBounded(created.childProject.id);
     await recordServerInteractionBestEffort({
       userId: user.id,
       projectId: parentProject.id,

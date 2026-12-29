@@ -78,13 +78,24 @@ export default function CreatorProfilePage() {
   const payoutMatchesUserWallet = Boolean(
     user?.walletAddress && user.walletAddress.toLowerCase() === normalizedPayoutInput,
   );
-  const payoutChanged =
-    normalizedPayoutInput !== savedPayoutAddress.trim().toLowerCase() || !payoutMatchesUserWallet;
+  const payoutUnchanged =
+    Boolean(savedPayoutAddress.trim()) &&
+    normalizedPayoutInput === savedPayoutAddress.trim().toLowerCase();
+  const payoutChanged = !payoutUnchanged;
   const needsPayoutSignature =
     Boolean(user) && Boolean(normalizedPayoutInput) && !payoutMatchesUserWallet && payoutChanged;
+  const connectedMatchesNewPayout = Boolean(
+    walletAddress && walletAddress.toLowerCase() === normalizedPayoutInput,
+  );
 
   async function handleSignPayoutAddress() {
     if (!user || !normalizedPayoutInput) return;
+    if (!connectedMatchesNewPayout) {
+      setError(
+        `${dict.creator.sigRequired}: ${shortenAddress(normalizedPayoutInput, 6)} (${dict.account.switchChain})`,
+      );
+      return;
+    }
     setSigningPayout(true);
     setError(null);
     try {
@@ -105,13 +116,15 @@ export default function CreatorProfilePage() {
     setFeedback(null);
     try {
       let sig = payoutSignature.trim() || undefined;
-      if (!payoutMatchesUserWallet && !sig && user) {
-        if (walletAddress && walletAddress.toLowerCase() === normalizedPayoutInput) {
+      if (needsPayoutSignature && !sig && user) {
+        if (connectedMatchesNewPayout) {
           const message = buildCreatorPayoutSigningMessage(user.id, normalizedPayoutInput);
           sig = await signMessageAsync({ message });
           setPayoutSignature(sig);
         } else {
-          throw new Error(dict.creator.sigRequired);
+          throw new Error(
+            `${dict.creator.sigRequired}: ${shortenAddress(normalizedPayoutInput, 6)}`,
+          );
         }
       }
 
@@ -177,7 +190,7 @@ export default function CreatorProfilePage() {
             </p>
             <div className="flex flex-wrap items-center gap-2.5 pt-1 font-mono text-xs text-[#45494f]">
               <span className="inline-flex items-center gap-1.5 font-semibold text-[#181a1d]">
-                <Wallet className="h-3.5 w-3.5 text-[#b83600]" aria-hidden="true" />
+                <Wallet className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
                 {shortenAddress(data.profile?.payoutAddress || creatorUser.walletAddress, 6)}
               </span>
               {creatorUser.telegramUsername || creatorUser.tonWalletAddress ? (
@@ -211,7 +224,7 @@ export default function CreatorProfilePage() {
                   href={toSafeHref(data.profile.websiteUrl) ?? "#"}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 font-bold text-[#b83600] hover:underline"
+                  className="inline-flex items-center gap-1 font-bold text-[#a33000] hover:underline"
                 >
                   Site <ExternalLink className="h-3 w-3" aria-hidden="true" />
                 </a>
@@ -282,7 +295,7 @@ export default function CreatorProfilePage() {
             </h2>
             <Link
               href="/dashboard/payouts"
-              className="font-mono text-xs font-bold uppercase text-[#b83600] hover:underline"
+              className="font-mono text-xs font-bold uppercase text-[#a33000] hover:underline"
             >
               Payouts →
             </Link>
@@ -332,13 +345,18 @@ export default function CreatorProfilePage() {
                   </label>
                   <button
                     type="button"
-                    disabled={signingPayout || !walletAddress}
+                    disabled={signingPayout || !connectedMatchesNewPayout}
                     onClick={() => void handleSignPayoutAddress()}
                     className="hw-btn-pill min-h-8 rounded-lg px-3 font-mono text-[11px] font-bold uppercase"
                   >
                     {signingPayout ? dict.common.loading : dict.creator.signPayout}
                   </button>
                 </div>
+                {!connectedMatchesNewPayout ? (
+                  <p className="font-mono text-[11px] font-medium text-[#5c3d00]">
+                    {dict.creator.sigRequired}: {shortenAddress(normalizedPayoutInput, 6)}
+                  </p>
+                ) : null}
                 <input
                   id="cr-payout-sig"
                   value={payoutSignature}

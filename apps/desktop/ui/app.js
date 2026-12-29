@@ -1,3 +1,5 @@
+const LANG_STORAGE_KEY = "forkplay.desktop.lang";
+
 const I18N = {
   en: {
     nativeDeck: "Native Deck",
@@ -15,6 +17,17 @@ const I18N = {
     running: "Running",
     online: "ONLINE",
     offline: "OFFLINE",
+    probing: "PROBING...",
+    ready: "READY",
+    launching: "LAUNCHING",
+    stopped: "STOPPED",
+    shaOk: "SHA OK",
+    openingWeb: "OPENING WEB...",
+    heartbeat: "HEARTBEAT",
+    verifiedSuffix: "verified",
+    exited: "EXITED",
+    ipcOffline: "OFFLINE · Desktop bridge unavailable",
+    errorPrefix: "ERR",
     empty: "No native cartridges installed yet.",
   },
   ru: {
@@ -33,6 +46,17 @@ const I18N = {
     running: "Запущено",
     online: "ОНЛАЙН",
     offline: "ОФЛАЙН",
+    probing: "ПРОВЕРКА...",
+    ready: "ГОТОВ",
+    launching: "ЗАПУСК",
+    stopped: "ОСТАНОВЛЕНО",
+    shaOk: "SHA ОК",
+    openingWeb: "ОТКРЫТИЕ...",
+    heartbeat: "СИГНАЛ",
+    verifiedSuffix: "учтено",
+    exited: "ВЫХОД",
+    ipcOffline: "ОФЛАЙН · Нет связи с оболочкой",
+    errorPrefix: "ОШИБКА",
     empty: "Нативные картриджи ещё не установлены.",
   },
   ja: {
@@ -51,16 +75,61 @@ const I18N = {
     running: "実行中",
     online: "接続中",
     offline: "オフライン",
+    probing: "確認中...",
+    ready: "待機中",
+    launching: "起動中",
+    stopped: "停止済",
+    shaOk: "SHA一致",
+    openingWeb: "接続中...",
+    heartbeat: "計測",
+    verifiedSuffix: "検証済",
+    exited: "終了",
+    ipcOffline: "オフライン · ブリッジ未接続",
+    errorPrefix: "エラー",
     empty: "ネイティブゲーム未導入",
   },
 };
 
-let currentLang = "en";
+function loadSavedLang() {
+  try {
+    const saved = window.localStorage.getItem(LANG_STORAGE_KEY);
+    if (saved && Object.prototype.hasOwnProperty.call(I18N, saved)) {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+  return "en";
+}
+
+function saveLang(lang) {
+  try {
+    window.localStorage.setItem(LANG_STORAGE_KEY, lang);
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+}
+
+let currentLang = loadSavedLang();
 let cachedGames = [];
 let cachedSessions = [];
+let lastPlatformOnline = null;
+let lastTotalSecs = 0;
+let lastLogRenderer = () => t("ready");
 
 function t(key) {
   return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
+}
+
+function formatPlaytime(totalSeconds) {
+  const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const hours = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  const remSecs = secs % 60;
+  if (hours > 0) {
+    return `${hours}h ${mins}m`;
+  }
+  return `${mins}m ${remSecs}s`;
 }
 
 async function tauriInvoke(cmd, args) {
@@ -103,11 +172,29 @@ async function tauriListen(eventName, handler) {
   return null;
 }
 
-function setLog(msg) {
-  document.getElementById("status-log").textContent = msg;
+function setLog(rendererOrMsg) {
+  if (typeof rendererOrMsg === "function") {
+    lastLogRenderer = rendererOrMsg;
+  } else {
+    lastLogRenderer = () => String(rendererOrMsg);
+  }
+  document.getElementById("status-log").textContent = lastLogRenderer();
+}
+
+function updatePlatformLcd() {
+  const el = document.getElementById("lcd-platform");
+  if (!el) return;
+  if (lastPlatformOnline === true) {
+    el.textContent = t("online");
+  } else if (lastPlatformOnline === false) {
+    el.textContent = t("offline");
+  } else {
+    el.textContent = t("probing");
+  }
 }
 
 function applyLanguage() {
+  document.documentElement.lang = currentLang;
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const key = el.getAttribute("data-i18n");
     if (key) el.textContent = t(key);
@@ -118,6 +205,9 @@ function applyLanguage() {
       btn.getAttribute("data-lang") === currentLang ? "true" : "false",
     );
   });
+  updatePlatformLcd();
+  document.getElementById("lcd-playtime").textContent = formatPlaytime(lastTotalSecs);
+  document.getElementById("status-log").textContent = lastLogRenderer();
   renderGames();
 }
 
@@ -147,7 +237,7 @@ function renderGames() {
     const head = document.createElement("div");
     head.className = "card-head";
     const titleEl = document.createElement("strong");
-    titleEl.textContent = game.slug;
+    titleEl.textContent = game.title || game.slug;
     const pillEl = document.createElement("span");
     pillEl.className = `pill ${pillClass}`;
     pillEl.textContent = pillLabel;
@@ -199,21 +289,24 @@ async function refreshDeck() {
     ]);
     cachedGames = games || [];
     cachedSessions = sessions || [];
+    lastPlatformOnline = Boolean(status.platformOnline);
 
     document.getElementById("endpoint-readout").textContent =
       `WEB ${status.webBaseUrl} · API ${status.apiBaseUrl}`;
-    document.getElementById("lcd-platform").textContent = status.platformOnline
-      ? t("online")
-      : t("offline");
+    updatePlatformLcd();
     document.getElementById("lcd-installed").textContent = String(status.installedCount);
     document.getElementById("lcd-active").textContent = String(status.activeSessionCount);
     document.getElementById("install-root-label").textContent = status.installRoot;
 
-    const totalSecs = cachedSessions.reduce((acc, s) => acc + (s.elapsedSeconds || 0), 0);
-    document.getElementById("lcd-playtime").textContent = `${totalSecs}s`;
+    lastTotalSecs = cachedSessions.reduce((acc, s) => acc + (s.elapsedSeconds || 0), 0);
+    document.getElementById("lcd-playtime").textContent = formatPlaytime(lastTotalSecs);
     renderGames();
   } catch (err) {
-    setLog(`IPC: ${err && err.message ? err.message : String(err)}`);
+    lastPlatformOnline = false;
+    updatePlatformLcd();
+    document.getElementById("lcd-playtime").textContent = formatPlaytime(lastTotalSecs);
+    const detail = err && err.message ? err.message : String(err);
+    setLog(() => `${t("ipcOffline")} (${detail})`);
     renderGames();
   }
 }
@@ -227,53 +320,64 @@ document.getElementById("games-container").addEventListener("click", async (even
 
   try {
     if (action === "launch") {
-      setLog(`LAUNCH ${slug}...`);
+      setLog(() => `${t("launching")} ${slug}...`);
       await tauriInvoke("launch_native_game", { slug });
-      setLog(`RUNNING ${slug}`);
+      setLog(() => `${t("running")} ${slug}`);
     } else if (action === "stop") {
       await tauriInvoke("stop_native_game", { slug });
-      setLog(`STOPPED ${slug}`);
+      setLog(() => `${t("stopped")} ${slug}`);
     } else if (action === "verify") {
       const receipt = await tauriInvoke("verify_installed_game", { slug });
-      setLog(`SHA OK ${slug} (${receipt.entrypointSha256.slice(0, 12)}…)`);
+      const shortSha = receipt.entrypointSha256.slice(0, 12);
+      setLog(() => `${t("shaOk")} ${slug} (${shortSha}…)`);
     }
   } catch (err) {
-    setLog(`ERR: ${err && err.message ? err.message : JSON.stringify(err)}`);
+    const detail = err && err.message ? err.message : JSON.stringify(err);
+    setLog(() => `${t("errorPrefix")}: ${detail}`);
   }
   await refreshDeck();
 });
 
 document.querySelectorAll("[data-lang]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    currentLang = btn.getAttribute("data-lang") || "en";
-    applyLanguage();
+    const nextLang = btn.getAttribute("data-lang") || "en";
+    if (Object.prototype.hasOwnProperty.call(I18N, nextLang)) {
+      currentLang = nextLang;
+      saveLang(currentLang);
+      applyLanguage();
+    }
   });
 });
 
 document.getElementById("btn-retry").addEventListener("click", async () => {
-  setLog("PROBING...");
+  setLog(() => t("probing"));
   await refreshDeck();
 });
 
 document.getElementById("btn-open-web").addEventListener("click", async () => {
   try {
     const opened = await tauriInvoke("open_platform_view", {});
-    setLog(opened ? "OPENING PLATFORM..." : t("offline"));
+    setLog(() => (opened ? t("openingWeb") : t("offline")));
   } catch (err) {
-    setLog(`ERR: ${err && err.message ? err.message : String(err)}`);
+    const detail = err && err.message ? err.message : String(err);
+    setLog(() => `${t("errorPrefix")}: ${detail}`);
   }
 });
 
 void tauriListen("forkplay://playtime-update", (ev) => {
   const p = (ev && ev.payload) || {};
-  document.getElementById("lcd-playtime").textContent = `${p.elapsedSeconds || 0}s`;
-  setLog(`HEARTBEAT ${p.slug} (${p.verifiedPlaytimeSeconds || 0}s verified)`);
+  lastTotalSecs = p.elapsedSeconds || 0;
+  document.getElementById("lcd-playtime").textContent = formatPlaytime(lastTotalSecs);
+  const verifiedSecs = formatPlaytime(p.verifiedPlaytimeSeconds || 0);
+  setLog(() => `${t("heartbeat")} ${p.slug} (${verifiedSecs} ${t("verifiedSuffix")})`);
 }).catch(() => undefined);
 
 void tauriListen("forkplay://game-exited", (ev) => {
   const p = (ev && ev.payload) || {};
-  setLog(`EXITED ${p.slug} (${p.elapsedSeconds || 0}s)`);
+  const elapsed = formatPlaytime(p.elapsedSeconds || 0);
+  setLog(() => `${t("exited")} ${p.slug} (${elapsed})`);
   void refreshDeck();
 }).catch(() => undefined);
 
+applyLanguage();
 void refreshDeck();

@@ -255,23 +255,37 @@ describe("Object Storage, AV Scanner & Dual-Mode Visual Search", () => {
     const s3 = new S3R2StorageAdapter({
       endpoint: "https://example-account.r2.cloudflarestorage.com",
       bucket: "forkplay-assets",
+      privateBucket: "forkplay-private-assets",
       region: "auto",
       accessKeyId: "AKIAEXAMPLEKEY",
       secretAccessKey: "examplesecretkey1234567890",
       publicBaseUrl: "https://cdn.forkplay.example",
     });
 
-    const presigned = await s3.createPresignedUploadUrl({
-      key: "build_binary/2026-12/coral-build.zip",
+    const presignedPrivate = await s3.createPresignedUploadUrl({
+      key: "quarantine/build_binary/2026-12/coral-build.zip",
       contentType: "application/zip",
       sizeBytes: 1024,
+      purpose: "BUILD_BINARY",
     });
-    expect(presigned.storageBackend).toBe("S3_R2");
-    expect(presigned.method).toBe("PUT");
-    expect(presigned.uploadUrl).toContain("X-Amz-Algorithm=AWS4-HMAC-SHA256");
-    expect(presigned.uploadUrl).toContain("X-Amz-Signature=");
-    expect(presigned.publicUrl).toBe(
-      "https://cdn.forkplay.example/build_binary/2026-12/coral-build.zip",
+    expect(presignedPrivate.storageBackend).toBe("S3_R2");
+    expect(presignedPrivate.method).toBe("PUT");
+    expect(presignedPrivate.uploadUrl).toContain("forkplay-private-assets");
+    expect(presignedPrivate.uploadUrl).toContain("X-Amz-Algorithm=AWS4-HMAC-SHA256");
+    expect(presignedPrivate.uploadUrl).toContain("X-Amz-Signature=");
+    expect(presignedPrivate.publicUrl).toBe(
+      "/api/uploads/files/quarantine/build_binary/2026-12/coral-build.zip",
+    );
+
+    const presignedPublic = await s3.createPresignedUploadUrl({
+      key: "clean/cover_image/2026-12/coral-cover.png",
+      contentType: "image/png",
+      sizeBytes: 1024,
+      purpose: "COVER_IMAGE",
+    });
+    expect(presignedPublic.uploadUrl).toContain("/forkplay-assets/");
+    expect(presignedPublic.publicUrl).toBe(
+      "https://cdn.forkplay.example/clean/cover_image/2026-12/coral-cover.png",
     );
   });
 

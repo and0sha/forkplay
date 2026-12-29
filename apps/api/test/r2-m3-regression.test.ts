@@ -161,6 +161,7 @@ describe("Round 2 — Milestone M3 Security Perimeter Regressions", () => {
       { body: Buffer; contentType: string; disposition?: string }
     >();
     const copyHeadersSeen: Array<Record<string, string>> = [];
+    const putHeadersSeen: Array<Record<string, string>> = [];
 
     const origBackend = env.STORAGE_BACKEND;
     const origEndpoint = env.S3_ENDPOINT;
@@ -201,6 +202,23 @@ describe("Round 2 — Milestone M3 Security Perimeter Regressions", () => {
             s3Objects.set(key, { body: srcObj.body, contentType: ct, disposition: disp });
             return new Response("", { status: 200 });
           }
+          const ct = hdrs.get("content-type") ?? "application/octet-stream";
+          const disp = hdrs.get("content-disposition") ?? undefined;
+          const rawBody = init?.body;
+          const bodyBuf = Buffer.isBuffer(rawBody)
+            ? rawBody
+            : rawBody instanceof Uint8Array
+              ? Buffer.from(rawBody)
+              : rawBody instanceof ArrayBuffer
+                ? Buffer.from(new Uint8Array(rawBody))
+                : typeof rawBody === "string"
+                  ? Buffer.from(rawBody)
+                  : Buffer.alloc(0);
+          putHeadersSeen.push({
+            "content-type": ct,
+            "content-disposition": disp ?? "",
+          });
+          s3Objects.set(key, { body: bodyBuf, contentType: ct, disposition: disp });
           return new Response("", { status: 200 });
         }
 
@@ -273,9 +291,10 @@ describe("Round 2 — Milestone M3 Security Perimeter Regressions", () => {
       expect(completed.publicUrl).toBe(`/api/uploads/files/${completed.storageKey}`);
       expect(s3Objects.has(presigned.storageKey)).toBe(false);
       expect(s3Objects.has(completed.storageKey)).toBe(true);
-      expect(copyHeadersSeen).toHaveLength(1);
-      expect(copyHeadersSeen[0]?.["x-amz-metadata-directive"]).toBe("REPLACE");
-      expect(copyHeadersSeen[0]?.["content-disposition"]).toBe("attachment");
+      expect(copyHeadersSeen).toHaveLength(0);
+      expect(putHeadersSeen).toHaveLength(1);
+      expect(putHeadersSeen[0]?.["content-disposition"]).toBe("attachment");
+      expect(s3Objects.get(completed.storageKey)?.body.equals(buildZip)).toBe(true);
 
       // Attach as gated release -> release_assets.url MUST be /api/uploads/files/<cleanKey>
       const relRes = await app.inject({

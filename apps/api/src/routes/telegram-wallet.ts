@@ -77,9 +77,12 @@ export async function telegramWalletRoutes(app: FastifyInstance): Promise<void> 
     const query = RecipientSearchQuerySchema.parse(request.query);
     const recipients = await searchTransferRecipients(query.q, query.limit, caller.id);
     return {
-      recipients: recipients.map(
-        ({ tonWalletAddress: _tonWalletAddress, walletAddress: _walletAddress, ...rest }) => rest,
-      ),
+      recipients: recipients.map(({ tonWalletAddress, walletAddress, ...rest }) => ({
+        ...rest,
+        hasTonWallet: Boolean(tonWalletAddress),
+        hasEvmWallet: Boolean(walletAddress),
+        hasTelegram: Boolean(rest.telegramUsername),
+      })),
     };
   });
 

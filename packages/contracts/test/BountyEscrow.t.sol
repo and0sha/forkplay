@@ -587,11 +587,50 @@ contract BountyEscrowTest is Test {
         vm.stopPrank();
 
         escrow.resolveChallenge(BOUNTY_ID, false);
+        (, , , BountyEscrow.BountyStatus pendingStatus, , ) = escrow.bounties(BOUNTY_ID);
+        assertEq(uint8(pendingStatus), uint8(BountyEscrow.BountyStatus.PendingSettlement));
+        assertEq(escrow.claimable(winner), 0);
+
+        vm.expectRevert(BountyEscrow.ChallengeWindowOpen.selector);
+        escrow.finalizeBountyClaim(BOUNTY_ID);
+
+        vm.warp(block.timestamp + escrow.challengeWindowSeconds());
+        escrow.finalizeBountyClaim(BOUNTY_ID);
         assertEq(escrow.claimable(winner), 115e6);
         vm.prank(winner);
         escrow.withdraw();
         assertEq(usdc.balanceOf(winner), 115e6);
         assertEq(usdc.balanceOf(address(escrow)), 0);
+    }
+
+    function test_R3SecHigh03_ResolveChallengeFalseAfterExecutableAtSettlesImmediately() public {
+        address resolver = makeAddr("resolver");
+        escrow.setAuthorizedResolver(resolver, true);
+
+        uint64 deadline = uint64(block.timestamp + 7 days);
+        _createBounty(BOUNTY_ID, funder1, deadline, 100e6);
+
+        address[] memory recipients = new address[](1);
+        recipients[0] = winner;
+        uint16[] memory bps = new uint16[](1);
+        bps[0] = 10_000;
+        uint256 sigExpiry = block.timestamp + 1 hours;
+        bytes memory sig = _signClaim(oraclePk, BOUNTY_ID, recipients, bps, 88, 602, sigExpiry);
+        escrow.submitBountyClaimWithSig(BOUNTY_ID, recipients, bps, 88, 602, sigExpiry, sig);
+
+        vm.startPrank(funder1);
+        usdc.approve(address(escrow), escrow.challengeBondUsdc());
+        escrow.challengeBountyClaim(BOUNTY_ID);
+        vm.stopPrank();
+
+        // Warp past executableAt before resolving false -> settles immediately
+        vm.warp(block.timestamp + escrow.challengeWindowSeconds() + 1);
+        vm.prank(resolver);
+        escrow.resolveChallenge(BOUNTY_ID, false);
+
+        (, , , BountyEscrow.BountyStatus status, , ) = escrow.bounties(BOUNTY_ID);
+        assertEq(uint8(status), uint8(BountyEscrow.BountyStatus.Claimed));
+        assertEq(escrow.claimable(winner), 100e6 + escrow.challengeBondUsdc());
     }
 
     function test_R2Med09_ChallengeRequiresAtLeastOnePercentOfTotalEscrowed() public {

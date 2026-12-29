@@ -124,6 +124,10 @@ jobs:
   desktop-rust:
     name: Desktop Tauri (Rust)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+      security-events: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -178,8 +182,7 @@ jobs:
 
       - name: Install Python ML dependencies (pinned CPU wheels)
         run: |
-          python -m pip install --upgrade pip
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r apps/api/python/requirements-ml.txt
+          python -m pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r apps/api/python/requirements-ml.txt
 
       - name: Run neural embedder self-test
         run: python apps/api/python/neural_embedder.py --self-test
@@ -392,7 +395,6 @@ jobs:
           LOCKER_PRIVATE_KEY: "0x3333333333333333333333333333333333333333333333333333333333333333"
           ARBITRATOR_PRIVATE_KEY: "0x4444444444444444444444444444444444444444444444444444444444444444"
           SLASHER_PRIVATE_KEY: "0x5555555555555555555555555555555555555555555555555555555555555555"
-          RESOLVER_PRIVATE_KEY: "0x6666666666666666666666666666666666666666666666666666666666666666"
           MANIFEST_SIGNING_PRIVATE_KEY: "7777777777777777777777777777777777777777777777777777777777777777"
           SESSION_SECRET: ci-smoke-session-secret-minimum-32-characters
           GITHUB_TOKEN: ghp_cismoketesttoken00000000000000000000

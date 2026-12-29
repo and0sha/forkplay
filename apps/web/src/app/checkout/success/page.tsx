@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, CheckCircle2, Clock, XCircle } from "lucide-react";
+import { ArrowLeft, CheckCircle2, Clock, RefreshCw, XCircle } from "lucide-react";
 import { api, type CheckoutSessionStatusResponse } from "@/lib/api";
 import { HardwarePanel, LcdReadout } from "@/components/HardwarePrimitives";
 import { useT } from "@/components/I18nProvider";
@@ -25,16 +25,18 @@ function CheckoutSuccessInner() {
   const [session, setSession] = useState<CheckoutSessionStatusResponse | null>(null);
   const [finalized, setFinalized] = useState(false);
   const [loading, setLoading] = useState(Boolean(sessionId));
+  const [pollingTimedOut, setPollingTimedOut] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const finalizedRef = useRef(false);
 
   const finalizeIfNeeded = useCallback(
-    async (res: CheckoutSessionStatusResponse) => {
+    async (res: CheckoutSessionStatusResponse): Promise<boolean> => {
       if (res.consumed) {
         setFinalized(true);
-        return;
+        return true;
       }
-      if (finalizedRef.current) return;
+      if (finalizedRef.current) return false;
       finalizedRef.current = true;
 
       let meta: StoredCheckoutMeta | null = null;
@@ -48,7 +50,8 @@ function CheckoutSuccessInner() {
       }
 
       if (!meta || !res.projectSlug) {
-        return;
+        finalizedRef.current = false;
+        return false;
       }
 
       try {
@@ -74,14 +77,17 @@ function CheckoutSuccessInner() {
         }
         setFinalized(true);
         setSession((prev) => (prev ? { ...prev, consumed: true } : prev));
+        return true;
       } catch (err) {
+        finalizedRef.current = false;
         const latest = await api.getCheckoutSession(res.externalPaymentId).catch(() => null);
         if (latest?.consumed) {
           setSession(latest);
           setFinalized(true);
-          return;
+          return true;
         }
         setError(err instanceof Error ? err.message : dict.checkout.failedTitle);
+        return false;
       }
     },
     [dict.checkout.failedTitle],
@@ -103,17 +109,24 @@ function CheckoutSuccessInner() {
         if (cancelled) return;
         setSession(res);
         setLoading(false);
+        setError(null);
 
-        if (res.status === "CONFIRMED") {
-          await finalizeIfNeeded(res);
+        if (res.status === "FAILED") {
           return;
         }
 
-        if (res.status === "PENDING" && attempts < 10) {
+        if (res.status === "CONFIRMED") {
+          const done = await finalizeIfNeeded(res);
+          if (done || cancelled) return;
+        }
+
+        if (!res.consumed && attempts < 10) {
           attempts += 1;
           pollTimer = setTimeout(() => {
             void checkSession();
           }, 2000);
+        } else if (!res.consumed) {
+          setPollingTimedOut(true);
         }
       } catch (err) {
         if (cancelled) return;
@@ -122,29 +135,30 @@ function CheckoutSuccessInner() {
       }
     }
 
+    setPollingTimedOut(false);
     void checkSession();
 
     return () => {
       cancelled = true;
       if (pollTimer) clearTimeout(pollTimer);
     };
-  }, [sessionId, finalizeIfNeeded, dict.checkout.failedTitle]);
+  }, [sessionId, refreshNonce, finalizeIfNeeded, dict.checkout.failedTitle]);
 
-  const isConfirmed = session?.status === "CONFIRMED";
   const isFailed = session?.status === "FAILED" || Boolean(error);
-  const statusBadge = isConfirmed
-    ? dict.checkout.confirmedBadge
-    : isFailed
-      ? dict.checkout.failedBadge
+  const isConfirmed = !isFailed && session?.status === "CONFIRMED";
+  const statusBadge = isFailed
+    ? dict.checkout.failedBadge
+    : isConfirmed
+      ? dict.checkout.confirmedBadge
       : dict.checkout.pendingBadge;
-  const ledColor = isConfirmed ? "green" : isFailed ? "orange" : "yellow";
+  const ledColor = isFailed ? "orange" : isConfirmed ? "green" : "yellow";
 
   const heading = !sessionId
     ? dict.checkout.missingSession
-    : isConfirmed
-      ? dict.checkout.successTitle
-      : isFailed
-        ? dict.checkout.failedTitle
+    : isFailed
+      ? dict.checkout.failedTitle
+      : isConfirmed
+        ? dict.checkout.successTitle
         : dict.checkout.pendingTitle;
 
   const returnHref = session?.projectSlug
@@ -157,12 +171,12 @@ function CheckoutSuccessInner() {
       <HardwarePanel header={dict.checkout.sessionLabel} rivets>
         <div className="space-y-4">
           <div className="flex items-center gap-3">
-            {isConfirmed ? (
-              <CheckCircle2 className="h-6 w-6 shrink-0 text-[#0b6b49]" aria-hidden="true" />
-            ) : isFailed ? (
+            {isFailed ? (
               <XCircle className="h-6 w-6 shrink-0 text-[#b81d35]" aria-hidden="true" />
+            ) : isConfirmed ? (
+              <CheckCircle2 className="h-6 w-6 shrink-0 text-[#0b6b49]" aria-hidden="true" />
             ) : (
-              <Clock className="h-6 w-6 shrink-0 text-[#c9a32a]" aria-hidden="true" />
+              <Clock className="h-6 w-6 shrink-0 text-[#5c3d00]" aria-hidden="true" />
             )}
             <h1 className="text-2xl font-bold text-[#181a1d]">{heading}</h1>
           </div>
@@ -189,7 +203,31 @@ function CheckoutSuccessInner() {
             </div>
           ) : null}
 
+          {!isFailed && pollingTimedOut && !session?.consumed && !finalized ? (
+            <div
+              role="status"
+              className="rounded-xl border border-[#c9a32a] bg-[#fff1b8] px-4 py-3 text-xs font-medium text-[#5c3d00]"
+            >
+              {dict.checkout.refreshHint}
+            </div>
+          ) : null}
+
           <div className="flex flex-wrap gap-3 pt-1">
+            {sessionId && !isFailed && (!session?.consumed || pollingTimedOut) ? (
+              <button
+                type="button"
+                onClick={() => {
+                  playKeyClick();
+                  setLoading(true);
+                  setError(null);
+                  setRefreshNonce((n) => n + 1);
+                }}
+                className="hw-btn-pill inline-flex min-h-10 items-center gap-2 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                {dict.common.refresh}
+              </button>
+            ) : null}
             <Link
               href={returnHref}
               onClick={playKeyClick}

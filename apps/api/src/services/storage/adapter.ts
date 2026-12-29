@@ -25,6 +25,7 @@ export interface CopyObjectInput {
   contentType: string;
   contentDisposition?: string;
   purpose?: UploadPurpose;
+  ifMatchEtag?: string;
 }
 
 export interface GetObjectResult {
@@ -32,6 +33,7 @@ export interface GetObjectResult {
   stream: Readable;
   contentType: string;
   sizeBytes: number;
+  etag?: string;
 }
 
 export interface PresignUploadInput {
@@ -67,6 +69,19 @@ export const ATTACHMENT_PURPOSES = new Set<UploadPurpose>([
   "SOURCE_ARCHIVE",
   "SANDBOX_BUNDLE",
 ]);
+
+const ATTACHMENT_KEY_PREFIXES = Array.from(ATTACHMENT_PURPOSES).map((p) => `${p.toLowerCase()}/`);
+
+export function isPrivateStorageKey(safeKey: string, purpose?: UploadPurpose): boolean {
+  if (purpose && ATTACHMENT_PURPOSES.has(purpose)) {
+    return true;
+  }
+  if (safeKey.startsWith("quarantine/")) {
+    return true;
+  }
+  const stripped = safeKey.replace(/^(?:quarantine|clean)\//, "");
+  return ATTACHMENT_KEY_PREFIXES.some((prefix) => stripped.startsWith(prefix));
+}
 
 export const INLINE_SAFE_MEDIA_MIMES = new Set([
   "image/png",
@@ -309,6 +324,8 @@ export class LocalDiskStorageAdapter implements StorageAdapter {
 export interface S3R2Config {
   endpoint: string;
   bucket: string;
+  privateBucket?: string;
+  privateEndpoint?: string;
   region: string;
   accessKeyId: string;
   secretAccessKey: string;
@@ -348,7 +365,9 @@ function getSigningKey(secretKey: string, dateStamp: string, region: string, ser
 export class S3R2StorageAdapter implements StorageAdapter {
   public readonly backend: StorageBackend = "S3_R2";
   private readonly endpointUrl: URL;
+  private readonly privateEndpointUrl: URL;
   private readonly bucket: string;
+  private readonly privateBucket: string;
   private readonly region: string;
   private readonly accessKeyId: string;
   private readonly secretAccessKey: string;
@@ -368,32 +387,62 @@ export class S3R2StorageAdapter implements StorageAdapter {
       );
     }
     this.endpointUrl = new URL(config.endpoint.trim().replace(/\/+$/, ""));
+    this.privateEndpointUrl = config.privateEndpoint?.trim()
+      ? new URL(config.privateEndpoint.trim().replace(/\/+$/, ""))
+      : this.endpointUrl;
     this.bucket = config.bucket.trim();
+    this.privateBucket = config.privateBucket?.trim() || this.bucket;
     this.region = config.region.trim() || "auto";
     this.accessKeyId = config.accessKeyId.trim();
     this.secretAccessKey = config.secretAccessKey.trim();
     this.publicBaseUrl = (config.publicBaseUrl ?? "").trim().replace(/\/+$/, "");
   }
 
-  private buildObjectEndpoint(safeKey: string): { url: URL; canonicalUri: string } {
-    const basePath = this.endpointUrl.pathname.replace(/\/+$/, "");
-    const encodedKey = encodeS3Key(safeKey);
-    const canonicalUri = `${basePath}/${encodeURIComponent(this.bucket)}/${encodedKey}`;
-    const url = new URL(this.endpointUrl.origin + canonicalUri);
-    return { url, canonicalUri };
+  private resolveTarget(
+    safeKey: string,
+    purpose?: UploadPurpose,
+  ): { bucket: string; endpointUrl: URL; isPrivate: boolean } {
+    const isPrivate = isPrivateStorageKey(safeKey, purpose);
+    return {
+      bucket: isPrivate ? this.privateBucket : this.bucket,
+      endpointUrl: isPrivate ? this.privateEndpointUrl : this.endpointUrl,
+      isPrivate,
+    };
   }
 
-  public buildPublicUrl(safeKey: string): string {
+  private buildObjectEndpoint(
+    safeKey: string,
+    purpose?: UploadPurpose,
+  ): { url: URL; canonicalUri: string; host: string; bucket: string; isPrivate: boolean } {
+    const target = this.resolveTarget(safeKey, purpose);
+    const basePath = target.endpointUrl.pathname.replace(/\/+$/, "");
+    const encodedKey = encodeS3Key(safeKey);
+    const canonicalUri = `${basePath}/${encodeURIComponent(target.bucket)}/${encodedKey}`;
+    const url = new URL(target.endpointUrl.origin + canonicalUri);
+    return {
+      url,
+      canonicalUri,
+      host: target.endpointUrl.host,
+      bucket: target.bucket,
+      isPrivate: target.isPrivate,
+    };
+  }
+
+  public buildPublicUrl(safeKey: string, purpose?: UploadPurpose): string {
+    if (isPrivateStorageKey(safeKey, purpose)) {
+      return `/api/uploads/files/${safeKey}`;
+    }
     const encodedKey = encodeS3Key(safeKey);
     if (this.publicBaseUrl) {
       return `${this.publicBaseUrl}/${encodedKey}`;
     }
-    return this.buildObjectEndpoint(safeKey).url.toString();
+    return this.buildObjectEndpoint(safeKey, purpose).url.toString();
   }
 
   private signHeaders(params: {
     method: "GET" | "PUT" | "DELETE";
     canonicalUri: string;
+    host?: string;
     payloadHash: string;
     contentType?: string;
     contentDisposition?: string;
@@ -402,7 +451,7 @@ export class S3R2StorageAdapter implements StorageAdapter {
   }): Record<string, string> {
     const now = params.now ?? new Date();
     const { amzDate, dateStamp } = toAmzDate(now);
-    const host = this.endpointUrl.host;
+    const host = params.host ?? this.endpointUrl.host;
 
     const headerMap: Record<string, string> = {
       host,
@@ -474,12 +523,13 @@ export class S3R2StorageAdapter implements StorageAdapter {
 
   async putObject(input: PutObjectInput): Promise<PutObjectResult> {
     const safeKey = normalizeStorageKey(input.key);
-    const { url, canonicalUri } = this.buildObjectEndpoint(safeKey);
+    const { url, canonicalUri, host } = this.buildObjectEndpoint(safeKey, input.purpose);
     const payloadHash = sha256Hex(input.body);
     const contentDisposition = resolveS3ContentDisposition(input.contentType, input.purpose);
     const headers = this.signHeaders({
       method: "PUT",
       canonicalUri,
+      host,
       payloadHash,
       contentType: input.contentType,
       contentDisposition,
@@ -504,15 +554,16 @@ export class S3R2StorageAdapter implements StorageAdapter {
     return {
       storageBackend: "S3_R2",
       storageKey: safeKey,
-      publicUrl: this.buildPublicUrl(safeKey),
+      publicUrl: this.buildPublicUrl(safeKey, input.purpose),
     };
   }
 
   async copyObject(input: CopyObjectInput): Promise<PutObjectResult> {
     const safeSourceKey = normalizeStorageKey(input.sourceKey);
     const safeDestKey = normalizeStorageKey(input.destinationKey);
-    const { url, canonicalUri } = this.buildObjectEndpoint(safeDestKey);
-    const copySource = `/${encodeURIComponent(this.bucket)}/${encodeS3Key(safeSourceKey)}`;
+    const sourceTarget = this.resolveTarget(safeSourceKey, input.purpose);
+    const { url, canonicalUri, host } = this.buildObjectEndpoint(safeDestKey, input.purpose);
+    const copySource = `/${encodeURIComponent(sourceTarget.bucket)}/${encodeS3Key(safeSourceKey)}`;
     const safeContentType = assertSafeHeaderValue(input.contentType, "contentType");
     const contentDisposition = resolveS3ContentDisposition(
       safeContentType,
@@ -520,16 +571,21 @@ export class S3R2StorageAdapter implements StorageAdapter {
       input.contentDisposition,
     );
     const payloadHash = sha256Hex("");
+    const extraHeaders: Record<string, string> = {
+      "x-amz-copy-source": copySource,
+      "x-amz-metadata-directive": "REPLACE",
+    };
+    if (input.ifMatchEtag) {
+      extraHeaders["x-amz-copy-source-if-match"] = input.ifMatchEtag;
+    }
     const headers = this.signHeaders({
       method: "PUT",
       canonicalUri,
+      host,
       payloadHash,
       contentType: safeContentType,
       contentDisposition,
-      extraHeaders: {
-        "x-amz-copy-source": copySource,
-        "x-amz-metadata-directive": "REPLACE",
-      },
+      extraHeaders,
     });
 
     const res = await fetch(url, {
@@ -550,17 +606,18 @@ export class S3R2StorageAdapter implements StorageAdapter {
     return {
       storageBackend: "S3_R2",
       storageKey: safeDestKey,
-      publicUrl: this.buildPublicUrl(safeDestKey),
+      publicUrl: this.buildPublicUrl(safeDestKey, input.purpose),
     };
   }
 
   async getObjectStream(key: string): Promise<GetObjectResult | null> {
     const safeKey = normalizeStorageKey(key);
-    const { url, canonicalUri } = this.buildObjectEndpoint(safeKey);
+    const { url, canonicalUri, host } = this.buildObjectEndpoint(safeKey);
     const payloadHash = sha256Hex("");
     const headers = this.signHeaders({
       method: "GET",
       canonicalUri,
+      host,
       payloadHash,
     });
 
@@ -580,22 +637,25 @@ export class S3R2StorageAdapter implements StorageAdapter {
     const arrayBuf = await res.arrayBuffer();
     const buffer = Buffer.from(arrayBuf);
     const contentType = res.headers.get("content-type") || inferContentTypeFromKey(safeKey);
+    const etag = res.headers.get("etag") ?? undefined;
 
     return {
       buffer,
       stream: Readable.from(buffer),
       contentType,
       sizeBytes: buffer.length,
+      ...(etag ? { etag } : {}),
     };
   }
 
   async deleteObject(key: string): Promise<void> {
     const safeKey = normalizeStorageKey(key);
-    const { url, canonicalUri } = this.buildObjectEndpoint(safeKey);
+    const { url, canonicalUri, host } = this.buildObjectEndpoint(safeKey);
     const payloadHash = sha256Hex("");
     const headers = this.signHeaders({
       method: "DELETE",
       canonicalUri,
+      host,
       payloadHash,
     });
 
@@ -626,7 +686,7 @@ export class S3R2StorageAdapter implements StorageAdapter {
       ? assertSafeHeaderValue(rawDisposition, "contentDisposition")
       : undefined;
 
-    const { url, canonicalUri } = this.buildObjectEndpoint(safeKey);
+    const { url, canonicalUri, host } = this.buildObjectEndpoint(safeKey, input.purpose);
     const expires = Math.max(60, Math.min(3600, input.expiresInSeconds ?? 600));
     const { amzDate, dateStamp } = toAmzDate(new Date());
     const credentialScope = `${dateStamp}/${this.region}/s3/aws4_request`;
@@ -634,7 +694,7 @@ export class S3R2StorageAdapter implements StorageAdapter {
     const signedHeaderMap: Record<string, string> = {
       "content-length": contentLength,
       "content-type": safeContentType,
-      host: this.endpointUrl.host,
+      host,
     };
     if (safeDisposition) {
       signedHeaderMap["content-disposition"] = safeDisposition;
@@ -691,7 +751,7 @@ export class S3R2StorageAdapter implements StorageAdapter {
       uploadUrl: signedUrl,
       method: "PUT",
       headers,
-      publicUrl: this.buildPublicUrl(safeKey),
+      publicUrl: this.buildPublicUrl(safeKey, input.purpose),
     };
   }
 }
@@ -701,6 +761,8 @@ export function getStorageAdapter(): StorageAdapter {
     return new S3R2StorageAdapter({
       endpoint: env.S3_ENDPOINT,
       bucket: env.S3_BUCKET,
+      privateBucket: env.S3_PRIVATE_BUCKET,
+      privateEndpoint: env.S3_PRIVATE_ENDPOINT,
       region: env.S3_REGION,
       accessKeyId: env.S3_ACCESS_KEY_ID,
       secretAccessKey: env.S3_SECRET_ACCESS_KEY,

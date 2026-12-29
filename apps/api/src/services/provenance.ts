@@ -423,21 +423,82 @@ export async function scanProjectProvenance(params: {
     });
 
     if (!hasOpenDisputeForMatch) {
-      await db.insert(disputes).values({
-        projectId: candidate.id,
-        reporterId: params.triggeredByUserId ?? topSuspect.matchedProject.creatorId,
-        provenanceReportId: topSuspect.report.id,
-        reason: `Automated Winnowing/SimHash provenance scan flagged ${candidate.slug} (${Math.round(topSuspect.jaccardScore * 100)}% Jaccard, SimHash distance ${topSuspect.simhashDistance}) matching ${topSuspect.matchedProject.slug} without an upstream split.`,
-        evidenceJson: {
-          matchedProjectId: topSuspect.matchedProject.id,
-          matchedProjectSlug: topSuspect.matchedProject.slug,
-          jaccardScore: topSuspect.jaccardScore,
-          simhashDistance: topSuspect.simhashDistance,
-          matchedFileCount: topSuspect.matchedFileCount,
-          sampleMatchedHashes: topSuspect.sampleMatchedHashes,
-        },
-        status: "OPEN",
-      });
+      const disputeReporterId = params.triggeredByUserId ?? topSuspect.matchedProject.creatorId;
+      const newEvidenceJson: Record<string, unknown> = {
+        matchedProjectId: topSuspect.matchedProject.id,
+        matchedProjectSlug: topSuspect.matchedProject.slug,
+        jaccardScore: topSuspect.jaccardScore,
+        simhashDistance: topSuspect.simhashDistance,
+        matchedFileCount: topSuspect.matchedFileCount,
+        sampleMatchedHashes: topSuspect.sampleMatchedHashes,
+        _authorizedLock: true,
+      };
+
+      const [existingOpenByReporter] = await db
+        .select()
+        .from(disputes)
+        .where(
+          and(
+            eq(disputes.projectId, candidate.id),
+            eq(disputes.reporterId, disputeReporterId),
+            eq(disputes.status, "OPEN"),
+          ),
+        )
+        .limit(1);
+
+      if (existingOpenByReporter) {
+        await db
+          .update(disputes)
+          .set({
+            provenanceReportId: topSuspect.report.id,
+            evidenceJson: {
+              ...((existingOpenByReporter.evidenceJson as Record<string, unknown> | null) ?? {}),
+              ...newEvidenceJson,
+            },
+          })
+          .where(eq(disputes.id, existingOpenByReporter.id));
+      } else {
+        try {
+          await db.insert(disputes).values({
+            projectId: candidate.id,
+            reporterId: disputeReporterId,
+            provenanceReportId: topSuspect.report.id,
+            reason: `Automated Winnowing/SimHash provenance scan flagged ${candidate.slug} (${Math.round(topSuspect.jaccardScore * 100)}% Jaccard, SimHash distance ${topSuspect.simhashDistance}) matching ${topSuspect.matchedProject.slug} without an upstream split.`,
+            evidenceJson: newEvidenceJson,
+            status: "OPEN",
+          });
+        } catch (err) {
+          const pgCode =
+            (err as { code?: string; cause?: { code?: string } })?.code ??
+            (err as { cause?: { code?: string } })?.cause?.code;
+          if (pgCode !== "23505") {
+            throw err;
+          }
+          const [concurrentOpen] = await db
+            .select()
+            .from(disputes)
+            .where(
+              and(
+                eq(disputes.projectId, candidate.id),
+                eq(disputes.reporterId, disputeReporterId),
+                eq(disputes.status, "OPEN"),
+              ),
+            )
+            .limit(1);
+          if (concurrentOpen) {
+            await db
+              .update(disputes)
+              .set({
+                provenanceReportId: topSuspect.report.id,
+                evidenceJson: {
+                  ...((concurrentOpen.evidenceJson as Record<string, unknown> | null) ?? {}),
+                  ...newEvidenceJson,
+                },
+              })
+              .where(eq(disputes.id, concurrentOpen.id));
+          }
+        }
+      }
 
       await lockProjectStakesAndBond(candidate.id);
 
@@ -455,6 +516,8 @@ export async function scanProjectProvenance(params: {
           reportId: topSuspect.report.id,
         },
       });
+    } else {
+      await lockProjectStakesAndBond(candidate.id);
     }
   }
 

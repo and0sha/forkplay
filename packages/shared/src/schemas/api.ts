@@ -538,12 +538,19 @@ export const CheckoutSessionRequestSchema = z
   });
 export type CheckoutSessionRequest = z.infer<typeof CheckoutSessionRequestSchema>;
 
+export const SubscriptionQuoteRequestSchema = z.object({
+  tierId: z.string().uuid(),
+});
+export type SubscriptionQuoteRequest = z.infer<typeof SubscriptionQuoteRequestSchema>;
+
 export const CreateTierRequestSchema = z.object({
   id: z.string().uuid().optional(),
   name: z.string().min(1).max(100),
   description: z.string().min(1).max(2000),
-  priceUsdc: UsdcAmountStringSchema,
-  billingPeriodDays: z.number().int().min(1).max(3650).default(30),
+  priceUsdc: UsdcAmountStringSchema.refine((v) => Number(v) >= 1, {
+    message: "Minimum subscription tier price is 1.00 USDC",
+  }),
+  billingPeriodDays: z.number().int().min(1).max(365).default(30),
   voteWeight: z.number().int().min(1).max(100).default(1),
   grantsPrivateBranch: z.boolean().default(true),
   grantsGatedBuilds: z.boolean().default(true),

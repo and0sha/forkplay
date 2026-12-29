@@ -456,20 +456,32 @@ pub async fn probe_configured_web_online(target_url: &str, web_base_url: &str) -
     probe_url_with_policy(target_url, &allowed_origin).await
 }
 
-#[tauri::command]
-async fn check_platform_online(
-    state: tauri::State<'_, Arc<DesktopState>>,
+pub async fn check_platform_online_with_guard(
+    state: &DesktopState,
+    caller_url: &Url,
 ) -> Result<bool, DesktopError> {
     let web_url = {
         let cfg = state.config.read().await;
         cfg.web_base_url.clone()
     };
+    verify_caller_window_origin(caller_url, &web_url)?;
     Ok(probe_configured_web_online(&web_url, &web_url).await)
 }
 
 #[tauri::command]
-async fn get_desktop_status(
+async fn check_platform_online(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<bool, DesktopError> {
+    let caller_url = window.url().map_err(|e| {
+        DesktopError::UnsafeUrl(format!("Failed to inspect caller WebView URL: {e}"))
+    })?;
+    check_platform_online_with_guard(state.inner(), &caller_url).await
+}
+
+pub async fn get_desktop_status_with_guard(
+    state: &DesktopState,
+    caller_url: &Url,
 ) -> Result<DesktopStatus, DesktopError> {
     let (web_base_url, api_base_url, install_root, authenticated) = {
         let cfg = state.config.read().await;
@@ -482,6 +494,7 @@ async fn get_desktop_status(
                 .is_some_and(|t| !t.trim().is_empty()),
         )
     };
+    verify_caller_window_origin(caller_url, &web_base_url)?;
 
     let (active_session_count, running_slugs): (usize, HashSet<String>) = {
         let running = state.running_games.lock().await;
@@ -505,6 +518,17 @@ async fn get_desktop_status(
         installed_count,
         platform_online,
     })
+}
+
+#[tauri::command]
+async fn get_desktop_status(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<DesktopStatus, DesktopError> {
+    let caller_url = window.url().map_err(|e| {
+        DesktopError::UnsafeUrl(format!("Failed to inspect caller WebView URL: {e}"))
+    })?;
+    get_desktop_status_with_guard(state.inner(), &caller_url).await
 }
 
 pub async fn update_desktop_auth_token(state: &DesktopState, token: Option<String>) -> bool {
@@ -545,14 +569,15 @@ async fn set_desktop_auth(
     set_desktop_auth_with_guard(state.inner(), &caller_url, token).await
 }
 
-#[tauri::command]
-async fn list_installed_games(
-    state: tauri::State<'_, Arc<DesktopState>>,
+pub async fn list_installed_games_with_guard(
+    state: &DesktopState,
+    caller_url: &Url,
 ) -> Result<Vec<InstalledGameSummary>, DesktopError> {
-    let install_root = {
+    let (web_base_url, install_root) = {
         let cfg = state.config.read().await;
-        cfg.install_root.clone()
+        (cfg.web_base_url.clone(), cfg.install_root.clone())
     };
+    verify_caller_window_origin(caller_url, &web_base_url)?;
     let running_slugs: HashSet<String> = {
         let running = state.running_games.lock().await;
         running.keys().cloned().collect()
@@ -560,6 +585,17 @@ async fn list_installed_games(
     tokio::task::spawn_blocking(move || scan_installed_games(&install_root, &running_slugs))
         .await
         .map_err(|e| DesktopError::ProcessError(format!("Installed games scan task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn list_installed_games(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<InstalledGameSummary>, DesktopError> {
+    let caller_url = window.url().map_err(|e| {
+        DesktopError::UnsafeUrl(format!("Failed to inspect caller WebView URL: {e}"))
+    })?;
+    list_installed_games_with_guard(state.inner(), &caller_url).await
 }
 
 #[tauri::command]
@@ -668,10 +704,15 @@ async fn stop_native_game(
     stop_native_game_with_guard(state.inner(), &caller_url, &slug).await
 }
 
-#[tauri::command]
-async fn get_active_sessions(
-    state: tauri::State<'_, Arc<DesktopState>>,
+pub async fn get_active_sessions_with_guard(
+    state: &DesktopState,
+    caller_url: &Url,
 ) -> Result<Vec<ActiveSessionInfo>, DesktopError> {
+    let web_base_url = {
+        let cfg = state.config.read().await;
+        cfg.web_base_url.clone()
+    };
+    verify_caller_window_origin(caller_url, &web_base_url)?;
     let arcs: Vec<Arc<tokio::sync::Mutex<ActiveSessionInfo>>> = {
         let running = state.running_games.lock().await;
         running.values().map(|e| e.session.clone()).collect()
@@ -685,19 +726,30 @@ async fn get_active_sessions(
 }
 
 #[tauri::command]
-async fn open_platform_view(
-    app: tauri::AppHandle,
+async fn get_active_sessions(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<DesktopState>>,
-    path: Option<String>,
-) -> Result<bool, DesktopError> {
+) -> Result<Vec<ActiveSessionInfo>, DesktopError> {
+    let caller_url = window.url().map_err(|e| {
+        DesktopError::UnsafeUrl(format!("Failed to inspect caller WebView URL: {e}"))
+    })?;
+    get_active_sessions_with_guard(state.inner(), &caller_url).await
+}
+
+pub async fn resolve_open_platform_target_with_guard(
+    state: &DesktopState,
+    caller_url: &Url,
+    path: Option<&str>,
+) -> Result<Option<Url>, DesktopError> {
     let web_base = {
         let cfg = state.config.read().await;
         cfg.web_base_url.clone()
     };
+    verify_caller_window_origin(caller_url, &web_base)?;
 
     let base = Url::parse(&web_base)
         .map_err(|e| DesktopError::UnsafeUrl(format!("Invalid webBaseUrl: {e}")))?;
-    let target = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+    let target = match path.map(str::trim).filter(|p| !p.is_empty()) {
         Some(rel) => {
             if !rel.starts_with('/') || rel.starts_with("//") || rel.contains("..") {
                 return Err(DesktopError::UnsafeUrl(
@@ -717,11 +769,31 @@ async fn open_platform_view(
     }
 
     if !probe_configured_web_online(target.as_str(), &web_base).await {
-        return Ok(false);
+        return Ok(None);
     }
 
-    if let Some(window) = app.get_webview_window("main") {
-        window
+    Ok(Some(target))
+}
+
+#[tauri::command]
+async fn open_platform_view(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<DesktopState>>,
+    path: Option<String>,
+) -> Result<bool, DesktopError> {
+    let caller_url = window.url().map_err(|e| {
+        DesktopError::UnsafeUrl(format!("Failed to inspect caller WebView URL: {e}"))
+    })?;
+    let Some(target) =
+        resolve_open_platform_target_with_guard(state.inner(), &caller_url, path.as_deref())
+            .await?
+    else {
+        return Ok(false);
+    };
+
+    if let Some(main_window) = app.get_webview_window("main") {
+        main_window
             .navigate(target)
             .map_err(|e| DesktopError::ProcessError(format!("Failed to navigate WebView: {e}")))?;
         return Ok(true);
@@ -1159,5 +1231,89 @@ mod tests {
 
         target_handle.abort();
         source_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn read_and_navigation_ipc_commands_reject_unauthorized_caller_origins() {
+        let tmp = tempdir().expect("tempdir");
+        let state = DesktopState::new(DesktopConfig {
+            web_base_url: "https://forkplay.app".to_string(),
+            api_base_url: "https://api.forkplay.app".to_string(),
+            install_root: tmp.path().join("games"),
+            auth_token: None,
+        });
+
+        let trusted_local = Url::parse("tauri://localhost/index.html").expect("trusted local");
+        let trusted_web =
+            Url::parse("https://forkplay.app/projects/coral-drift").expect("trusted web");
+
+        for untrusted_str in [
+            "https://evil.forkplay.app/",
+            "https://forkplay.app/api/sandbox/evil/index.html",
+            "https://forkplay.app/%61pi/uploads/files/evil.html",
+            "http://localhost:3000/",
+            "https://attacker.example/",
+        ] {
+            let untrusted = Url::parse(untrusted_str).expect("untrusted url");
+            assert_eq!(
+                check_platform_online_with_guard(&state, &untrusted)
+                    .await
+                    .expect_err("check_platform_online must reject untrusted origin")
+                    .code(),
+                "UNSAFE_URL"
+            );
+            assert_eq!(
+                get_desktop_status_with_guard(&state, &untrusted)
+                    .await
+                    .expect_err("get_desktop_status must reject untrusted origin")
+                    .code(),
+                "UNSAFE_URL"
+            );
+            assert_eq!(
+                list_installed_games_with_guard(&state, &untrusted)
+                    .await
+                    .expect_err("list_installed_games must reject untrusted origin")
+                    .code(),
+                "UNSAFE_URL"
+            );
+            assert_eq!(
+                get_active_sessions_with_guard(&state, &untrusted)
+                    .await
+                    .expect_err("get_active_sessions must reject untrusted origin")
+                    .code(),
+                "UNSAFE_URL"
+            );
+            assert_eq!(
+                resolve_open_platform_target_with_guard(&state, &untrusted, Some("/"))
+                    .await
+                    .expect_err("open_platform_view must reject untrusted origin")
+                    .code(),
+                "UNSAFE_URL"
+            );
+        }
+
+        // Authorized local bundled UI and explicit platform origin pass origin verification
+        assert!(list_installed_games_with_guard(&state, &trusted_local)
+            .await
+            .expect("trusted local list_installed_games")
+            .is_empty());
+        assert!(get_active_sessions_with_guard(&state, &trusted_web)
+            .await
+            .expect("trusted web get_active_sessions")
+            .is_empty());
+        let status = get_desktop_status_with_guard(&state, &trusted_local)
+            .await
+            .expect("trusted local get_desktop_status");
+        assert_eq!(status.installed_count, 0);
+        assert_eq!(status.active_session_count, 0);
+
+        // Even authorized caller cannot navigate to /api/sandbox via open_platform_view
+        assert_eq!(
+            resolve_open_platform_target_with_guard(&state, &trusted_local, Some("/api/sandbox/a"))
+                .await
+                .expect_err("sandbox navigation must still be blocked")
+                .code(),
+            "UNSAFE_URL"
+        );
     }
 }

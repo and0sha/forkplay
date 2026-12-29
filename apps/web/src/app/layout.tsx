@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Space_Grotesk, JetBrains_Mono } from "next/font/google";
 import { getBrandingConfig, getChainConfig } from "@forkplay/shared";
+import { Footer } from "@/components/Footer";
 import { Providers } from "@/components/Providers";
 import { Navbar } from "@/components/Navbar";
 import "./globals.css";
@@ -12,7 +13,7 @@ const spaceGrotesk = Space_Grotesk({
 });
 
 const jetbrainsMono = JetBrains_Mono({
-  subsets: ["latin"],
+  subsets: ["latin", "cyrillic"],
   variable: "--font-jetbrains-mono",
   display: "swap",
 });
@@ -52,26 +53,7 @@ export default function RootLayout({
           >
             {children}
           </main>
-          <footer className="mt-6 border-t border-[#bdbdb4] bg-[#e4e4dd] py-5 text-xs text-[#4e5258]">
-            <div className="mx-auto flex max-w-[1320px] flex-col gap-3 px-4 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <span
-                  className="inline-flex h-2 w-2 rounded-full bg-[#c93b00]"
-                  aria-hidden="true"
-                />
-                <span className="font-mono font-bold uppercase tracking-wider text-[#181a1d]">
-                  {branding.appName}
-                </span>
-                <span className="text-[#4e5258]">— Games, forks &amp; patronage</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-4 font-mono text-[11px]">
-                <span className="rounded border border-[#bdbdb4] bg-[#f2f2ee] px-2 py-0.5 text-[#181a1d]">
-                  MIT LICENSE
-                </span>
-                <span className="text-[#4e5258]">{chain.name.toUpperCase()}</span>
-              </div>
-            </div>
-          </footer>
+          <Footer appName={branding.appName} chainName={chain.name} />
         </Providers>
       </body>
     </html>
