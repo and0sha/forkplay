@@ -723,6 +723,35 @@ export interface PayoutHistoryEntry {
   createdAt: string;
 }
 
+export interface CustodialObligationItem {
+  id: string;
+  transferId: string;
+  projectId: string | null;
+  projectSlug?: string | null;
+  projectTitle?: string | null;
+  beneficiaryUserId: string | null;
+  rail: string;
+  asset: string;
+  amount: string;
+  status: "ACCRUED" | "SETTLED" | string;
+  createdAt: string;
+  settledAt: string | null;
+}
+
+export interface PayoutHistorySummary {
+  totalLedgerUsdc: string;
+  totalOnChainWithdrawnUsdc: string;
+  accruedCustodialByAsset?: Record<string, string>;
+  settledCustodialByAsset?: Record<string, string>;
+}
+
+export interface PayoutHistoryDetailResponse {
+  walletAddress: string | null;
+  entries: PayoutHistoryEntry[];
+  custodialObligations: CustodialObligationItem[];
+  summary: PayoutHistorySummary;
+}
+
 export interface UserSubscriptionItem {
   id: string;
   projectId: string;
@@ -1380,10 +1409,19 @@ export const api = {
     return Array.isArray(data) ? data : (data.subscriptions ?? []);
   },
 
-  payoutHistory: async (wallet?: string): Promise<PayoutHistoryEntry[]> => {
-    const qs = wallet ? `?wallet=${encodeURIComponent(wallet)}` : "";
+  payoutHistoryDetail: async (params?: {
+    wallet?: string;
+    scope?: "all";
+    userId?: string;
+  }): Promise<PayoutHistoryDetailResponse> => {
+    const sp = new URLSearchParams();
+    if (params?.wallet) sp.set("wallet", params.wallet);
+    if (params?.scope) sp.set("scope", params.scope);
+    if (params?.userId) sp.set("userId", params.userId);
+    const qs = sp.toString();
     const data = await requestJson<
       | {
+          walletAddress?: string | null;
           entries?: PayoutHistoryEntry[];
           ledgerEntries?: Array<{
             id: string;
@@ -1404,43 +1442,83 @@ export const api = {
             processedAt: string;
             payloadJson: Record<string, unknown>;
           }>;
+          custodialObligations?: CustodialObligationItem[];
+          summary?: PayoutHistorySummary;
         }
       | PayoutHistoryEntry[]
-    >(`/api/payouts/history${qs}`);
+    >(`/api/payouts/history${qs ? `?${qs}` : ""}`);
 
-    if (Array.isArray(data)) return data;
-    if (data.entries) return data.entries;
+    if (Array.isArray(data)) {
+      return {
+        walletAddress: params?.wallet ?? null,
+        entries: data,
+        custodialObligations: [],
+        summary: {
+          totalLedgerUsdc: "0.000000",
+          totalOnChainWithdrawnUsdc: "0.000000",
+        },
+      };
+    }
 
-    const ledger: PayoutHistoryEntry[] = (data.ledgerEntries ?? []).map((e) => ({
-      id: e.id,
-      source: "SPLIT_LEDGER",
-      paymentType: e.paymentType,
-      projectSlug: e.projectSlug,
-      projectTitle: e.projectTitle,
-      role: e.role,
-      recipientAddress: e.recipientAddress,
-      amountUsdc: e.amountUsdc,
-      paymentRail: e.paymentRail,
-      txHash: e.txHash,
-      createdAt: e.createdAt,
-    }));
+    let entries: PayoutHistoryEntry[];
+    if (data.entries) {
+      entries = data.entries;
+    } else {
+      const ledger: PayoutHistoryEntry[] = (data.ledgerEntries ?? []).map((e) => ({
+        id: e.id,
+        source: "SPLIT_LEDGER",
+        paymentType: e.paymentType,
+        projectSlug: e.projectSlug,
+        projectTitle: e.projectTitle,
+        role: e.role,
+        recipientAddress: e.recipientAddress,
+        amountUsdc: e.amountUsdc,
+        paymentRail: e.paymentRail,
+        txHash: e.txHash,
+        createdAt: e.createdAt,
+      }));
 
-    const events: PayoutHistoryEntry[] = (data.onChainEvents ?? []).map((evt) => ({
-      id: `evt_${evt.id}`,
-      source: "ONCHAIN_EVENT",
-      paymentType: evt.eventName,
-      recipientAddress: wallet ?? "",
-      amountUsdc:
-        typeof evt.payloadJson?.amount === "string"
-          ? (Number(BigInt(evt.payloadJson.amount)) / 1_000_000).toFixed(6)
-          : "0",
-      paymentRail: "USDC_ONCHAIN",
-      txHash: evt.txHash,
-      createdAt: evt.processedAt,
-    }));
+      const events: PayoutHistoryEntry[] = (data.onChainEvents ?? []).map((evt) => ({
+        id: `evt_${evt.id}`,
+        source: "ONCHAIN_EVENT",
+        paymentType: evt.eventName,
+        recipientAddress: params?.wallet ?? "",
+        amountUsdc:
+          typeof evt.payloadJson?.amount === "string"
+            ? (Number(BigInt(evt.payloadJson.amount)) / 1_000_000).toFixed(6)
+            : "0",
+        paymentRail: "USDC_ONCHAIN",
+        txHash: evt.txHash,
+        createdAt: evt.processedAt,
+      }));
 
-    return [...ledger, ...events];
+      entries = [...ledger, ...events];
+    }
+
+    return {
+      walletAddress: data.walletAddress ?? params?.wallet ?? null,
+      entries,
+      custodialObligations: data.custodialObligations ?? [],
+      summary: data.summary ?? {
+        totalLedgerUsdc: "0.000000",
+        totalOnChainWithdrawnUsdc: "0.000000",
+      },
+    };
   },
+
+  payoutHistory: async (wallet?: string): Promise<PayoutHistoryEntry[]> => {
+    const res = await api.payoutHistoryDetail(wallet ? { wallet } : undefined);
+    return res.entries;
+  },
+
+  settleCustodialObligation: (id: string, payload: { txHash?: string; note?: string } = {}) =>
+    requestJson<{
+      obligation?: CustodialObligationItem;
+      custodialObligation?: CustodialObligationItem;
+    }>(`/api/payouts/custodial-obligations/${encodeURIComponent(id)}/settle`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   // Telegram Wallet (@wallet) & P2P Crypto Transfers
   tonChallenge: () =>

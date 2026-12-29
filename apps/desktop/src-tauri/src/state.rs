@@ -101,6 +101,8 @@ pub enum ArchiveType {
 #[serde(rename_all = "camelCase")]
 pub struct InstallReceipt {
     pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub asset_id: Option<String>,
     pub version: String,
     pub runtime: NativeRuntime,
@@ -117,6 +119,8 @@ pub struct InstallReceipt {
 #[serde(rename_all = "camelCase")]
 pub struct InstalledGameSummary {
     pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub version: String,
     pub runtime: NativeRuntime,
     pub sha256: String,

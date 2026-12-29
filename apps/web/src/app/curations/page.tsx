@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Award, Clock, PlusCircle, ShieldCheck, Sparkles, Trash2 } from "lucide-react";
 import { keccak256, toBytes } from "viem";
 import { useAccount, usePublicClient, useWriteContract } from "wagmi";
@@ -25,7 +26,9 @@ import { DialogModal } from "@/components/DialogModal";
 import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
-export default function CurationsPage() {
+function CurationsPageInner() {
+  const searchParams = useSearchParams();
+  const vouchParam = searchParams.get("vouch")?.trim() ?? "";
   const { user, contracts, openAuthModal, refreshChainBalances } = useAuth();
   const { locale, dict } = useT();
   const { address: walletAddress } = useAccount();
@@ -48,6 +51,7 @@ export default function CurationsPage() {
   const [listSlug, setListSlug] = useState("");
   const [listTitle, setListTitle] = useState("");
   const [listDesc, setListDesc] = useState("");
+  const [listError, setListError] = useState<string | null>(null);
 
   // Stake Entry Dialog
   const [stakeList, setStakeList] = useState<CurationListItem | null>(null);
@@ -56,6 +60,7 @@ export default function CurationsPage() {
   const [entryStakeUsdc, setEntryStakeUsdc] = useState("25");
   const [entrySplitPct, setEntrySplitPct] = useState("2");
   const [stakeBusy, setStakeBusy] = useState(false);
+  const [stakeError, setStakeError] = useState<string | null>(null);
   const [unstakeBusyId, setUnstakeBusyId] = useState<string | null>(null);
 
   // Vouch project form
@@ -63,11 +68,31 @@ export default function CurationsPage() {
   const [vouchComment, setVouchComment] = useState("");
   const [vouchBusy, setVouchBusy] = useState(false);
   const projectInitRef = useRef(false);
+  const vouchEditedRef = useRef(false);
+  const vouchScrolledRef = useRef(false);
+  const vouchFocusedRef = useRef(false);
+  const vouchSectionRef = useRef<HTMLElement>(null);
+  const vouchSlugInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (!vouchParam) return;
+    if (!vouchEditedRef.current) {
+      setVouchSlug(vouchParam);
+    }
+    if (!vouchScrolledRef.current && vouchSectionRef.current) {
+      vouchScrolledRef.current = true;
+      vouchSectionRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    if (!vouchFocusedRef.current && vouchSlugInputRef.current) {
+      vouchFocusedRef.current = true;
+      vouchSlugInputRef.current.focus();
+    }
+  }, [vouchParam, user]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -96,7 +121,7 @@ export default function CurationsPage() {
 
   async function handleCreateList(e: React.FormEvent) {
     e.preventDefault();
-    setError(null);
+    setListError(null);
     try {
       await api.createCurationList({
         slug: listSlug.trim(),
@@ -105,13 +130,14 @@ export default function CurationsPage() {
         isPublic: true,
       });
       setListDialogOpen(false);
+      setListError(null);
       setListSlug("");
       setListTitle("");
       setListDesc("");
       setFeedback("Curated list created.");
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create curation list");
+      setListError(err instanceof Error ? err.message : "Failed to create curation list");
     }
   }
 
@@ -119,7 +145,7 @@ export default function CurationsPage() {
     e.preventDefault();
     if (!stakeList) return;
     setStakeBusy(true);
-    setError(null);
+    setStakeError(null);
     setFeedback(null);
     try {
       const amountNum = Number.parseFloat(entryStakeUsdc || "0");
@@ -177,11 +203,12 @@ export default function CurationsPage() {
       });
 
       setStakeList(null);
+      setStakeError(null);
       setEntryNote("");
       setFeedback(`Staked ${formatUsdc(entryStakeUsdc)} on ${entryProjectSlug}!`);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to stake curation entry");
+      setStakeError(err instanceof Error ? err.message : "Failed to stake curation entry");
     } finally {
       setStakeBusy(false);
     }
@@ -267,6 +294,7 @@ export default function CurationsPage() {
     try {
       await api.vouchProject(vouchSlug.trim(), vouchComment.trim() || undefined);
       setFeedback(`Vouched for "${vouchSlug.trim()}"!`);
+      vouchEditedRef.current = true;
       setVouchSlug("");
       setVouchComment("");
       await loadAll();
@@ -285,10 +313,7 @@ export default function CurationsPage() {
             <Sparkles className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
             <span>{dict.curations.title}</span>
           </h1>
-          <p className="mt-1 text-sm text-[#45494f]">
-            Back standout games with a refundable USDC stake (min 5 USDC) and earn 1–2% on referred
-            pledges.
-          </p>
+          <p className="mt-1 text-sm text-[#45494f]">{dict.curations.subtitle}</p>
         </div>
 
         <button
@@ -297,6 +322,7 @@ export default function CurationsPage() {
             if (!user) {
               openAuthModal();
             } else {
+              setListError(null);
               setListDialogOpen(true);
             }
           }}
@@ -326,20 +352,20 @@ export default function CurationsPage() {
       ) : null}
 
       {/* Vouch Project Bar */}
-      <section className="hw-plate p-5">
+      <section ref={vouchSectionRef} className="hw-plate p-5">
         <h2 className="flex items-center gap-2 font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
           <Award className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
           {dict.curations.vouch}
         </h2>
         {!user ? (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-3 text-xs text-[#45494f]">
-            <span>Sign in as a verified creator, curator, or moderator to vouch for games.</span>
+            <span>{dict.curations.vouchSignInPrompt}</span>
             <button
               type="button"
               onClick={openAuthModal}
               className="hw-btn-orange inline-flex min-h-8 items-center rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase"
             >
-              Sign In
+              {dict.nav.signIn}
             </button>
           </div>
         ) : (
@@ -349,13 +375,17 @@ export default function CurationsPage() {
                 htmlFor="vouch-slug"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Project Slug
+                {dict.curations.projectSlugLabel}
               </label>
               <input
+                ref={vouchSlugInputRef}
                 id="vouch-slug"
                 required
                 value={vouchSlug}
-                onChange={(e) => setVouchSlug(e.target.value)}
+                onChange={(e) => {
+                  vouchEditedRef.current = true;
+                  setVouchSlug(e.target.value);
+                }}
                 placeholder="project-slug"
                 className="hw-input min-h-10 w-full px-3 font-mono text-sm"
               />
@@ -365,13 +395,13 @@ export default function CurationsPage() {
                 htmlFor="vouch-comment"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Endorsement Note
+                {dict.curations.endorsementNoteLabel}
               </label>
               <input
                 id="vouch-comment"
                 value={vouchComment}
                 onChange={(e) => setVouchComment(e.target.value)}
-                placeholder="Verified clean indie release."
+                placeholder={dict.curations.endorsementPlaceholder}
                 className="hw-input min-h-10 w-full px-3 text-sm"
               />
             </div>
@@ -392,7 +422,7 @@ export default function CurationsPage() {
         <div className="hw-plate h-64 animate-pulse" />
       ) : lists.length === 0 ? (
         <div className="hw-plate p-8 text-center text-sm text-[#45494f]">
-          No curation lists created yet.
+          {dict.curations.emptyLists}
         </div>
       ) : (
         <div className="space-y-5">
@@ -411,7 +441,7 @@ export default function CurationsPage() {
                       <div className="mt-2 flex items-center gap-2 font-mono text-xs text-[#45494f]">
                         <ShieldCheck className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
                         <span>
-                          Curator:{" "}
+                          {dict.curations.curatorLabel}{" "}
                           <strong className="text-[#181a1d]">{list.curator.displayName}</strong> (
                           {shortenAddress(list.curator.walletAddress)})
                         </span>
@@ -421,7 +451,10 @@ export default function CurationsPage() {
                   {isOwner ? (
                     <button
                       type="button"
-                      onClick={() => setStakeList(list)}
+                      onClick={() => {
+                        setStakeError(null);
+                        setStakeList(list);
+                      }}
                       className="hw-btn-orange inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
                     >
                       <PlusCircle className="h-3.5 w-3.5" aria-hidden="true" />
@@ -431,9 +464,7 @@ export default function CurationsPage() {
                 </div>
 
                 {list.entries.length === 0 ? (
-                  <p className="mt-4 text-xs text-[#45494f]">
-                    No projects staked in this list yet.
-                  </p>
+                  <p className="mt-4 text-xs text-[#45494f]">{dict.curations.emptyEntries}</p>
                 ) : (
                   <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {list.entries.map((entry) => {
@@ -552,8 +583,12 @@ export default function CurationsPage() {
       {/* Create List Dialog */}
       <DialogModal
         open={listDialogOpen}
-        onClose={() => setListDialogOpen(false)}
-        title="Create Curated List"
+        onClose={() => {
+          setListDialogOpen(false);
+          setListError(null);
+        }}
+        title={dict.curations.createListTitle}
+        error={listError}
       >
         <form onSubmit={handleCreateList} className="space-y-3">
           <div>
@@ -561,7 +596,7 @@ export default function CurationsPage() {
               htmlFor="cur-slug"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              List Slug
+              {dict.curations.listSlugLabel}
             </label>
             <input
               id="cur-slug"
@@ -578,14 +613,14 @@ export default function CurationsPage() {
               htmlFor="cur-title"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              List Title
+              {dict.curations.listTitleLabel}
             </label>
             <input
               id="cur-title"
               required
               value={listTitle}
               onChange={(e) => setListTitle(e.target.value)}
-              placeholder="Best Rust & wgpu Indie Gems"
+              placeholder={dict.curations.listTitlePlaceholder}
               className="hw-input min-h-10 w-full px-3 text-sm"
             />
           </div>
@@ -594,7 +629,7 @@ export default function CurationsPage() {
               htmlFor="cur-desc"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Description
+              {dict.curations.listDescLabel}
             </label>
             <textarea
               id="cur-desc"
@@ -603,7 +638,7 @@ export default function CurationsPage() {
               rows={3}
               value={listDesc}
               onChange={(e) => setListDesc(e.target.value)}
-              placeholder="Describe the curation theme and quality criteria…"
+              placeholder={dict.curations.listDescPlaceholder}
               className="hw-input w-full px-3 py-2 text-sm"
             />
           </div>
@@ -611,7 +646,7 @@ export default function CurationsPage() {
             type="submit"
             className="hw-btn-orange min-h-10 w-full rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
           >
-            Create List
+            {dict.curations.createListButton}
           </button>
         </form>
       </DialogModal>
@@ -619,9 +654,16 @@ export default function CurationsPage() {
       {/* Stake Entry Dialog */}
       <DialogModal
         open={Boolean(stakeList)}
-        onClose={() => setStakeList(null)}
-        title={`Stake USDC into ${stakeList?.title || "List"}`}
-        subtitle="Minimum 5 USDC stake (7-day unbonding period). Unlocks 1–2% referral attribution."
+        onClose={() => {
+          setStakeList(null);
+          setStakeError(null);
+        }}
+        title={dict.curations.stakeTitle.replace(
+          "{title}",
+          stakeList?.title || dict.curations.stakeFallbackTitle,
+        )}
+        subtitle={dict.curations.stakeSubtitle}
+        error={stakeError}
       >
         <form onSubmit={handleStakeEntry} className="space-y-3">
           <div>
@@ -629,7 +671,7 @@ export default function CurationsPage() {
               htmlFor="stake-proj"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Project
+              {dict.curations.projectLabel}
             </label>
             <select
               id="stake-proj"
@@ -650,7 +692,7 @@ export default function CurationsPage() {
                 htmlFor="stake-amt"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                {dict.wallet.amount} (USDC, min 5)
+                {dict.curations.amountMin5Label.replace("{amount}", dict.wallet.amount)}
               </label>
               <input
                 id="stake-amt"
@@ -668,7 +710,7 @@ export default function CurationsPage() {
                 htmlFor="stake-pct"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                {dict.curations.referral} % (1–2%)
+                {dict.curations.referralPctLabel.replace("{referral}", dict.curations.referral)}
               </label>
               <input
                 id="stake-pct"
@@ -694,7 +736,7 @@ export default function CurationsPage() {
               rows={2}
               value={entryNote}
               onChange={(e) => setEntryNote(e.target.value)}
-              placeholder="Why this game or fork deserves attention…"
+              placeholder={dict.curations.notePlaceholder}
               className="hw-input w-full px-3 py-2 text-sm"
             />
           </div>
@@ -708,5 +750,13 @@ export default function CurationsPage() {
         </form>
       </DialogModal>
     </div>
+  );
+}
+
+export default function CurationsPage() {
+  return (
+    <Suspense fallback={<div className="hw-plate h-96 animate-pulse" />}>
+      <CurationsPageInner />
+    </Suspense>
   );
 }

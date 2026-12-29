@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -6,6 +6,7 @@ import { inflateRaw, inflateRawSync } from "node:zlib";
 import { ApiErrorCode, type SandboxRuntimeType } from "@forkplay/shared";
 import { DANGEROUS_EXECUTABLE_EXTENSIONS } from "@forkplay/provenance";
 import { env } from "../config/env.js";
+import { getStorageAdapter } from "./storage/adapter.js";
 import { AppError } from "../utils/errors.js";
 
 const inflateRawAsync = promisify(inflateRaw);
@@ -502,89 +503,12 @@ export async function getCachedSandboxZipEntries(params: {
   }
 }
 
-function sha256Hex(data: string | Buffer): string {
-  return createHash("sha256").update(data).digest("hex");
-}
-
-function hmacSha256(key: string | Buffer, data: string): Buffer {
-  return createHmac("sha256", key).update(data).digest();
-}
-
-async function readS3BundleBuffer(key: string): Promise<Buffer | null> {
-  if (
-    env.STORAGE_BACKEND !== "s3" ||
-    !env.S3_ENDPOINT ||
-    !env.S3_BUCKET ||
-    !env.S3_ACCESS_KEY_ID ||
-    !env.S3_SECRET_ACCESS_KEY
-  ) {
-    return null;
-  }
-
-  const endpoint = new URL(env.S3_ENDPOINT);
-  const encodedKey = key
-    .split("/")
-    .map((s) => encodeURIComponent(s))
-    .join("/");
-  const basePath = endpoint.pathname.replace(/\/+$/, "");
-  const canonicalUri = `${basePath}/${encodeURIComponent(env.S3_BUCKET)}/${encodedKey}`;
-  const targetUrl = `${endpoint.origin}${canonicalUri}`;
-
-  const now = new Date();
-  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
-  const dateStamp = amzDate.slice(0, 8);
-  const region = env.S3_REGION || "auto";
-  const payloadHash = sha256Hex("");
-
-  const canonicalHeaders = `host:${endpoint.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
-  const signedHeaders = "host;x-amz-content-sha256;x-amz-date";
-  const canonicalRequest = [
-    "GET",
-    canonicalUri,
-    "",
-    canonicalHeaders,
-    signedHeaders,
-    payloadHash,
-  ].join("\n");
-
-  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
-  const stringToSign = [
-    "AWS4-HMAC-SHA256",
-    amzDate,
-    credentialScope,
-    sha256Hex(canonicalRequest),
-  ].join("\n");
-
-  const kDate = hmacSha256(`AWS4${env.S3_SECRET_ACCESS_KEY}`, dateStamp);
-  const kRegion = hmacSha256(kDate, region);
-  const kService = hmacSha256(kRegion, "s3");
-  const kSigning = hmacSha256(kService, "aws4_request");
-  const signature = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
-
-  const authorization = `AWS4-HMAC-SHA256 Credential=${env.S3_ACCESS_KEY_ID}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-
-  const res = await fetch(targetUrl, {
-    method: "GET",
-    headers: {
-      "x-amz-date": amzDate,
-      "x-amz-content-sha256": payloadHash,
-      Authorization: authorization,
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
-
-  if (!res.ok) {
-    return null;
-  }
-  const ab = await res.arrayBuffer();
-  return Buffer.from(ab);
-}
-
 export async function readSandboxBundleBuffer(bundleStorageKey: string): Promise<Buffer | null> {
   const cleanKey = normalizeSandboxAssetPath(bundleStorageKey, { decodeUri: false });
 
   if (env.STORAGE_BACKEND === "s3") {
-    return readS3BundleBuffer(cleanKey);
+    const obj = await getStorageAdapter().getObjectStream(cleanKey);
+    return obj ? obj.buffer : null;
   }
 
   const uploadRoot = path.resolve(env.LOCAL_UPLOAD_DIR);
@@ -1084,8 +1008,9 @@ const COMMON_SHELL_CSS = `
   .hint {
     position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%);
     background: rgba(24, 26, 29, 0.76); border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 999px; padding: 5px 12px; font-size: 11px; color: #e6e6df;
-    pointer-events: none; white-space: nowrap; z-index: 10;
+    border-radius: 12px; padding: 5px 12px; font-size: 11px; color: #e6e6df;
+    pointer-events: none; max-width: calc(100vw - 20px); width: max-content;
+    white-space: normal; text-align: center; z-index: 10;
   }
 `;
 

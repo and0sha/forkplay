@@ -252,8 +252,41 @@ export function validateProductionEnv(
   ) {
     errors.push("REGISTRAR_SIGNER_PRIVATE_KEY must not use the default Anvil #0 key in production");
   }
-  if (parsed.STORAGE_BACKEND === "s3" && !parsed.S3_PRIVATE_BUCKET.trim()) {
-    errors.push("S3_PRIVATE_BUCKET must be configured when STORAGE_BACKEND === 's3' in production");
+  if (parsed.STORAGE_BACKEND === "s3") {
+    if (!parsed.S3_ENDPOINT.trim()) {
+      errors.push("S3_ENDPOINT must be configured when STORAGE_BACKEND === 's3' in production");
+    }
+    if (!parsed.S3_BUCKET.trim()) {
+      errors.push("S3_BUCKET must be configured when STORAGE_BACKEND === 's3' in production");
+    }
+    if (!parsed.S3_ACCESS_KEY_ID.trim()) {
+      errors.push(
+        "S3_ACCESS_KEY_ID must be configured when STORAGE_BACKEND === 's3' in production",
+      );
+    }
+    if (!parsed.S3_SECRET_ACCESS_KEY.trim()) {
+      errors.push(
+        "S3_SECRET_ACCESS_KEY must be configured when STORAGE_BACKEND === 's3' in production",
+      );
+    }
+    if (!parsed.S3_PRIVATE_BUCKET.trim()) {
+      errors.push(
+        "S3_PRIVATE_BUCKET must be configured when STORAGE_BACKEND === 's3' in production",
+      );
+    }
+    const hasDistinctPrivateEndpoint =
+      Boolean(parsed.S3_PRIVATE_ENDPOINT.trim()) &&
+      parsed.S3_PRIVATE_ENDPOINT.trim() !== parsed.S3_ENDPOINT.trim();
+    if (
+      parsed.S3_BUCKET.trim() &&
+      parsed.S3_PRIVATE_BUCKET.trim() &&
+      parsed.S3_PRIVATE_BUCKET.trim() === parsed.S3_BUCKET.trim() &&
+      !hasDistinctPrivateEndpoint
+    ) {
+      errors.push(
+        "S3_PRIVATE_BUCKET must differ from S3_BUCKET unless a distinct S3_PRIVATE_ENDPOINT is configured",
+      );
+    }
   }
   if (!parsed.MANIFEST_SIGNING_PRIVATE_KEY || !parsed.MANIFEST_SIGNING_PRIVATE_KEY.trim()) {
     errors.push("MANIFEST_SIGNING_PRIVATE_KEY must be configured in production");

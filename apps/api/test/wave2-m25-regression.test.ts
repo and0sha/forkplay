@@ -583,7 +583,6 @@ describe("Wave 2 Milestone M2.5 Security & Integration Regression Suite (HIGH-09
         recipient: SEED_ACCOUNTS.moderator.address as `0x${string}`,
       }),
     ).rejects.toThrow();
-    await expect(blockchainClient.executeReleaseListingBond(dummyHexId)).rejects.toThrow();
     await expect(
       blockchainClient.executeAttachUpstreamSplit({
         childId: dummyHexId,
@@ -846,6 +845,9 @@ describe("Wave 2 Milestone M2.5 Security & Integration Regression Suite (HIGH-09
       .returning();
     createdDisputeIds.push(parasiteDispute!.id);
 
+    const slashReadySpy = vi
+      .spyOn(blockchainClient, "ensureSlashTargetsReady")
+      .mockResolvedValue({ ready: true });
     const slashCurationSpy = vi
       .spyOn(blockchainClient, "executeSlashCurationWithReceipt")
       .mockImplementation(async ({ onChainStakeId }) => ({
@@ -880,6 +882,7 @@ describe("Wave 2 Milestone M2.5 Security & Integration Regression Suite (HIGH-09
     expect(parasiteBody.slashedCurationRefunds[0]?.refundMode).toBe("PULL_WITHDRAW_REFUND");
     expect(parasiteBody.slashedCurationRefunds[0]?.withdrawableRefundTotalUsdc).toBe("10.000000");
 
+    slashReadySpy.mockRestore();
     slashCurationSpy.mockRestore();
     setBondLockSpy.mockRestore();
     setCurationLockSpy.mockRestore();

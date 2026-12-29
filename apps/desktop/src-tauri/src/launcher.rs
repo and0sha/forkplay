@@ -751,6 +751,7 @@ mod tests {
 
         let receipt = InstallReceipt {
             slug: "eyes-of-a-squirrel".to_string(),
+            title: None,
             asset_id: Some("seed-asset".to_string()),
             version: "v0.9.0".to_string(),
             runtime: NativeRuntime::Python,

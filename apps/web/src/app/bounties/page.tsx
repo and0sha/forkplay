@@ -190,10 +190,7 @@ export default function BountiesPage() {
             <Trophy className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
             <span>{dict.bounties.title}</span>
           </h1>
-          <p className="mt-1 text-sm text-[#45494f]">
-            Pool USDC rewards on GitHub issues. Merged pull requests settle through a verified
-            challenge window.
-          </p>
+          <p className="mt-1 text-sm text-[#45494f]">{dict.bounties.subtitle}</p>
         </div>
 
         <button
@@ -202,6 +199,7 @@ export default function BountiesPage() {
             if (!user) {
               openAuthModal();
             } else {
+              setCreateError(null);
               setCreateOpen(true);
             }
           }}
@@ -248,7 +246,7 @@ export default function BountiesPage() {
         </div>
       ) : bounties.length === 0 ? (
         <div className="hw-plate p-8 text-center text-sm text-[#45494f]">
-          No bounties match the selected filter.
+          {dict.bounties.emptyFilter}
         </div>
       ) : (
         <div className="grid gap-4 md:grid-cols-2">
@@ -313,9 +311,12 @@ export default function BountiesPage() {
 
       <DialogModal
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        onClose={() => {
+          setCreateOpen(false);
+          setCreateError(null);
+        }}
         title={dict.bounties.newBounty}
-        subtitle="Link a GitHub issue on the selected project and fund its reward pool."
+        subtitle={dict.bounties.createSubtitle}
       >
         <form onSubmit={handleCreateBounty} className="space-y-3">
           {createError ? (
@@ -341,8 +342,8 @@ export default function BountiesPage() {
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#c9a32a] bg-[#fff1b8] p-3 text-xs font-medium text-[#5c3d00]"
             >
               <span>
-                {dict.wallet.connect} ({formatUsdc(initialAmount)} USDC) — creates $0 off-chain
-                without wallet.
+                {dict.wallet.connect} ({formatUsdc(initialAmount)} USDC) —{" "}
+                {dict.bounties.connectNotice}
               </span>
               <button
                 type="button"
@@ -359,7 +360,7 @@ export default function BountiesPage() {
               htmlFor="bounty-proj"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Project
+              {dict.bounties.projectLabel}
             </label>
             <select
               id="bounty-proj"
@@ -382,7 +383,7 @@ export default function BountiesPage() {
                 htmlFor="bounty-owner"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                GitHub Owner
+                {dict.bounties.githubOwner}
               </label>
               <input
                 id="bounty-owner"
@@ -397,7 +398,7 @@ export default function BountiesPage() {
                 htmlFor="bounty-repo"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                GitHub Repo
+                {dict.bounties.githubRepo}
               </label>
               <input
                 id="bounty-repo"
@@ -412,7 +413,7 @@ export default function BountiesPage() {
                 htmlFor="bounty-issue"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Issue #
+                {dict.bounties.issueNumber}
               </label>
               <input
                 id="bounty-issue"
@@ -432,7 +433,7 @@ export default function BountiesPage() {
               htmlFor="bounty-title"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Bounty Title
+              {dict.bounties.bountyTitle}
             </label>
             <input
               id="bounty-title"
@@ -440,7 +441,7 @@ export default function BountiesPage() {
               minLength={3}
               value={bountyTitle}
               onChange={(e) => setBountyTitle(e.target.value)}
-              placeholder="Implement deterministic Vulkan particle renderer"
+              placeholder={dict.bounties.bountyTitlePlaceholder}
               className="hw-input min-h-10 w-full px-3 text-sm"
             />
           </div>
@@ -450,7 +451,7 @@ export default function BountiesPage() {
               htmlFor="bounty-desc"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Acceptance Criteria
+              {dict.bounties.acceptanceCriteria}
             </label>
             <textarea
               id="bounty-desc"
@@ -459,7 +460,7 @@ export default function BountiesPage() {
               rows={3}
               value={bountyDesc}
               onChange={(e) => setBountyDesc(e.target.value)}
-              placeholder="Describe expected tests, behavior, and deliverables…"
+              placeholder={dict.bounties.acceptancePlaceholder}
               className="hw-input w-full px-3 py-2 text-sm"
             />
           </div>
@@ -486,7 +487,7 @@ export default function BountiesPage() {
                 htmlFor="bounty-init-usdc"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Initial USDC
+                {dict.bounties.initialUsdc}
               </label>
               <input
                 id="bounty-init-usdc"

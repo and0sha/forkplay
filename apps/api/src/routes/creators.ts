@@ -10,6 +10,7 @@ import {
 } from "@forkplay/shared";
 import {
   creatorProfiles,
+  custodialObligations,
   db,
   indexedEvents,
   projects,
@@ -18,7 +19,12 @@ import {
   subscriptions,
   users,
 } from "../db/index.js";
-import { optionalAuth, requireAuth, toUserSummary } from "../services/auth/session.js";
+import {
+  optionalAuth,
+  requireAuth,
+  requireModerator,
+  toUserSummary,
+} from "../services/auth/session.js";
 import { AppError } from "../utils/errors.js";
 import { isProjectVisibleToCaller, loadProjectCardMetaMap } from "./helpers.js";
 
@@ -234,8 +240,21 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
           .string()
           .regex(/^0x[a-fA-F0-9]{40}$/)
           .optional(),
+        scope: z.enum(["mine", "all"]).optional(),
+        userId: z.string().uuid().optional(),
       })
       .parse(request.query);
+
+    if (
+      (query.scope === "all" || (query.userId && query.userId !== currentUser.id)) &&
+      !currentUser.isModerator
+    ) {
+      throw new AppError(
+        403,
+        ApiErrorCode.FORBIDDEN,
+        "Moderator role required to view other users' custodial obligations",
+      );
+    }
 
     const requestedWallet = query.wallet?.toLowerCase() ?? null;
     const userWallet = currentUser.walletAddress?.toLowerCase() ?? null;
@@ -280,7 +299,15 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
           )!
         : eq(splitLedgerEntries.recipientUserId, currentUser.id);
 
-    const [ledgerRows, [ledgerSumRow]] = await Promise.all([
+    const custodialWhereCond =
+      currentUser.isModerator && query.scope === "all" && !query.userId
+        ? undefined
+        : eq(
+            custodialObligations.beneficiaryUserId,
+            currentUser.isModerator && query.userId ? query.userId : currentUser.id,
+          );
+
+    const [ledgerRows, [ledgerSumRow], custodialRows, custodialSummaryRows] = await Promise.all([
       db
         .select({
           entry: splitLedgerEntries,
@@ -298,6 +325,26 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
         })
         .from(splitLedgerEntries)
         .where(ledgerWhereCond),
+      db
+        .select({
+          obligation: custodialObligations,
+          projectSlug: projects.slug,
+          projectTitle: projects.title,
+        })
+        .from(custodialObligations)
+        .leftJoin(projects, eq(custodialObligations.projectId, projects.id))
+        .where(custodialWhereCond)
+        .orderBy(desc(custodialObligations.createdAt))
+        .limit(200),
+      db
+        .select({
+          status: custodialObligations.status,
+          asset: custodialObligations.asset,
+          total: sql<string>`COALESCE(SUM(${custodialObligations.amount}), 0)::text`,
+        })
+        .from(custodialObligations)
+        .where(custodialWhereCond)
+        .groupBy(custodialObligations.status, custodialObligations.asset),
     ]);
 
     const onChainWhereCond = targetWallet
@@ -343,6 +390,17 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
       (onChainWithdrawnSumRow?.total ?? "0").split(".")[0] || "0",
     );
 
+    const accruedCustodialByAsset: Record<string, string> = {};
+    const settledCustodialByAsset: Record<string, string> = {};
+    for (const row of custodialSummaryRows) {
+      const normalizedTotal = formatBaseUnitsToUsdc(parseUsdcToBaseUnits(row.total ?? "0"));
+      if (row.status === "ACCRUED") {
+        accruedCustodialByAsset[row.asset] = normalizedTotal;
+      } else if (row.status === "SETTLED") {
+        settledCustodialByAsset[row.asset] = normalizedTotal;
+      }
+    }
+
     return {
       walletAddress: targetWallet,
       ledgerEntries: ledgerRows.map((r) => ({
@@ -351,10 +409,66 @@ export async function creatorRoutes(app: FastifyInstance): Promise<void> {
         projectTitle: r.projectTitle,
       })),
       onChainEvents: matchingOnChainEvents,
+      custodialObligations: custodialRows.map((r) => ({
+        ...r.obligation,
+        projectSlug: r.projectSlug ?? null,
+        projectTitle: r.projectTitle ?? null,
+      })),
       summary: {
         totalLedgerUsdc: formatBaseUnitsToUsdc(totalLedgerMicro),
         totalOnChainWithdrawnUsdc: formatBaseUnitsToUsdc(totalOnChainWithdrawnBaseUnits),
+        accruedCustodialByAsset,
+        settledCustodialByAsset,
       },
+    };
+  });
+
+  app.post("/api/payouts/custodial-obligations/:id/settle", async (request) => {
+    await requireModerator(request);
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z
+      .object({
+        txHash: z.string().trim().min(1).max(128).optional(),
+        note: z.string().trim().min(1).max(500).optional(),
+      })
+      .default({})
+      .parse(request.body ?? {});
+
+    const updated = await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(custodialObligations)
+        .where(eq(custodialObligations.id, id))
+        .for("update")
+        .limit(1);
+
+      if (!existing) {
+        throw new AppError(404, ApiErrorCode.NOT_FOUND, "Custodial obligation not found");
+      }
+      if (existing.status !== "ACCRUED") {
+        throw new AppError(
+          409,
+          ApiErrorCode.CONFLICT,
+          `Custodial obligation is already ${existing.status}`,
+        );
+      }
+
+      const [settled] = await tx
+        .update(custodialObligations)
+        .set({
+          status: "SETTLED",
+          settledAt: new Date(),
+        })
+        .where(and(eq(custodialObligations.id, id), eq(custodialObligations.status, "ACCRUED")))
+        .returning();
+
+      return settled!;
+    });
+
+    return {
+      obligation: updated,
+      txHash: body.txHash ?? null,
+      note: body.note ?? null,
     };
   });
 }

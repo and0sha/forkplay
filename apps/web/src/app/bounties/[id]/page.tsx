@@ -602,10 +602,10 @@ export default function BountyDetailPage() {
             <Trophy className="h-5 w-5 text-[#0b6b49]" aria-hidden="true" />
             <div>
               <div className="font-mono text-xs font-bold uppercase text-[#0b6b49]">
-                Bounty Payout Ready to Withdraw
+                {dict.bounties.payoutReadyTitle}
               </div>
               <div className="text-sm font-bold text-[#181a1d]">
-                {formatUsdc(bountyClaimableUsdc)} available in BountyEscrow
+                {formatUsdc(bountyClaimableUsdc, 2, locale)} {dict.bounties.payoutReadySubtitle}
               </div>
             </div>
           </div>
@@ -629,14 +629,14 @@ export default function BountyDetailPage() {
               <Clock className="h-5 w-5 text-[#5c3d00]" aria-hidden="true" />
               <div>
                 <h2 className="text-base font-bold text-[#181a1d]">
-                  Pending Settlement — Challenge Window
+                  {dict.bounties.pendingSettlementTitle}
                 </h2>
                 <p className="text-xs text-[#45494f]">
                   {pendingClaim?.challenged
-                    ? "This claim has been challenged and is locked pending moderator review."
+                    ? dict.bounties.challengedNotice
                     : effectiveExecutableAtIso
                       ? `${formatCountdown(effectiveExecutableAtIso, nowMs, locale)} (${formatRelativeDate(effectiveExecutableAtIso, locale)}).`
-                      : "Waiting for challenge window finalization."}
+                      : dict.bounties.waitingFinalization}
                 </p>
               </div>
             </div>
@@ -776,7 +776,9 @@ export default function BountyDetailPage() {
             </h2>
 
             {submissions.length === 0 ? (
-              <p className="mt-3 text-sm text-[#45494f]">#{bounty.githubIssueNumber}</p>
+              <p className="mt-3 text-sm text-[#45494f]">
+                {dict.bounties.noPrsYet.replace("{issue}", String(bounty.githubIssueNumber))}
+              </p>
             ) : (
               <div
                 className="table-wrapper mt-4"
@@ -791,16 +793,16 @@ export default function BountyDetailPage() {
                   <thead>
                     <tr className="text-left font-mono text-[11px] font-bold uppercase tracking-wider text-[#2d3138]">
                       <th scope="col" className="px-4 py-3">
-                        PR
+                        {dict.bounties.colPr}
                       </th>
                       <th scope="col" className="px-4 py-3">
-                        Author &amp; Splits
+                        {dict.bounties.colAuthorSplits}
                       </th>
                       <th scope="col" className="px-4 py-3">
-                        CI / AI
+                        {dict.bounties.colCiAi}
                       </th>
                       <th scope="col" className="px-4 py-3">
-                        Status
+                        {dict.bounties.colStatus}
                       </th>
                     </tr>
                   </thead>
@@ -827,7 +829,7 @@ export default function BountyDetailPage() {
                             <div>{shortenAddress(sub.prAuthorWallet)}</div>
                             {sub.coAuthorsJson && sub.coAuthorsJson.length > 0 ? (
                               <div className="mt-1 text-[11px] font-bold text-[#8c2b00]">
-                                +{sub.coAuthorsJson.length} co-author (
+                                +{sub.coAuthorsJson.length} (
                                 {sub.coAuthorsJson.map((c) => formatBps(c.bps)).join(", ")})
                               </div>
                             ) : null}
@@ -845,7 +847,7 @@ export default function BountyDetailPage() {
                               {sub.aiAgentAssisted ? (
                                 <span className="inline-flex items-center gap-1 rounded border border-[#7cb0c4] bg-[#d7edf5] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#094359]">
                                   <Bot className="h-3 w-3" aria-hidden="true" />
-                                  AI-Agent Assisted
+                                  {dict.bounties.aiAgentAssisted}
                                 </span>
                               ) : null}
                             </div>
@@ -854,7 +856,7 @@ export default function BountyDetailPage() {
                             {sub.status === "MERGED_PAID" ? (
                               <span className="inline-flex items-center gap-1 rounded border border-[#78a68a] bg-[#d4e8da] px-2.5 py-1 font-mono font-bold text-[#114429]">
                                 <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
-                                MERGED &amp; PAID
+                                {dict.bounties.mergedPaid}
                               </span>
                             ) : bounty.status === "OPEN" &&
                               features.webhookSimulatorEnabled &&
@@ -867,12 +869,14 @@ export default function BountyDetailPage() {
                               >
                                 <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
                                 {simBusy === sub.prNumber
-                                  ? "Paying Out…"
-                                  : "Simulate Merge & Payout"}
+                                  ? dict.bounties.payingOut
+                                  : dict.bounties.simulateMergePayout}
                               </button>
                             ) : (
                               <span className="font-mono text-[#45494f]">
-                                {sub.status === "PENDING" ? "Pending GitHub Merge" : sub.status}
+                                {sub.status === "PENDING"
+                                  ? dict.bounties.pendingGithubMerge
+                                  : sub.status}
                               </span>
                             )}
                           </td>
@@ -891,19 +895,17 @@ export default function BountyDetailPage() {
                 <ShieldCheck className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
                 {dict.bounties.submitPr}
               </h2>
-              <p className="mt-1 text-xs text-[#45494f]">
-                Verify your payout wallet with a signature to attach your PR to this bounty.
-              </p>
+              <p className="mt-1 text-xs text-[#45494f]">{dict.bounties.submitPrHint}</p>
 
               {!user ? (
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c9a32a] bg-[#fff1b8] p-4 text-xs font-medium text-[#5c3d00]">
-                  <span>Sign in with your GitHub &amp; wallet account to submit a PR.</span>
+                  <span>{dict.bounties.signInToSubmitPr}</span>
                   <button
                     type="button"
                     onClick={openAuthModal}
                     className="hw-btn-orange inline-flex min-h-8 items-center rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase"
                   >
-                    Sign In
+                    {dict.nav.signIn}
                   </button>
                 </div>
               ) : (
@@ -913,7 +915,7 @@ export default function BountyDetailPage() {
                       htmlFor="sub-pr-num"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                     >
-                      PR Number *
+                      {dict.bounties.prNumberLabel}
                     </label>
                     <input
                       id="sub-pr-num"
@@ -938,7 +940,7 @@ export default function BountyDetailPage() {
                       htmlFor="sub-pr-url"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                     >
-                      PR URL *
+                      {dict.bounties.prUrlLabel}
                     </label>
                     <input
                       id="sub-pr-url"
@@ -955,7 +957,7 @@ export default function BountyDetailPage() {
                       htmlFor="sub-wallet"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                     >
-                      PR Author Payout Wallet *
+                      {dict.bounties.prAuthorWalletLabel}
                     </label>
                     <input
                       id="sub-wallet"
@@ -971,13 +973,13 @@ export default function BountyDetailPage() {
                       htmlFor="sub-sig"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                     >
-                      Wallet Proof Signature (auto-signed if blank)
+                      {dict.bounties.prSigLabel}
                     </label>
                     <input
                       id="sub-sig"
                       value={prSignature}
                       onChange={(e) => setPrSignature(e.target.value)}
-                      placeholder="Leave blank to sign with connected wallet"
+                      placeholder={dict.bounties.prSigPlaceholder}
                       className="hw-input min-h-10 w-full px-3 font-mono text-xs"
                     />
                   </div>
@@ -987,7 +989,7 @@ export default function BountyDetailPage() {
                       htmlFor="sub-coauthor"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                     >
-                      Co-Author Wallet (optional)
+                      {dict.bounties.coAuthorWalletLabel}
                     </label>
                     <input
                       id="sub-coauthor"
@@ -1002,7 +1004,7 @@ export default function BountyDetailPage() {
                       htmlFor="sub-coauthor-bps"
                       className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                     >
-                      Co-Author Split % (e.g. 20 = 20%)
+                      {dict.bounties.coAuthorSplitLabel}
                     </label>
                     <input
                       id="sub-coauthor-bps"
@@ -1026,7 +1028,7 @@ export default function BountyDetailPage() {
                         checked={aiAssisted}
                         onChange={(e) => setAiAssisted(e.target.checked)}
                       />
-                      <span>AI-Agent Assisted PR</span>
+                      <span>{dict.bounties.aiAssistedPrLabel}</span>
                     </label>
                     {aiAssisted ? (
                       <input
@@ -1064,9 +1066,7 @@ export default function BountyDetailPage() {
                 <Coins className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
                 {dict.bounties.fund}
               </h2>
-              <p className="mt-1 text-xs text-[#45494f]">
-                Add to the reward pool. Refundable if the deadline passes unclaimed.
-              </p>
+              <p className="mt-1 text-xs text-[#45494f]">{dict.bounties.fundHint}</p>
               <form onSubmit={handleContribute} className="mt-3 space-y-3">
                 <div>
                   <label
@@ -1098,10 +1098,10 @@ export default function BountyDetailPage() {
 
           <section className="hw-plate p-5">
             <h2 className="font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-              Escrow Contributors ({contributions.length})
+              {dict.bounties.escrowContributors} ({contributions.length})
             </h2>
             {contributions.length === 0 ? (
-              <p className="mt-2 text-xs text-[#45494f]">No contributions recorded yet.</p>
+              <p className="mt-2 text-xs text-[#45494f]">{dict.bounties.noContributorsYet}</p>
             ) : (
               <ul className="mt-3 space-y-2 text-xs">
                 {contributions.map((c) => (

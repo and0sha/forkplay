@@ -69,6 +69,7 @@ import {
   recordIndexedEventTx,
   signPatronageTierQuote,
   signProjectRegistration,
+  syncProjectTiersToChain,
   verifyTxEvent,
 } from "../services/blockchain/client.js";
 import { recalculateProjectDiscoveryScore } from "../services/discovery.js";
@@ -1426,6 +1427,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       return row;
     });
 
+    if (project.onChainProjectId) {
+      await syncProjectTiersToChain(project.id, project.onChainProjectId as `0x${string}`);
+    }
+
     return { project: updated };
   });
 
@@ -1735,6 +1740,10 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             })
             .where(eq(splitConfigs.projectId, project.id));
         });
+
+        if (project.onChainProjectId) {
+          await syncProjectTiersToChain(project.id, project.onChainProjectId as `0x${string}`);
+        }
       }
     }
 
@@ -1850,18 +1859,18 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             .where(and(eq(projectTiers.id, body.id!), eq(projectTiers.projectId, project.id)))
             .returning();
 
-          if (row && project.onChainProjectId) {
-            await executeSetPatronageTierConfig({
-              onChainProjectId: project.onChainProjectId as `0x${string}`,
-              tierId: BigInt(row.sortOrder + 1),
-              minAmount: parseUsdcToBaseUnits(row.priceUsdc),
-              durationSeconds: BigInt(row.billingPeriodDays * 86400),
-              active: row.isActive,
-            });
-          }
-
           return row;
         });
+
+        if (updated && project.onChainProjectId) {
+          await executeSetPatronageTierConfig({
+            onChainProjectId: project.onChainProjectId as `0x${string}`,
+            tierId: BigInt(updated.sortOrder + 1),
+            minAmount: parseUsdcToBaseUnits(updated.priceUsdc),
+            durationSeconds: BigInt(updated.billingPeriodDays * 86400),
+            active: updated.isActive,
+          });
+        }
 
         return { tier: updated };
       }
@@ -1900,18 +1909,18 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           })
           .returning();
 
-        if (created && project.onChainProjectId) {
-          await executeSetPatronageTierConfig({
-            onChainProjectId: project.onChainProjectId as `0x${string}`,
-            tierId: BigInt(created.sortOrder + 1),
-            minAmount: parseUsdcToBaseUnits(created.priceUsdc),
-            durationSeconds: BigInt(created.billingPeriodDays * 86400),
-            active: created.isActive,
-          });
-        }
-
         return created;
       });
+
+      if (tier && project.onChainProjectId) {
+        await executeSetPatronageTierConfig({
+          onChainProjectId: project.onChainProjectId as `0x${string}`,
+          tierId: BigInt(tier.sortOrder + 1),
+          minAmount: parseUsdcToBaseUnits(tier.priceUsdc),
+          durationSeconds: BigInt(tier.billingPeriodDays * 86400),
+          active: tier.isActive,
+        });
+      }
 
       return reply.status(201).send({ tier });
     } catch (err) {
@@ -3550,7 +3559,12 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
           const [existingDon] = await tx
             .select()
             .from(donations)
-            .where(eq(donations.txHash, txHashLower))
+            .where(
+              and(
+                eq(donations.txHash, txHashLower),
+                eq(donations.logIndex, verifiedOnChain.logIndex),
+              ),
+            )
             .limit(1);
 
           const sameDonor = Boolean(
@@ -3612,6 +3626,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
             body.paymentRail === "FIAT_ADAPTER" ? Math.round(Number(amountUsdc) * 100) : null,
           externalPaymentId,
           txHash: body.txHash?.toLowerCase() ?? null,
+          logIndex: verifiedOnChain?.logIndex ?? 0,
           curatorRefId: curator?.curatorUserId ?? null,
           status: "CONFIRMED",
         })

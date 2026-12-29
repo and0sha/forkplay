@@ -1148,7 +1148,9 @@ describe("Telegram Wallet (@wallet) & P2P Crypto Transfers API", () => {
         externalOrderId: string;
         paymentLink: string;
       };
-      expect(tr.paymentLink).toBe("https://t.me/tribute/app?startapp=d_nora_reef");
+      expect(tr.paymentLink).toBe(
+        `https://t.me/tribute/app?startapp=d_nora_reef&external_id=${encodeURIComponent(tr.externalOrderId)}`,
+      );
 
       const trWebhookBody = JSON.stringify({
         name: "new_donation",

@@ -375,7 +375,7 @@ export default function PublishProjectPage() {
   }
 
   const vouchRelativePath = createdSlug
-    ? `/projects/${encodeURIComponent(createdSlug)}?action=vouch`
+    ? `/curations?vouch=${encodeURIComponent(createdSlug)}`
     : "";
 
   async function handleCopyVouchLink() {
@@ -400,21 +400,18 @@ export default function PublishProjectPage() {
           <PlusCircle className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
           <span>{dict.publish.title}</span>
         </h1>
-        <p className="mt-1 text-sm text-[#45494f]">
-          Connect your GitHub repository, configure license &amp; fork royalties, and publish to the
-          catalog.
-        </p>
+        <p className="mt-1 text-sm text-[#45494f]">{dict.publish.subtitle}</p>
       </div>
 
       {!user ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c9a32a] bg-[#fff1b8] p-4 text-sm font-medium text-[#5c3d00]">
-          <span>Sign in with your wallet or GitHub account before publishing a game.</span>
+          <span>{dict.publish.signInPrompt}</span>
           <button
             type="button"
             onClick={openAuthModal}
             className="hw-btn-orange inline-flex min-h-9 items-center rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
           >
-            Sign In
+            {dict.nav.signIn}
           </button>
         </div>
       ) : null}
@@ -467,7 +464,7 @@ export default function PublishProjectPage() {
               htmlFor="pub-slug"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              URL Slug *
+              {dict.publish.urlSlug}
             </label>
             <input
               id="pub-slug"
@@ -484,7 +481,7 @@ export default function PublishProjectPage() {
               htmlFor="pub-title"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Game Title *
+              {dict.publish.gameTitle}
             </label>
             <input
               id="pub-title"
@@ -500,14 +497,14 @@ export default function PublishProjectPage() {
               htmlFor="pub-engine"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Engine *
+              {dict.publish.engine}
             </label>
             <input
               id="pub-engine"
               required
               value={engine}
               onChange={(e) => setEngine(e.target.value)}
-              placeholder="Godot 4, Rust/wgpu, Phaser, SDL2…"
+              placeholder={dict.publish.enginePlaceholder}
               className="hw-input min-h-10 w-full px-3 text-sm"
             />
           </div>
@@ -516,14 +513,14 @@ export default function PublishProjectPage() {
               htmlFor="pub-lang"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Language *
+              {dict.publish.language}
             </label>
             <input
               id="pub-lang"
               required
               value={language}
               onChange={(e) => setLanguage(e.target.value)}
-              placeholder="Rust, GDScript, TypeScript, C++…"
+              placeholder={dict.publish.languagePlaceholder}
               className="hw-input min-h-10 w-full px-3 text-sm"
             />
           </div>
@@ -532,14 +529,14 @@ export default function PublishProjectPage() {
               htmlFor="pub-gh-owner"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              GitHub Owner *
+              {dict.publish.githubOwner}
             </label>
             <input
               id="pub-gh-owner"
               required
               value={githubOwner}
               onChange={(e) => setGithubOwner(e.target.value)}
-              placeholder="your-org-or-username"
+              placeholder={dict.publish.githubOwnerPlaceholder}
               className="hw-input min-h-10 w-full px-3 font-mono text-sm"
             />
           </div>
@@ -548,7 +545,7 @@ export default function PublishProjectPage() {
               htmlFor="pub-gh-repo"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              GitHub Repo *
+              {dict.publish.githubRepo}
             </label>
             <input
               id="pub-gh-repo"
@@ -564,13 +561,13 @@ export default function PublishProjectPage() {
               htmlFor="pub-genre"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Genre
+              {dict.publish.genre}
             </label>
             <input
               id="pub-genre"
               value={genre}
               onChange={(e) => setGenre(e.target.value)}
-              placeholder="Roguelite, Sandbox, RPG…"
+              placeholder={dict.publish.genrePlaceholder}
               className="hw-input min-h-10 w-full px-3 text-sm"
             />
           </div>
@@ -579,7 +576,7 @@ export default function PublishProjectPage() {
               htmlFor="pub-min-pct"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Min. Royalty for Future Forks (0–50%)
+              {dict.publish.minRoyalty}
             </label>
             <input
               id="pub-min-pct"
@@ -597,7 +594,7 @@ export default function PublishProjectPage() {
               htmlFor="pub-license"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              License *
+              {dict.publish.license}
             </label>
             <select
               id="pub-license"
@@ -617,7 +614,7 @@ export default function PublishProjectPage() {
               htmlFor="pub-desc"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Description *
+              {dict.publish.description}
             </label>
             <textarea
               id="pub-desc"
@@ -626,7 +623,7 @@ export default function PublishProjectPage() {
               rows={3}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="Describe gameplay, engine architecture, and what modders can build on top…"
+              placeholder={dict.publish.descriptionPlaceholder}
               className="hw-input w-full px-3 py-2 text-sm"
             />
           </div>
@@ -634,7 +631,7 @@ export default function PublishProjectPage() {
           {/* Agent & Modder Context (forkplay.json) */}
           <fieldset className="hw-well space-y-3 p-4 sm:col-span-2">
             <legend className="px-1 font-mono text-[11px] font-bold uppercase tracking-wider text-[#181a1d]">
-              Modder &amp; AI Agent Context (forkplay.json)
+              {dict.publish.agentContextLegend}
             </legend>
             <div className="grid gap-3 sm:grid-cols-3">
               <div>
@@ -642,7 +639,7 @@ export default function PublishProjectPage() {
                   htmlFor="pub-entrypoint"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                 >
-                  Entrypoint
+                  {dict.publish.entrypoint}
                 </label>
                 <input
                   id="pub-entrypoint"
@@ -657,7 +654,7 @@ export default function PublishProjectPage() {
                   htmlFor="pub-build-cmd"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                 >
-                  Build Command
+                  {dict.publish.buildCommand}
                 </label>
                 <input
                   id="pub-build-cmd"
@@ -672,7 +669,7 @@ export default function PublishProjectPage() {
                   htmlFor="pub-test-cmd"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                 >
-                  Test Command
+                  {dict.publish.testCommand}
                 </label>
                 <input
                   id="pub-test-cmd"
@@ -689,13 +686,13 @@ export default function PublishProjectPage() {
                   htmlFor="pub-arch-notes"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                 >
-                  Architecture Notes
+                  {dict.publish.architectureNotes}
                 </label>
                 <input
                   id="pub-arch-notes"
                   value={architectureNotes}
                   onChange={(e) => setArchitectureNotes(e.target.value)}
-                  placeholder="Modular ECS core with deterministic simulation ticks"
+                  placeholder={dict.publish.architecturePlaceholder}
                   className="hw-input min-h-9 w-full px-3 text-xs"
                 />
               </div>
@@ -704,7 +701,7 @@ export default function PublishProjectPage() {
                   htmlFor="pub-mod-hooks"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                 >
-                  Modding Hooks (comma-separated)
+                  {dict.publish.moddingHooks}
                 </label>
                 <input
                   id="pub-mod-hooks"
@@ -720,28 +717,28 @@ export default function PublishProjectPage() {
           {/* Optional Cover & Build Upload (Platform Storage + AV Scan + Auto SHA-256) */}
           <fieldset className="hw-well space-y-3 p-4 sm:col-span-2">
             <legend className="px-1 font-mono text-[11px] font-bold uppercase tracking-wider text-[#181a1d]">
-              Optional Cover &amp; Build Upload
+              {dict.publish.uploadsLegend}
             </legend>
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1">
                 <div className="font-mono text-[10px] font-bold uppercase text-[#45494f]">
-                  Cover Image
+                  {dict.publish.coverImage}
                 </div>
                 <AssetUploader
                   purpose="COVER_IMAGE"
                   accept="image/png,image/jpeg,image/webp,image/gif"
-                  buttonLabel="Cover"
+                  buttonLabel={dict.publish.coverImage}
                   onUploaded={(asset) => setUploadedCover(asset)}
                 />
               </div>
               <div className="space-y-1">
                 <div className="font-mono text-[10px] font-bold uppercase text-[#45494f]">
-                  Build Archive
+                  {dict.publish.buildArchive}
                 </div>
                 <AssetUploader
                   purpose="BUILD_BINARY"
                   accept=".zip,.tar.gz,.tgz,.wasm,.html"
-                  buttonLabel="Build"
+                  buttonLabel={dict.status.build}
                   onUploaded={(asset) => setUploadedBuild(asset)}
                 />
               </div>
@@ -755,7 +752,7 @@ export default function PublishProjectPage() {
                 checked={buildFromScratch}
                 onChange={(e) => setBuildFromScratch(e.target.checked)}
               />
-              <span>Built From Scratch (Original IP / Engine)</span>
+              <span>{dict.publish.builtFromScratch}</span>
             </label>
             <label className="flex items-center gap-2 text-xs font-medium text-[#181a1d]">
               <input
@@ -763,7 +760,7 @@ export default function PublishProjectPage() {
                 checked={timeDelayedEnabled}
                 onChange={(e) => setTimeDelayedEnabled(e.target.checked)}
               />
-              <span>Enable Scheduled Open Source</span>
+              <span>{dict.modals.scheduledOpenSource}</span>
             </label>
           </div>
           <div className="sm:col-span-2">
@@ -781,7 +778,7 @@ export default function PublishProjectPage() {
           <div className="flex items-center gap-2 text-[#0b6b49]">
             <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
             <h2 className="text-lg font-bold text-[#181a1d]">
-              Unlock Public Discovery for{" "}
+              {dict.publish.unlockHeading}{" "}
               <span className="font-mono text-[#a33000]">{createdSlug}</span>
             </h2>
           </div>
@@ -791,7 +788,9 @@ export default function PublishProjectPage() {
               role="alert"
               className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c9a32a] bg-[#fff1b8] p-3.5 text-xs font-medium text-[#5c3d00]"
             >
-              <span>Attachment upload incomplete: {attachmentError}</span>
+              <span>
+                {dict.publish.attachmentIncomplete} {attachmentError}
+              </span>
               <button
                 type="button"
                 disabled={busy}
@@ -799,7 +798,7 @@ export default function PublishProjectPage() {
                 className="hw-btn-pill inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1 font-mono text-[11px] font-bold uppercase"
               >
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                Retry
+                {dict.publish.retry}
               </button>
             </div>
           ) : null}
@@ -808,18 +807,15 @@ export default function PublishProjectPage() {
             <div className="space-y-3 rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-4">
               <h3 className="flex items-center gap-2 font-mono text-xs font-bold uppercase text-[#181a1d]">
                 <ShieldCheck className="h-4 w-4 text-[#0b6b49]" aria-hidden="true" />
-                Option A: {dict.publish.postBond}
+                {dict.publish.optionA} {dict.publish.postBond}
               </h3>
-              <p className="text-xs text-[#45494f]">
-                Anti-spam listing bond (min 10 USDC), self-releasable after 30 days of clean
-                standing.
-              </p>
+              <p className="text-xs text-[#45494f]">{dict.publish.bondHint}</p>
               <div>
                 <label
                   htmlFor="bond-amt"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                 >
-                  Bond Amount (USDC)
+                  {dict.publish.bondAmountLabel}
                 </label>
                 <input
                   id="bond-amt"
@@ -842,12 +838,12 @@ export default function PublishProjectPage() {
               <div>
                 <h3 className="flex items-center gap-2 font-mono text-xs font-bold uppercase text-[#181a1d]">
                   <Award className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
-                  Option B: {dict.publish.vouchLink}
+                  {dict.publish.optionB} {dict.publish.vouchLink}
                 </h3>
                 <p className="mt-1 text-xs text-[#45494f]">
                   {user?.isModerator
-                    ? `As a moderator, you can vouch and publish ${createdSlug} immediately.`
-                    : `Creators cannot vouch for their own game. Share this vouch link with another verified creator, curator, or moderator to publish ${createdSlug} without a bond.`}
+                    ? dict.publish.vouchModHint.replace("{slug}", createdSlug ?? "")
+                    : dict.publish.vouchCreatorHint.replace("{slug}", createdSlug ?? "")}
                 </p>
               </div>
               <div className="space-y-2">

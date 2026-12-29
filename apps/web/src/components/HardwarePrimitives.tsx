@@ -4,6 +4,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { RotateCcw } from "lucide-react";
 import { cn, formatUsdc, getProjectCoverUrl } from "@/lib/utils";
 import { playCartridgeSnap, playFaderTick, playKeyClick } from "@/lib/sfx";
+import { useT } from "@/components/I18nProvider";
 
 /**
  * Machined anodized aluminum module housing with optional 4-corner screw rivets
@@ -266,7 +267,7 @@ export interface MixerChannel {
  * with etched calibration ticks and accessible native <input type="range"> faders.
  */
 export function RoyaltyMixer({
-  title = "ROYALTY MIXER",
+  title,
   subtitle,
   statusLabel,
   channels,
@@ -288,6 +289,7 @@ export function RoyaltyMixer({
   footerNote?: string;
   actionSlot?: ReactNode;
 }) {
+  const { locale, dict } = useT();
   const palette = {
     orange: { fill: "#c93b00", thumb: "#c93b00", edge: "#7a2200" },
     yellow: { fill: "#eab800", thumb: "#ffd400", edge: "#9e7b00" },
@@ -296,7 +298,7 @@ export function RoyaltyMixer({
 
   return (
     <HardwarePanel
-      header={title}
+      header={title ?? dict.mixer.title}
       rivets
       rightSlot={
         isModified && onReset ? (
@@ -309,11 +311,11 @@ export function RoyaltyMixer({
             className="hw-btn-pill inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#181a1d]"
           >
             <RotateCcw className="h-3 w-3" aria-hidden="true" />
-            Reset
+            {dict.mixer.reset}
           </button>
         ) : (
           <span className="font-mono text-[10px] font-semibold text-[#4e5258]">
-            {statusLabel ?? "ON-CHAIN"}
+            {statusLabel ?? dict.mixer.onChain}
           </span>
         )
       }
@@ -346,7 +348,7 @@ export function RoyaltyMixer({
                   </label>
                   <div className="flex shrink-0 items-baseline gap-2 font-mono">
                     <span className="text-[11px] text-[#4e5258]">
-                      {formatUsdc(payout, 0)} / ${sampleAmount}
+                      {formatUsdc(payout, 0, locale)} / ${sampleAmount}
                     </span>
                     <span className="text-base font-bold tabular-nums text-[#181a1d]">
                       {Math.round(ch.pct)}%
@@ -366,7 +368,7 @@ export function RoyaltyMixer({
                     max={100}
                     step={1}
                     value={Math.round(ch.pct)}
-                    aria-valuetext={`${Math.round(ch.pct)} percent (${formatUsdc(payout, 2)} per $${sampleAmount})`}
+                    aria-valuetext={`${Math.round(ch.pct)} ${dict.mixer.percentWord} (${formatUsdc(payout, 2, locale)} ${dict.mixer.perWord} $${sampleAmount})`}
                     disabled={!onChangeChannel}
                     onChange={(e) => {
                       playFaderTick();
@@ -379,7 +381,9 @@ export function RoyaltyMixer({
 
                 <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-[#4e5258]">
                   <span>{ch.role}</span>
-                  <span className="tabular-nums">{Math.round(ch.pct)}% split</span>
+                  <span className="tabular-nums">
+                    {Math.round(ch.pct)}% {dict.mixer.splitSuffix}
+                  </span>
                 </div>
               </div>
             );
@@ -395,9 +399,11 @@ export function RoyaltyMixer({
         ) : null}
 
         <div className="flex items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-wider text-[#4e5258]">
-          <span>TOTAL {Math.round(channels.reduce((s, c) => s + c.pct, 0))}%</span>
+          <span>
+            {dict.mixer.total} {Math.round(channels.reduce((s, c) => s + c.pct, 0))}%
+          </span>
           <span className="font-bold text-[#0b6b49]">
-            {isModified ? "SIMULATOR PREVIEW" : "VERIFIED SPLIT"}
+            {isModified ? dict.mixer.simulatorPreview : dict.mixer.verifiedSplit}
           </span>
         </div>
 

@@ -285,12 +285,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
             if (lockedAt == 0 || block.timestamp < lockedAt + SLASH_LOCK_DELAY) {
                 revert SlashDelayActive();
             }
-            address projectPayout =
-                address(splitDag) != address(0) ? splitDag.getPayout(projectId) : address(0);
-            if (
-                target != protocolTreasury &&
-                (projectPayout == address(0) || target != projectPayout)
-            ) {
+            if (target != protocolTreasury) {
                 revert Unauthorized();
             }
         }
@@ -420,12 +415,7 @@ contract ListingAndCurationStake is Ownable2Step, Pausable, ReentrancyGuard {
             if (lockedAt == 0 || block.timestamp < lockedAt + SLASH_LOCK_DELAY) {
                 revert SlashDelayActive();
             }
-            address projectPayout =
-                address(splitDag) != address(0) ? splitDag.getPayout(projectId) : address(0);
-            if (
-                target != protocolTreasury &&
-                (projectPayout == address(0) || target != projectPayout)
-            ) {
+            if (target != protocolTreasury) {
                 revert Unauthorized();
             }
         }

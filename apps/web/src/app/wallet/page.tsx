@@ -1171,7 +1171,9 @@ function WalletPageInner() {
           ) : loadingTransfers ? (
             <div className="h-32 animate-pulse rounded-lg bg-[#dcdcd5]" />
           ) : transfers.length === 0 ? (
-            <div className="hw-well p-6 text-center text-sm text-[#45494f]">—</div>
+            <div className="hw-well p-6 text-center text-sm text-[#45494f]">
+              {dict.wallet.emptyHistory}
+            </div>
           ) : (
             <div
               className="table-wrapper"

@@ -81,7 +81,7 @@ test.describe("Round 3 Remediation E2E, Visual Geometry, Contrast, i18n & CSP", 
     await expect(page.getByText(/Unlock Public Discovery for/i)).toBeVisible({ timeout: 45_000 });
     await expect(page.getByRole("button", { name: /Vouch & Publish/i })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Copy Vouch Link/i })).toBeVisible();
-    await expect(page.locator("body")).toContainText(`/projects/${slug}?action=vouch`);
+    await expect(page.locator("body")).toContainText(`/curations?vouch=${slug}`);
 
     // 2. Open draft Project Hub -> shows Pending Bond banner + Edit Project + Upload Sandbox
     await page.goto(`/projects/${slug}`, { waitUntil: "networkidle" });

@@ -24,6 +24,7 @@ interface DialogModalProps {
   onClose: () => void;
   title: string;
   subtitle?: string;
+  error?: string | null;
   children: ReactNode;
   maxWidthClass?: string;
 }
@@ -33,6 +34,7 @@ export function DialogModal({
   onClose,
   title,
   subtitle,
+  error,
   children,
   maxWidthClass = "max-w-xl",
 }: DialogModalProps) {
@@ -129,7 +131,17 @@ export function DialogModal({
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-5">{children}</div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        {error ? (
+          <div
+            role="alert"
+            className="mb-4 rounded-lg border border-[#d67a8a] bg-[#fde2e6] px-3.5 py-2.5 text-xs font-medium text-[#841426]"
+          >
+            {error}
+          </div>
+        ) : null}
+        {children}
+      </div>
     </dialog>
   );
 }

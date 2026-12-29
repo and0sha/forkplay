@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import {
   ApiErrorCode,
@@ -37,8 +37,8 @@ import {
 } from "../services/auth/session.js";
 import {
   contractAddresses,
+  ensureSlashTargetsReady,
   executeAttachUpstreamSplitWithReceipt,
-  executeReleaseListingBond,
   executeSetCurationLock,
   executeSetListingBondLock,
   executeSlashCurationWithReceipt,
@@ -419,7 +419,7 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
-    let releaseTxHash: string | null = null;
+    const releaseTxHash: string | null = null;
 
     if (body.txHash) {
       const verified = await verifyTxEvent({
@@ -509,17 +509,11 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
         );
       }
       if (project.onChainProjectId) {
-        releaseTxHash = await executeReleaseListingBond(project.onChainProjectId as `0x${string}`);
-        if (!releaseTxHash) {
-          const liveBond = await readOnChainListingBond(project.onChainProjectId as `0x${string}`);
-          if (liveBond.active || liveBond.slashed) {
-            throw new AppError(
-              409,
-              ApiErrorCode.CONFLICT,
-              `On-chain listing bond cannot be released (active=${liveBond.active}, slashed=${liveBond.slashed})`,
-            );
-          }
-        }
+        throw new AppError(
+          400,
+          ApiErrorCode.VALIDATION_ERROR,
+          "On-chain releaseListingBond() txHash is required; SLASHER_PRIVATE_KEY is not authorized to release listing bonds",
+        );
       }
     }
 
@@ -579,7 +573,7 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
 
       const now = new Date();
 
-      // Route slashed funds to victim parent project's payoutAddress (if matched) or protocolTreasury — NEVER moderator
+      // Route hot SLASHER_PRIVATE_KEY slashes strictly to protocolTreasury (non-prod fallback: slasher account)
       const hasTreasury =
         Boolean(env.PROTOCOL_TREASURY_ADDRESS) &&
         env.PROTOCOL_TREASURY_ADDRESS.toLowerCase() !== ZERO_ADDRESS;
@@ -590,30 +584,9 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
           "PROTOCOL_TREASURY_ADDRESS must be configured in production",
         );
       }
-      let slashRecipient = (
+      const slashRecipient = (
         hasTreasury ? env.PROTOCOL_TREASURY_ADDRESS : getSlasherAccount().address
       ) as `0x${string}`;
-
-      if (body.outcome === "RESOLVED_PARASITE" && initialDispute.provenanceReportId) {
-        const [report] = await db
-          .select()
-          .from(provenanceReports)
-          .where(eq(provenanceReports.id, initialDispute.provenanceReportId))
-          .limit(1);
-        if (report) {
-          const [victim] = await db
-            .select()
-            .from(projects)
-            .where(eq(projects.id, report.matchedProjectId))
-            .limit(1);
-          if (victim) {
-            const victimPayout = await getProjectPayoutAddress(victim.id, victim.creatorId);
-            if (victimPayout && victimPayout.toLowerCase() !== ZERO_ADDRESS) {
-              slashRecipient = victimPayout as `0x${string}`;
-            }
-          }
-        }
-      }
 
       let slashBondTxHash: string | null = null;
       const slashedCurationTxHashes: string[] = [];
@@ -654,13 +627,6 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
           );
         }
 
-        if (project.onChainProjectId && project.listingBondStatus === "BONDED") {
-          slashBondTxHash = await executeSlashListingBond({
-            onChainProjectId: project.onChainProjectId as `0x${string}`,
-            recipient: slashRecipient,
-          });
-        }
-
         const slashableStakes = await db
           .select()
           .from(curationEntries)
@@ -670,6 +636,39 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
               inArray(curationEntries.status, ["ACTIVE", "UNBONDING"]),
             ),
           );
+
+        const readiness = await ensureSlashTargetsReady({
+          onChainProjectId: project.onChainProjectId,
+          listingBondStatus: project.listingBondStatus,
+          onChainStakeIds: slashableStakes
+            .map((s) => s.onChainStakeId)
+            .filter((sid): sid is string => Boolean(sid)),
+        });
+
+        if (!readiness.ready) {
+          if (project.discoveryStatus === "PUBLIC" || project.discoveryStatus === "PENDING_BOND") {
+            await db
+              .update(projects)
+              .set({
+                discoveryStatus: "SUSPECTED_PARASITE",
+                updatedAt: now,
+              })
+              .where(eq(projects.id, project.id));
+          }
+          throw new AppError(
+            409,
+            ApiErrorCode.CONFLICT,
+            `Slash lock delay is active; bond and stakes locked until ${readiness.slashEligibleAt}`,
+            { slashEligibleAt: readiness.slashEligibleAt },
+          );
+        }
+
+        if (project.onChainProjectId && project.listingBondStatus === "BONDED") {
+          slashBondTxHash = await executeSlashListingBond({
+            onChainProjectId: project.onChainProjectId as `0x${string}`,
+            recipient: slashRecipient,
+          });
+        }
 
         for (const stake of slashableStakes) {
           if (stake.onChainStakeId) {
@@ -1041,10 +1040,37 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
                 .where(eq(provenanceReports.id, initialDispute.provenanceReportId));
             }
 
+            const [remainingDispute] = await tx
+              .select({ id: disputes.id })
+              .from(disputes)
+              .where(
+                and(
+                  eq(disputes.projectId, project.id),
+                  ne(disputes.id, initialDispute.id),
+                  inArray(disputes.status, ["OPEN", "UNDER_REVIEW"]),
+                ),
+              )
+              .limit(1);
+
+            const [remainingScheduled] = await tx
+              .select({ id: pendingSplitAttachments.id })
+              .from(pendingSplitAttachments)
+              .where(
+                and(
+                  eq(pendingSplitAttachments.childProjectId, project.id),
+                  eq(pendingSplitAttachments.status, "SCHEDULED"),
+                ),
+              )
+              .limit(1);
+
+            const preserveStatus =
+              project.discoveryStatus === "FROZEN" || project.discoveryStatus === "BANNED";
             const nextStatus =
-              project.listingBondStatus === "BONDED" || project.listingBondStatus === "VOUCHED"
-                ? "PUBLIC"
-                : "PENDING_BOND";
+              preserveStatus || remainingDispute || remainingScheduled
+                ? project.discoveryStatus
+                : project.listingBondStatus === "BONDED" || project.listingBondStatus === "VOUCHED"
+                  ? "PUBLIC"
+                  : "PENDING_BOND";
 
             await tx
               .update(projects)
@@ -1091,14 +1117,39 @@ export async function provenanceRoutes(app: FastifyInstance): Promise<void> {
           }
 
           if (project.discoveryStatus === "SUSPECTED_PARASITE") {
-            const nextStatus =
-              project.listingBondStatus === "BONDED" || project.listingBondStatus === "VOUCHED"
-                ? "PUBLIC"
-                : "PENDING_BOND";
-            await tx
-              .update(projects)
-              .set({ discoveryStatus: nextStatus, updatedAt: now })
-              .where(eq(projects.id, project.id));
+            const [remainingDispute] = await tx
+              .select({ id: disputes.id })
+              .from(disputes)
+              .where(
+                and(
+                  eq(disputes.projectId, project.id),
+                  ne(disputes.id, initialDispute.id),
+                  inArray(disputes.status, ["OPEN", "UNDER_REVIEW"]),
+                ),
+              )
+              .limit(1);
+
+            const [remainingScheduled] = await tx
+              .select({ id: pendingSplitAttachments.id })
+              .from(pendingSplitAttachments)
+              .where(
+                and(
+                  eq(pendingSplitAttachments.childProjectId, project.id),
+                  eq(pendingSplitAttachments.status, "SCHEDULED"),
+                ),
+              )
+              .limit(1);
+
+            if (!remainingDispute && !remainingScheduled) {
+              const nextStatus =
+                project.listingBondStatus === "BONDED" || project.listingBondStatus === "VOUCHED"
+                  ? "PUBLIC"
+                  : "PENDING_BOND";
+              await tx
+                .update(projects)
+                .set({ discoveryStatus: nextStatus, updatedAt: now })
+                .where(eq(projects.id, project.id));
+            }
           }
 
           await tx

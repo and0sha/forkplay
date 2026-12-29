@@ -29,6 +29,9 @@ const I18N = {
     ipcOffline: "OFFLINE · Desktop bridge unavailable",
     errorPrefix: "ERR",
     empty: "No native cartridges installed yet.",
+    unitH: "h",
+    unitM: "m",
+    unitS: "s",
   },
   ru: {
     nativeDeck: "Десктоп",
@@ -58,6 +61,9 @@ const I18N = {
     ipcOffline: "ОФЛАЙН · Нет связи с оболочкой",
     errorPrefix: "ОШИБКА",
     empty: "Нативные картриджи ещё не установлены.",
+    unitH: "ч",
+    unitM: "м",
+    unitS: "с",
   },
   ja: {
     nativeDeck: "ネイティブ",
@@ -87,6 +93,9 @@ const I18N = {
     ipcOffline: "オフライン · ブリッジ未接続",
     errorPrefix: "エラー",
     empty: "ネイティブゲーム未導入",
+    unitH: "時間",
+    unitM: "分",
+    unitS: "秒",
   },
 };
 
@@ -127,9 +136,9 @@ function formatPlaytime(totalSeconds) {
   const mins = Math.floor((secs % 3600) / 60);
   const remSecs = secs % 60;
   if (hours > 0) {
-    return `${hours}h ${mins}m`;
+    return `${hours}${t("unitH")} ${mins}${t("unitM")}`;
   }
-  return `${mins}m ${remSecs}s`;
+  return `${mins}${t("unitM")} ${remSecs}${t("unitS")}`;
 }
 
 async function tauriInvoke(cmd, args) {

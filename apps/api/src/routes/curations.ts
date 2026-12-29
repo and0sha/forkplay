@@ -269,6 +269,20 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const liveStake = await readOnChainCurationStake(onChainStakeId as `0x${string}`);
+      if (liveStake.curator.toLowerCase() !== user.walletAddress.toLowerCase()) {
+        throw new AppError(
+          403,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "On-chain curation stake curator does not match authenticated wallet address",
+        );
+      }
+      if (liveStake.projectId.toLowerCase() !== targetOnChainProjectId) {
+        throw new AppError(
+          400,
+          ApiErrorCode.CHAIN_TX_INVALID,
+          "On-chain curation stake projectId does not match project onChainProjectId",
+        );
+      }
       if (
         !liveStake.active ||
         liveStake.slashed ||
@@ -282,7 +296,7 @@ export async function curationRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
-      effectiveStakeUsdc = formatBaseUnitsToUsdc(eventAmount);
+      effectiveStakeUsdc = formatBaseUnitsToUsdc(liveStake.amount);
     }
 
     const txResult = await db.transaction(async (tx) => {

@@ -1107,11 +1107,27 @@ impl SecretStorageBackend for OsSecretStorageBackend {
                 write_res?;
             }
             let output = child.wait_with_output()?;
-            if !output.status.success() {
+            let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if !output.status.success() || !stderr_text.is_empty() {
                 return Err(DesktopError::ProjectBlocked(format!(
                     "macOS Keychain store failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    if stderr_text.is_empty() {
+                        format!("exit status {}", output.status)
+                    } else {
+                        stderr_text
+                    }
                 )));
+            }
+            let mut read_back = self.load_secret(account)?;
+            let matches = bool::from(read_back.as_bytes().ct_eq(secret_hex.as_bytes()));
+            // SAFETY: read_back contains secret_hex; overwrite before dropping.
+            unsafe {
+                wipe_bytes(read_back.as_bytes_mut());
+            }
+            if !matches {
+                return Err(DesktopError::ProjectBlocked(
+                    "macOS Keychain store verification failed: read-back mismatch".to_string(),
+                ));
             }
             Ok(())
         }
@@ -1966,6 +1982,7 @@ pub async fn install_verified_native_game(
 
     let receipt = InstallReceipt {
         slug: verified.slug,
+        title: None,
         asset_id: Some(verified.asset_id),
         version: verified.version_tag,
         runtime: verified.runtime,
@@ -2113,6 +2130,7 @@ pub fn list_installed_games(
             let verified = verify_installed_game_integrity(install_root, name).is_ok();
             items.push(InstalledGameSummary {
                 slug: receipt.slug.clone(),
+                title: receipt.title,
                 version: receipt.version,
                 runtime: receipt.runtime,
                 sha256: receipt.sha256,
@@ -3358,5 +3376,61 @@ mod tests {
                 key
             );
         }
+    }
+
+    #[test]
+    fn install_receipt_optional_title_preserves_legacy_hmac_and_surfaces_summary_title() {
+        let tmp = tempdir().expect("tempdir");
+        let install_root = tmp.path().join("games");
+        let game_dir = install_root.join("test-game");
+        fs::create_dir_all(&game_dir).expect("create game dir");
+        let entry_path = game_dir.join("main.py");
+        fs::write(&entry_path, b"print('hi')\n").expect("write entry");
+        let entry_sha = sha256_file_hex(&entry_path).expect("entry sha");
+
+        let receipt = InstallReceipt {
+            slug: "test-game".to_string(),
+            title: None,
+            asset_id: Some("11111111-1111-4111-8111-111111111111".to_string()),
+            version: "v1.0.0".to_string(),
+            runtime: NativeRuntime::Python,
+            archive_type: ArchiveType::Zip,
+            sha256: "a".repeat(64),
+            entrypoint: "main.py".to_string(),
+            entrypoint_sha256: entry_sha.clone(),
+            args: vec![],
+            installed_at: "2026-12-29T00:00:00Z".to_string(),
+        };
+
+        // When title is None, JSON serialization must omit "title" to preserve legacy HMAC bytes
+        let receipt_json = serde_json::to_string(&receipt).expect("serialize receipt");
+        assert!(
+            !receipt_json.contains("\"title\""),
+            "None title must be omitted from JSON: {receipt_json}"
+        );
+
+        // Write authenticated receipt with title: None and confirm list_installed_games works
+        write_authenticated_install_receipt(&install_root, &receipt, &game_dir)
+            .expect("write legacy-compatible receipt");
+        let running = HashSet::new();
+        let summaries = list_installed_games(&install_root, &running).expect("list games");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].slug, "test-game");
+        assert_eq!(summaries[0].title, None);
+        assert!(summaries[0].verified);
+
+        // Update receipt with Some(title) and verify summary surfaces title
+        let mut titled_receipt = receipt;
+        titled_receipt.title = Some("Test Game Title".to_string());
+        write_authenticated_install_receipt(&install_root, &titled_receipt, &game_dir)
+            .expect("write titled receipt");
+        let titled_summaries =
+            list_installed_games(&install_root, &running).expect("list titled games");
+        assert_eq!(titled_summaries.len(), 1);
+        assert_eq!(
+            titled_summaries[0].title.as_deref(),
+            Some("Test Game Title")
+        );
+        assert!(titled_summaries[0].verified);
     }
 }

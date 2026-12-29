@@ -527,15 +527,21 @@ contract ListingAndCurationStakeTest is Test {
 
         vm.prank(slasher);
         vm.expectRevert(ListingAndCurationStake.SlashDelayActive.selector);
-        stakeContract.slashListingBond(PROJECT_ID, creator);
+        stakeContract.slashListingBond(PROJECT_ID, treasury);
 
         vm.warp(block.timestamp + 12 hours);
-        // Slasher can direct bond to splitDag.getPayout(PROJECT_ID) (creator)
+        // R4-SEC-HIGH-01: Slasher cannot redirect bond even to splitDag.getPayout(PROJECT_ID)
         vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
         stakeContract.slashListingBond(PROJECT_ID, creator);
-        assertEq(usdc.balanceOf(creator), 500e6);
 
-        // Curation stake lock reset & slash to splitDag.getPayout(PROJECT_ID) at MAX_SLASHER_BPS (5000)
+        // Slasher can direct bond strictly to protocolTreasury
+        vm.prank(slasher);
+        stakeContract.slashListingBond(PROJECT_ID, treasury);
+        assertEq(usdc.balanceOf(treasury), 20e6);
+        assertEq(usdc.balanceOf(creator), 480e6);
+
+        // Curation stake lock reset & strict protocolTreasury enforcement at MAX_SLASHER_BPS (5000)
         vm.startPrank(curator);
         usdc.approve(address(stakeContract), 40e6);
         bytes32 stakeId = stakeContract.stakeCuration(PROJECT_ID, LIST_SALT, 40e6);
@@ -552,10 +558,56 @@ contract ListingAndCurationStakeTest is Test {
         stakeContract.setCurationLock(stakeId, true);
         vm.warp(block.timestamp + stakeContract.SLASH_LOCK_DELAY());
 
+        // R4-SEC-HIGH-01: Slasher cannot redirect curation stake to splitDag.getPayout(PROJECT_ID)
         vm.prank(slasher);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
         stakeContract.slashCuration(stakeId, 5000, creator);
-        assertEq(usdc.balanceOf(creator), 520e6);
+
+        vm.prank(slasher);
+        stakeContract.slashCuration(stakeId, 5000, treasury);
+        assertEq(usdc.balanceOf(treasury), 40e6);
+        assertEq(usdc.balanceOf(creator), 480e6);
         assertEq(stakeContract.withdrawableRefunds(curator), 20e6);
+    }
+
+    function test_R4SecHigh01_OwnerRetainsArbitraryRecipientWhileSlasherStrictTreasury() public {
+        address slasher = makeAddr("slasher");
+        address victim = makeAddr("victim");
+        stakeContract.setAuthorizedSlasher(slasher, true);
+
+        RevenueSplitDAG dag = new RevenueSplitDAG();
+        dag.registerProject(PROJECT_ID, creator, bytes32(0), 0, 1000);
+        stakeContract.setSplitDag(address(dag));
+
+        vm.startPrank(creator);
+        usdc.approve(address(stakeContract), 20e6);
+        stakeContract.postListingBond(PROJECT_ID, 20e6);
+        vm.stopPrank();
+
+        vm.prank(locker);
+        stakeContract.setListingBondLock(PROJECT_ID, true);
+        vm.warp(block.timestamp + stakeContract.SLASH_LOCK_DELAY());
+
+        // Non-owner slasher is rejected for both victim and registered project payout
+        vm.startPrank(slasher);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
+        stakeContract.slashListingBond(PROJECT_ID, victim);
+        vm.expectRevert(ListingAndCurationStake.Unauthorized.selector);
+        stakeContract.slashListingBond(PROJECT_ID, creator);
+        vm.stopPrank();
+
+        // Owner (governance timelock) retains arbitrary non-zero recipient flexibility
+        stakeContract.slashListingBond(PROJECT_ID, victim);
+        assertEq(usdc.balanceOf(victim), 20e6);
+
+        // Same for slashCuration: owner can direct slash to arbitrary non-zero victim
+        vm.startPrank(curator);
+        usdc.approve(address(stakeContract), 40e6);
+        bytes32 stakeId = stakeContract.stakeCuration(PROJECT_ID, LIST_SALT, 40e6);
+        vm.stopPrank();
+
+        stakeContract.slashCuration(stakeId, 10_000, victim);
+        assertEq(usdc.balanceOf(victim), 60e6);
     }
 }
 

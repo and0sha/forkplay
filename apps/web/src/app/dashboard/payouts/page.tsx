@@ -5,9 +5,16 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowDownToLine, Coins, CreditCard, RefreshCw, Send, Trophy, Wallet } from "lucide-react";
 import { useAccount, usePublicClient, useWriteContract } from "wagmi";
 import { bountyEscrowAbi, revenueSplitDagAbi } from "@forkplay/shared";
-import { api, type PayoutHistoryEntry, type UserSubscriptionItem } from "@/lib/api";
-import { formatRelativeDate, formatUsdc, shortenAddress } from "@/lib/utils";
+import {
+  api,
+  type CustodialObligationItem,
+  type PayoutHistoryEntry,
+  type PayoutHistorySummary,
+  type UserSubscriptionItem,
+} from "@/lib/api";
+import { cn, formatRelativeDate, formatUsdc, shortenAddress } from "@/lib/utils";
 import { CreatorAnalyticsSection } from "@/components/CreatorAnalyticsSection";
+import { DialogModal } from "@/components/DialogModal";
 import { useT } from "@/components/I18nProvider";
 import { useAuth } from "@/components/Providers";
 
@@ -46,10 +53,20 @@ export default function PayoutsDashboardPage() {
   }
 
   const [history, setHistory] = useState<PayoutHistoryEntry[]>([]);
+  const [custodialObligations, setCustodialObligations] = useState<CustodialObligationItem[]>([]);
+  const [payoutSummary, setPayoutSummary] = useState<PayoutHistorySummary | null>(null);
+  const [obligationScope, setObligationScope] = useState<"mine" | "all">("mine");
   const [subscriptions, setSubscriptions] = useState<UserSubscriptionItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [withdrawing, setWithdrawing] = useState(false);
   const [withdrawingBounty, setWithdrawingBounty] = useState(false);
+  const [settlingObligation, setSettlingObligation] = useState<CustodialObligationItem | null>(
+    null,
+  );
+  const [settleTxHash, setSettleTxHash] = useState("");
+  const [settleNote, setSettleNote] = useState("");
+  const [settleBusy, setSettleBusy] = useState(false);
+  const [settleError, setSettleError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -58,6 +75,8 @@ export default function PayoutsDashboardPage() {
     // Skip authenticated fetches when logged out & no wallet connected (prevents 401 console errors)
     if (!user && !targetWallet) {
       setHistory([]);
+      setCustodialObligations([]);
+      setPayoutSummary(null);
       setSubscriptions([]);
       setLoading(false);
       return;
@@ -66,22 +85,37 @@ export default function PayoutsDashboardPage() {
     setLoading(true);
     setError(null);
     try {
-      const [hist, subs] = await Promise.all([
-        targetWallet
-          ? api.payoutHistory(targetWallet).catch(() => [] as PayoutHistoryEntry[])
-          : Promise.resolve([] as PayoutHistoryEntry[]),
+      const [histDetail, subs] = await Promise.all([
+        user || targetWallet
+          ? api
+              .payoutHistoryDetail({
+                ...(targetWallet && obligationScope !== "all" ? { wallet: targetWallet } : {}),
+                ...(user?.isModerator && obligationScope === "all" ? { scope: "all" } : {}),
+              })
+              .catch(() => ({
+                walletAddress: targetWallet ?? null,
+                entries: [] as PayoutHistoryEntry[],
+                custodialObligations: [] as CustodialObligationItem[],
+                summary: {
+                  totalLedgerUsdc: "0.000000",
+                  totalOnChainWithdrawnUsdc: "0.000000",
+                },
+              }))
+          : Promise.resolve(null),
         user
           ? api.mySubscriptions().catch(() => [] as UserSubscriptionItem[])
           : Promise.resolve([] as UserSubscriptionItem[]),
       ]);
-      setHistory(hist);
+      setHistory(histDetail?.entries ?? []);
+      setCustodialObligations(histDetail?.custodialObligations ?? []);
+      setPayoutSummary(histDetail?.summary ?? null);
       setSubscriptions(subs);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load payout dashboard");
     } finally {
       setLoading(false);
     }
-  }, [connectedWallet, user]);
+  }, [connectedWallet, user, obligationScope]);
 
   useEffect(() => {
     void loadDashboard();
@@ -149,6 +183,31 @@ export default function PayoutsDashboardPage() {
     }
   }
 
+  async function handleSettleObligation(e: React.FormEvent) {
+    e.preventDefault();
+    if (!settlingObligation) return;
+    setSettleBusy(true);
+    setSettleError(null);
+    setFeedback(null);
+    try {
+      await api.settleCustodialObligation(settlingObligation.id, {
+        ...(settleTxHash.trim() ? { txHash: settleTxHash.trim() } : {}),
+        ...(settleNote.trim() ? { note: settleNote.trim() } : {}),
+      });
+      setSettlingObligation(null);
+      setSettleTxHash("");
+      setSettleNote("");
+      setFeedback(
+        `${dict.payouts.settled}: ${settlingObligation.amount} ${settlingObligation.asset}.`,
+      );
+      await loadDashboard();
+    } catch (err) {
+      setSettleError(err instanceof Error ? err.message : "Settlement failed");
+    } finally {
+      setSettleBusy(false);
+    }
+  }
+
   const activeAddress = connectedWallet || user?.walletAddress;
 
   return (
@@ -159,9 +218,7 @@ export default function PayoutsDashboardPage() {
             <Coins className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
             <span>{dict.payouts.title}</span>
           </h1>
-          <p className="mt-1 text-sm text-[#45494f]">
-            Withdraw accrued royalties and bounty payouts, manage subscriptions, and view history.
-          </p>
+          <p className="mt-1 text-sm text-[#45494f]">{dict.payouts.subtitle}</p>
         </div>
 
         <div className="flex flex-wrap gap-2">
@@ -190,9 +247,7 @@ export default function PayoutsDashboardPage() {
         <div className="hw-plate flex flex-wrap items-center justify-between gap-4 p-6">
           <div className="space-y-1">
             <h2 className="text-base font-bold text-[#181a1d]">{dict.payouts.signInPrompt}</h2>
-            <p className="text-sm text-[#45494f]">
-              Connect your wallet to claim USDC, view subscriptions, and check history.
-            </p>
+            <p className="text-sm text-[#45494f]">{dict.payouts.signInHint}</p>
           </div>
           <button
             type="button"
@@ -282,9 +337,11 @@ export default function PayoutsDashboardPage() {
               <div className="flex items-center justify-between font-mono text-xs">
                 <span className="flex items-center gap-1 font-bold text-[#0b6b49]">
                   <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
-                  Bounty Payout
+                  {dict.payouts.bountyPayout}
                 </span>
-                <span className="font-bold text-[#181a1d]">{formatUsdc(bountyClaimableUsdc)}</span>
+                <span className="font-bold text-[#181a1d]">
+                  {formatUsdc(bountyClaimableUsdc, 2, locale)}
+                </span>
               </div>
               <button
                 type="button"
@@ -293,7 +350,7 @@ export default function PayoutsDashboardPage() {
                 className="hw-btn-orange mt-2 inline-flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
               >
                 <ArrowDownToLine className="h-3.5 w-3.5" aria-hidden="true" />
-                {withdrawingBounty ? "Withdrawing…" : "Withdraw Bounty"}
+                {withdrawingBounty ? dict.payouts.withdrawing : dict.payouts.withdrawBounty}
               </button>
             </div>
           ) : null}
@@ -316,9 +373,7 @@ export default function PayoutsDashboardPage() {
         </h2>
         {subscriptions.length === 0 ? (
           <div className="hw-plate p-6 text-sm text-[#45494f]">
-            {user
-              ? "No active patronage subscriptions found for this account."
-              : "Sign in to view your active patronage subscriptions."}
+            {user ? dict.payouts.noSubscriptionsSignedIn : dict.payouts.noSubscriptionsGuest}
           </div>
         ) : (
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -336,7 +391,7 @@ export default function PayoutsDashboardPage() {
                   </span>
                 </div>
                 <div className="mt-1 text-[#45494f]">
-                  Tier: {sub.tier?.name || sub.tierId} ·{" "}
+                  {dict.payouts.tierLabel} {sub.tier?.name || sub.tierId} ·{" "}
                   <strong className="text-[#181a1d]">
                     {formatUsdc(sub.amountUsdc, 2, locale)}
                   </strong>
@@ -351,6 +406,171 @@ export default function PayoutsDashboardPage() {
         )}
       </section>
 
+      {/* Custodial Obligations (Telegram Tribute / Wallet Pay) */}
+      {user ? (
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
+                {dict.payouts.custodialObligations} ({custodialObligations.length})
+              </h2>
+              <p className="text-xs text-[#45494f]">{dict.payouts.custodialSubtitle}</p>
+            </div>
+            {user.isModerator ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-active={obligationScope === "mine" ? "true" : undefined}
+                  onClick={() => setObligationScope("mine")}
+                  className={cn(
+                    "hw-btn-pill min-h-8 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase",
+                    obligationScope === "mine" && "border-[#a33000] text-[#a33000]",
+                  )}
+                >
+                  {dict.payouts.scopeMine}
+                </button>
+                <button
+                  type="button"
+                  data-active={obligationScope === "all" ? "true" : undefined}
+                  onClick={() => setObligationScope("all")}
+                  className={cn(
+                    "hw-btn-pill min-h-8 rounded-full px-3 py-1 font-mono text-[10px] font-bold uppercase",
+                    obligationScope === "all" && "border-[#a33000] text-[#a33000]",
+                  )}
+                >
+                  {dict.payouts.scopeAll}
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {payoutSummary?.accruedCustodialByAsset || payoutSummary?.settledCustodialByAsset ? (
+            <div className="flex flex-wrap gap-2">
+              {Object.entries(payoutSummary.accruedCustodialByAsset ?? {}).map(([asset, amt]) => (
+                <span
+                  key={`accrued-${asset}`}
+                  className="rounded border border-[#c9a32a] bg-[#fff1b8] px-2.5 py-1 font-mono text-[11px] font-bold text-[#5c3d00]"
+                >
+                  {dict.payouts.accrued}: {amt} {asset}
+                </span>
+              ))}
+              {Object.entries(payoutSummary.settledCustodialByAsset ?? {}).map(([asset, amt]) => (
+                <span
+                  key={`settled-${asset}`}
+                  className="rounded border border-[#78a68a] bg-[#d4e8da] px-2.5 py-1 font-mono text-[11px] font-bold text-[#114429]"
+                >
+                  {dict.payouts.settled}: {amt} {asset}
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {loading ? (
+            <div className="hw-plate h-32 animate-pulse" />
+          ) : custodialObligations.length === 0 ? (
+            <div className="hw-plate p-6 text-sm text-[#45494f]">
+              {dict.payouts.noCustodialObligations}
+            </div>
+          ) : (
+            <div
+              className="table-wrapper"
+              role="region"
+              aria-label={dict.payouts.custodialObligations}
+              tabIndex={0}
+            >
+              <table>
+                <thead>
+                  <tr className="text-left font-mono text-[11px] font-bold uppercase tracking-wider text-[#2d3138]">
+                    <th scope="col" className="px-4 py-3">
+                      {dict.payouts.colDate}
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      {dict.payouts.colProjectType}
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      {dict.payouts.colRail}
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      {dict.payouts.colAmount}
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      {dict.wallet.colStatus}
+                    </th>
+                    <th scope="col" className="px-4 py-3">
+                      {dict.payouts.colSettledAt}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#d4d4cc] text-xs">
+                  {custodialObligations.map((ob) => {
+                    const isSettled = ob.status === "SETTLED";
+                    return (
+                      <tr key={ob.id}>
+                        <th scope="row" className="px-4 py-3 text-left font-normal text-[#2d3138]">
+                          {formatRelativeDate(ob.createdAt, locale)}
+                        </th>
+                        <td className="px-4 py-3">
+                          {ob.projectSlug ? (
+                            <Link
+                              href={`/projects/${encodeURIComponent(ob.projectSlug)}`}
+                              className="font-bold text-[#a33000] hover:underline"
+                            >
+                              {ob.projectTitle || ob.projectSlug}
+                            </Link>
+                          ) : (
+                            <span className="font-mono text-[#45494f]">P2P</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-[#45494f]">
+                          {formatPaymentRailLabel(ob.rail)}
+                        </td>
+                        <td className="px-4 py-3 font-mono font-bold text-[#181a1d]">
+                          {ob.amount} {ob.asset}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={cn(
+                              "rounded border px-2 py-0.5 font-mono text-[10px] font-bold uppercase",
+                              isSettled
+                                ? "border-[#78a68a] bg-[#d4e8da] text-[#114429]"
+                                : "border-[#c9a32a] bg-[#fff1b8] text-[#5c3d00]",
+                            )}
+                          >
+                            {isSettled ? dict.payouts.settled : dict.payouts.accrued}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 font-mono">
+                          {isSettled && ob.settledAt ? (
+                            <span className="text-[#114429]">
+                              {formatRelativeDate(ob.settledAt, locale)}
+                            </span>
+                          ) : user.isModerator ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSettleError(null);
+                                setSettleTxHash("");
+                                setSettleNote("");
+                                setSettlingObligation(ob);
+                              }}
+                              className="hw-btn-orange inline-flex min-h-7 items-center rounded px-2.5 py-1 font-mono text-[10px] font-bold uppercase"
+                            >
+                              {dict.payouts.settle}
+                            </button>
+                          ) : (
+                            <span className="text-[#4e5258]">{dict.payouts.notSettledYet}</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      ) : null}
+
       {/* Payout & Split Ledger History */}
       <section className="space-y-3">
         <h2 className="font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
@@ -359,9 +579,7 @@ export default function PayoutsDashboardPage() {
         {loading ? (
           <div className="hw-plate h-40 animate-pulse" />
         ) : history.length === 0 ? (
-          <div className="hw-plate p-6 text-sm text-[#45494f]">
-            No payout events recorded for this wallet yet.
-          </div>
+          <div className="hw-plate p-6 text-sm text-[#45494f]">{dict.payouts.noHistory}</div>
         ) : (
           <div
             className="table-wrapper"
@@ -371,27 +589,27 @@ export default function PayoutsDashboardPage() {
           >
             <table>
               <caption id="payout-history-caption" className="visually-hidden">
-                On-chain and fiat split ledger payout history
+                {dict.payouts.history}
               </caption>
               <thead>
                 <tr className="text-left font-mono text-[11px] font-bold uppercase tracking-wider text-[#2d3138]">
                   <th scope="col" className="px-4 py-3">
-                    Date
+                    {dict.payouts.colDate}
                   </th>
                   <th scope="col" className="px-4 py-3">
-                    Project / Type
+                    {dict.payouts.colProjectType}
                   </th>
                   <th scope="col" className="px-4 py-3">
-                    Role
+                    {dict.payouts.colRole}
                   </th>
                   <th scope="col" className="px-4 py-3">
-                    Rail
+                    {dict.payouts.colRail}
                   </th>
                   <th scope="col" className="px-4 py-3">
-                    Amount
+                    {dict.payouts.colAmount}
                   </th>
                   <th scope="col" className="px-4 py-3">
-                    Tx Hash
+                    {dict.payouts.colTxHash}
                   </th>
                 </tr>
               </thead>
@@ -423,7 +641,7 @@ export default function PayoutsDashboardPage() {
                       {formatUsdc(entry.amountUsdc, 2, locale)}
                     </td>
                     <td className="px-4 py-3 font-mono text-[#45494f]">
-                      {entry.txHash ? shortenAddress(entry.txHash, 6) : "Off-chain Ledger"}
+                      {entry.txHash ? shortenAddress(entry.txHash, 6) : dict.payouts.offchainLedger}
                     </td>
                   </tr>
                 ))}
@@ -432,6 +650,56 @@ export default function PayoutsDashboardPage() {
           </div>
         )}
       </section>
+
+      <DialogModal
+        open={Boolean(settlingObligation)}
+        onClose={() => {
+          setSettlingObligation(null);
+          setSettleError(null);
+        }}
+        title={dict.payouts.settleModalTitle}
+        subtitle={dict.payouts.settleModalSubtitle}
+        error={settleError}
+      >
+        <form onSubmit={handleSettleObligation} className="space-y-3">
+          <div>
+            <label
+              htmlFor="settle-tx-hash"
+              className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
+            >
+              {dict.payouts.txHashOptional}
+            </label>
+            <input
+              id="settle-tx-hash"
+              value={settleTxHash}
+              onChange={(e) => setSettleTxHash(e.target.value)}
+              placeholder="0x..."
+              className="hw-input min-h-10 w-full px-3 font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="settle-note"
+              className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
+            >
+              {dict.payouts.noteOptional}
+            </label>
+            <input
+              id="settle-note"
+              value={settleNote}
+              onChange={(e) => setSettleNote(e.target.value)}
+              className="hw-input min-h-10 w-full px-3 text-sm"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={settleBusy}
+            className="hw-btn-orange min-h-10 w-full rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
+          >
+            {settleBusy ? dict.payouts.settling : dict.payouts.settle}
+          </button>
+        </form>
+      </DialogModal>
     </div>
   );
 }

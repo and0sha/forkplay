@@ -1175,30 +1175,107 @@ export async function executeSetCurationLock(
   });
 }
 
-export async function executeReleaseListingBond(onChainProjectId: Hex): Promise<Hex | null> {
-  const bond = (await publicClient.readContract({
-    address: contractAddresses.listingAndCurationStake,
-    abi: listingAndCurationStakeAbi,
-    functionName: "listingBonds",
-    args: [onChainProjectId],
-  })) as readonly [Address, bigint, bigint, boolean, boolean, boolean];
+export async function ensureSlashTargetsReady(params: {
+  onChainProjectId?: string | null;
+  listingBondStatus: string;
+  onChainStakeIds: string[];
+}): Promise<{ ready: true } | { ready: false; slashEligibleAt: string }> {
+  const hasBondTarget = Boolean(params.onChainProjectId && params.listingBondStatus === "BONDED");
+  if (!hasBondTarget && params.onChainStakeIds.length === 0) {
+    return { ready: true };
+  }
 
-  const isActive = bond[3];
-  if (!isActive) return null;
+  if (env.NODE_ENV === "test" && !(await isRpcAvailable()).ok) {
+    return { ready: true };
+  }
 
-  return withSignerTxLock(getSlasherAccount().address, async () => {
-    const hash = await slasherWalletClient.writeContract({
+  let slashLockDelay = 86400n;
+  try {
+    const rawDelay = (await publicClient.readContract({
       address: contractAddresses.listingAndCurationStake,
       abi: listingAndCurationStakeAbi,
-      functionName: "releaseListingBond",
-      args: [onChainProjectId],
-    });
-    const rec = await publicClient.waitForTransactionReceipt({ hash });
-    if (rec.status !== "success") {
-      throw new Error(`releaseListingBond reverted: ${hash}`);
+      functionName: "SLASH_LOCK_DELAY",
+    })) as bigint | number;
+    slashLockDelay = BigInt(rawDelay);
+  } catch {
+    slashLockDelay = 86400n;
+  }
+
+  let bondActive = false;
+  if (hasBondTarget && params.onChainProjectId) {
+    const bond = await readOnChainListingBond(params.onChainProjectId as Hex);
+    if (bond.active) {
+      bondActive = true;
+      if (!bond.locked) {
+        await executeSetListingBondLock(params.onChainProjectId as Hex, true);
+      }
     }
-    return hash;
-  });
+  }
+
+  const activeStakeIds: Hex[] = [];
+  for (const stakeId of params.onChainStakeIds) {
+    const stake = await readOnChainCurationStake(stakeId as Hex);
+    if (stake.active) {
+      activeStakeIds.push(stakeId as Hex);
+      if (!stake.locked) {
+        await executeSetCurationLock(stakeId as Hex, true);
+      }
+    }
+  }
+
+  if (!bondActive && activeStakeIds.length === 0) {
+    return { ready: true };
+  }
+
+  const latestBlock = await publicClient.getBlock();
+  const nowSec = BigInt(latestBlock.timestamp);
+  let maxEligibleAt = 0n;
+  let notReady = false;
+
+  if (bondActive && params.onChainProjectId) {
+    const lockedAt = BigInt(
+      (await publicClient.readContract({
+        address: contractAddresses.listingAndCurationStake,
+        abi: listingAndCurationStakeAbi,
+        functionName: "listingBondLockedAt",
+        args: [params.onChainProjectId as Hex],
+      })) as bigint | number,
+    );
+    const eligibleAt = lockedAt > 0n ? lockedAt + slashLockDelay : nowSec + slashLockDelay;
+    if (lockedAt === 0n || nowSec < eligibleAt) {
+      notReady = true;
+      if (eligibleAt > maxEligibleAt) {
+        maxEligibleAt = eligibleAt;
+      }
+    }
+  }
+
+  for (const stakeId of activeStakeIds) {
+    const lockedAt = BigInt(
+      (await publicClient.readContract({
+        address: contractAddresses.listingAndCurationStake,
+        abi: listingAndCurationStakeAbi,
+        functionName: "curationStakeLockedAt",
+        args: [stakeId],
+      })) as bigint | number,
+    );
+    const eligibleAt = lockedAt > 0n ? lockedAt + slashLockDelay : nowSec + slashLockDelay;
+    if (lockedAt === 0n || nowSec < eligibleAt) {
+      notReady = true;
+      if (eligibleAt > maxEligibleAt) {
+        maxEligibleAt = eligibleAt;
+      }
+    }
+  }
+
+  if (notReady) {
+    return {
+      ready: false,
+      slashEligibleAt: new Date(Number(maxEligibleAt) * 1000).toISOString(),
+    };
+  }
+
+  return { ready: true };
 }
 
 export async function executeSlashListingBond(params: {
@@ -1570,6 +1647,22 @@ export async function executeSetPatronageTierConfig(params: {
   });
 }
 
+export async function syncProjectTiersToChain(
+  projectId: string,
+  onChainProjectId: Hex,
+): Promise<void> {
+  const tiers = await db.select().from(projectTiers).where(eq(projectTiers.projectId, projectId));
+  for (const tier of tiers) {
+    await executeSetPatronageTierConfig({
+      onChainProjectId,
+      tierId: BigInt(tier.sortOrder + 1),
+      minAmount: parseUsdcToBaseUnits(tier.priceUsdc),
+      durationSeconds: BigInt(tier.billingPeriodDays * 86400),
+      active: tier.isActive,
+    });
+  }
+}
+
 export async function applyUpstreamSplitAttachedTx(
   tx: DbExecutor,
   params: {
@@ -1584,13 +1677,65 @@ export async function applyUpstreamSplitAttachedTx(
   const now = new Date();
   const effMin = Math.max(childProj.defaultMinUpstreamBps, parentProj.defaultMinUpstreamBps);
 
+  const executedPending = await tx
+    .update(pendingSplitAttachments)
+    .set({
+      status: "EXECUTED",
+      executeTxHash: txHash.toLowerCase(),
+      executedAt: now,
+      lastError: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(pendingSplitAttachments.childProjectId, childProj.id),
+        eq(pendingSplitAttachments.status, "SCHEDULED"),
+      ),
+    )
+    .returning({ disputeId: pendingSplitAttachments.disputeId });
+
+  const disputeIds = executedPending
+    .map((r) => r.disputeId)
+    .filter((id): id is string => Boolean(id));
+  if (disputeIds.length > 0) {
+    await tx
+      .update(disputes)
+      .set({
+        status: "RESOLVED_ATTACH_SPLIT",
+        resolvedAt: now,
+      })
+      .where(
+        and(inArray(disputes.id, disputeIds), inArray(disputes.status, ["OPEN", "UNDER_REVIEW"])),
+      );
+  }
+
+  const [remainingDispute] = await tx
+    .select({ id: disputes.id })
+    .from(disputes)
+    .where(
+      and(eq(disputes.projectId, childProj.id), inArray(disputes.status, ["OPEN", "UNDER_REVIEW"])),
+    )
+    .limit(1);
+
+  const [remainingScheduled] = await tx
+    .select({ id: pendingSplitAttachments.id })
+    .from(pendingSplitAttachments)
+    .where(
+      and(
+        eq(pendingSplitAttachments.childProjectId, childProj.id),
+        eq(pendingSplitAttachments.status, "SCHEDULED"),
+      ),
+    )
+    .limit(1);
+
   const preserveStatus =
     childProj.discoveryStatus === "FROZEN" || childProj.discoveryStatus === "BANNED";
-  const nextDiscoveryStatus = preserveStatus
-    ? childProj.discoveryStatus
-    : childProj.listingBondStatus === "BONDED" || childProj.listingBondStatus === "VOUCHED"
-      ? "PUBLIC"
-      : "PENDING_BOND";
+  const nextDiscoveryStatus =
+    preserveStatus || remainingDispute || remainingScheduled
+      ? childProj.discoveryStatus
+      : childProj.listingBondStatus === "BONDED" || childProj.listingBondStatus === "VOUCHED"
+        ? "PUBLIC"
+        : "PENDING_BOND";
 
   await tx
     .update(projects)
@@ -1681,38 +1826,6 @@ export async function applyUpstreamSplitAttachedTx(
   }
 
   await recomputeDescendantSplits(tx, childProj.id);
-
-  const executedPending = await tx
-    .update(pendingSplitAttachments)
-    .set({
-      status: "EXECUTED",
-      executeTxHash: txHash.toLowerCase(),
-      executedAt: now,
-      lastError: null,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(pendingSplitAttachments.childProjectId, childProj.id),
-        eq(pendingSplitAttachments.status, "SCHEDULED"),
-      ),
-    )
-    .returning({ disputeId: pendingSplitAttachments.disputeId });
-
-  const disputeIds = executedPending
-    .map((r) => r.disputeId)
-    .filter((id): id is string => Boolean(id));
-  if (disputeIds.length > 0) {
-    await tx
-      .update(disputes)
-      .set({
-        status: "RESOLVED_ATTACH_SPLIT",
-        resolvedAt: now,
-      })
-      .where(
-        and(inArray(disputes.id, disputeIds), inArray(disputes.status, ["OPEN", "UNDER_REVIEW"])),
-      );
-  }
 }
 
 const CURSOR_ID = `forkplay-indexer-${env.CHAIN_ID}`;
@@ -2465,6 +2578,10 @@ export async function pollChainEvents(): Promise<{
           project: typeof projects.$inferSelect;
           subscriberId: string;
         } | null = null;
+        let registeredProjectToSyncTiers: {
+          projectId: string;
+          onChainProjectId: Hex;
+        } | null = null;
 
         try {
           await db.transaction(async (tx) => {
@@ -2524,6 +2641,10 @@ export async function pollChainEvents(): Promise<{
                     updatedAt: new Date(),
                   })
                   .where(and(eq(splitConfigs.projectId, proj.id), isNull(splitConfigs.txHash)));
+                registeredProjectToSyncTiers = {
+                  projectId: proj.id,
+                  onChainProjectId: onChainId as Hex,
+                };
               }
             } else if (
               decoded.eventName === "PayoutAddressUpdated" &&
@@ -2538,21 +2659,110 @@ export async function pollChainEvents(): Promise<{
                 .where(eq(projects.onChainProjectId, onChainId))
                 .limit(1);
               if (proj) {
-                const [cfg] = await tx
+                const now = new Date();
+                const [incomingEdge] = await tx
+                  .select()
+                  .from(forkEdges)
+                  .where(eq(forkEdges.childProjectId, proj.id))
+                  .limit(1);
+                const [existingCfg] = await tx
                   .select()
                   .from(splitConfigs)
                   .where(eq(splitConfigs.projectId, proj.id))
                   .limit(1);
-                if (cfg) {
-                  await tx
-                    .update(splitRecipients)
-                    .set({ recipientAddress: nextPayout })
-                    .where(
-                      and(
-                        eq(splitRecipients.splitConfigId, cfg.id),
-                        eq(splitRecipients.role, "CREATOR"),
-                      ),
+
+                let cfgId = existingCfg?.id;
+                if (incomingEdge) {
+                  const flattened = await buildSplitsFromProjectChain(tx, {
+                    parentProjectId: incomingEdge.parentProjectId,
+                    childProjectId: proj.id,
+                    childPayout: nextPayout,
+                    upstreamBps: incomingEdge.upstreamBps,
+                    minUpstreamBps: proj.defaultMinUpstreamBps,
+                  });
+                  if (existingCfg) {
+                    await tx
+                      .update(splitConfigs)
+                      .set({
+                        splitHash: flattened.splitHash,
+                        depth: flattened.depth,
+                        totalBps: flattened.totalBps,
+                        updatedAt: now,
+                      })
+                      .where(eq(splitConfigs.id, existingCfg.id));
+                    await tx
+                      .delete(splitRecipients)
+                      .where(eq(splitRecipients.splitConfigId, existingCfg.id));
+                  } else {
+                    const [insertedCfg] = await tx
+                      .insert(splitConfigs)
+                      .values({
+                        projectId: proj.id,
+                        onChainSplitId: proj.onChainProjectId,
+                        splitHash: flattened.splitHash,
+                        depth: flattened.depth,
+                        totalBps: flattened.totalBps,
+                        txHash: log.transactionHash!.toLowerCase(),
+                        syncedAt: now,
+                      })
+                      .returning();
+                    cfgId = insertedCfg?.id;
+                  }
+                  if (cfgId) {
+                    await tx.insert(splitRecipients).values(
+                      flattened.splits.map((s) => ({
+                        splitConfigId: cfgId!,
+                        recipientProjectId:
+                          s.role === "CREATOR"
+                            ? proj.id
+                            : (s.projectId ?? incomingEdge.parentProjectId),
+                        recipientAddress: s.recipient.toLowerCase(),
+                        role: s.role,
+                        bps: s.bps,
+                        depthFromChild: s.depthFromChild,
+                      })),
                     );
+                  }
+                } else {
+                  const rootHash = computeRecipientsHash([nextPayout as Address], [10_000]);
+                  if (existingCfg) {
+                    await tx
+                      .update(splitConfigs)
+                      .set({
+                        splitHash: rootHash,
+                        depth: 0,
+                        totalBps: 10_000,
+                        updatedAt: now,
+                      })
+                      .where(eq(splitConfigs.id, existingCfg.id));
+                    await tx
+                      .delete(splitRecipients)
+                      .where(eq(splitRecipients.splitConfigId, existingCfg.id));
+                  } else {
+                    const [insertedCfg] = await tx
+                      .insert(splitConfigs)
+                      .values({
+                        projectId: proj.id,
+                        onChainSplitId: proj.onChainProjectId,
+                        splitHash: rootHash,
+                        depth: 0,
+                        totalBps: 10_000,
+                        txHash: log.transactionHash!.toLowerCase(),
+                        syncedAt: now,
+                      })
+                      .returning();
+                    cfgId = insertedCfg?.id;
+                  }
+                  if (cfgId) {
+                    await tx.insert(splitRecipients).values({
+                      splitConfigId: cfgId,
+                      recipientProjectId: proj.id,
+                      recipientAddress: nextPayout,
+                      role: "CREATOR",
+                      bps: 10_000,
+                      depthFromChild: 0,
+                    });
+                  }
                 }
                 await recomputeDescendantSplits(tx, proj.id);
               }
@@ -2899,6 +3109,7 @@ export async function pollChainEvents(): Promise<{
               typeof args.amount === "string"
             ) {
               const txHashLower = log.transactionHash!.toLowerCase();
+              const logIdx = Number(log.logIndex);
               const [proj] = await tx
                 .select()
                 .from(projects)
@@ -2908,7 +3119,7 @@ export async function pollChainEvents(): Promise<{
                 const [existingDon] = await tx
                   .select({ id: donations.id })
                   .from(donations)
-                  .where(eq(donations.txHash, txHashLower))
+                  .where(and(eq(donations.txHash, txHashLower), eq(donations.logIndex, logIdx)))
                   .limit(1);
                 if (!existingDon) {
                   const donorWallet =
@@ -2947,9 +3158,11 @@ export async function pollChainEvents(): Promise<{
                       paymentRail: "USDC_ONCHAIN",
                       amountUsdc,
                       txHash: txHashLower,
+                      logIndex: logIdx,
                       curatorRefId: curatorUser?.id ?? null,
                       status: "CONFIRMED",
                     })
+                    .onConflictDoNothing()
                     .returning();
 
                   if (donRow) {
@@ -3019,7 +3232,6 @@ export async function pollChainEvents(): Promise<{
               await tx
                 .update(bounties)
                 .set({
-                  executableAt: null,
                   updatedAt: new Date(),
                 })
                 .where(
@@ -3032,17 +3244,70 @@ export async function pollChainEvents(): Promise<{
               decoded.eventName === "BountyChallengeResolved" &&
               typeof args.bountyId === "string"
             ) {
+              const bountyIdHex = args.bountyId as Hex;
+              const bountyIdLower = args.bountyId.toLowerCase();
               const claimRejected = Boolean(args.claimRejected);
-              await tx
-                .update(bounties)
-                .set({
-                  status: claimRejected ? "OPEN" : "CLAIMED",
-                  executableAt: null,
-                  payoutTxHash: claimRejected ? null : log.transactionHash!.toLowerCase(),
-                  ...(claimRejected ? { winningSubmissionId: null, claimSignatureJson: null } : {}),
-                  updatedAt: new Date(),
-                })
-                .where(eq(bounties.onChainBountyId, args.bountyId.toLowerCase()));
+              if (claimRejected) {
+                await tx
+                  .update(bounties)
+                  .set({
+                    status: "OPEN",
+                    executableAt: null,
+                    payoutTxHash: null,
+                    winningSubmissionId: null,
+                    claimSignatureJson: null,
+                    updatedAt: new Date(),
+                  })
+                  .where(eq(bounties.onChainBountyId, bountyIdLower));
+              } else {
+                let onChainStatusEnum: number | null = null;
+                let pendingExecAtSec = 0n;
+                try {
+                  const [onChainBounty, pendingClaim] = await Promise.all([
+                    publicClient.readContract({
+                      address: contractAddresses.bountyEscrow,
+                      abi: bountyEscrowAbi,
+                      functionName: "bounties",
+                      args: [bountyIdHex],
+                    }) as Promise<readonly [bigint, bigint, Address, number, boolean, bigint]>,
+                    publicClient.readContract({
+                      address: contractAddresses.bountyEscrow,
+                      abi: bountyEscrowAbi,
+                      functionName: "getPendingClaim",
+                      args: [bountyIdHex],
+                    }) as Promise<
+                      readonly [readonly Address[], readonly number[], bigint, bigint, boolean]
+                    >,
+                  ]);
+                  onChainStatusEnum = Number(onChainBounty[3]);
+                  pendingExecAtSec = BigInt(pendingClaim[3] ?? 0n);
+                } catch {
+                  // Safe fallback when RPC is mocked/offline
+                }
+
+                if (onChainStatusEnum === 2) {
+                  await tx
+                    .update(bounties)
+                    .set({
+                      status: "CLAIMED",
+                      executableAt: null,
+                      payoutTxHash: log.transactionHash!.toLowerCase(),
+                      updatedAt: new Date(),
+                    })
+                    .where(eq(bounties.onChainBountyId, bountyIdLower));
+                } else {
+                  await tx
+                    .update(bounties)
+                    .set({
+                      status: "PENDING_SETTLEMENT",
+                      ...(pendingExecAtSec > 0n
+                        ? { executableAt: new Date(Number(pendingExecAtSec) * 1000) }
+                        : {}),
+                      updatedAt: new Date(),
+                    })
+                    .where(eq(bounties.onChainBountyId, bountyIdLower));
+                }
+              }
             } else if (decoded.eventName === "BountyClaimed" && typeof args.bountyId === "string") {
               await tx
                 .update(bounties)
@@ -3102,6 +3367,7 @@ export async function pollChainEvents(): Promise<{
                 .limit(1);
               if (bountyRow) {
                 const txHashLower = log.transactionHash!.toLowerCase();
+                const logIdx = Number(log.logIndex);
                 const [existingContrib] = await tx
                   .select({ id: bountyContributions.id })
                   .from(bountyContributions)
@@ -3109,27 +3375,35 @@ export async function pollChainEvents(): Promise<{
                     and(
                       eq(bountyContributions.bountyId, bountyRow.id),
                       eq(bountyContributions.txHash, txHashLower),
+                      eq(bountyContributions.logIndex, logIdx),
                     ),
                   )
                   .limit(1);
                 if (!existingContrib) {
                   const amountUsdc = formatBaseUnitsToUsdc(BigInt(args.amount));
-                  await tx.insert(bountyContributions).values({
-                    bountyId: bountyRow.id,
-                    contributorWallet:
-                      typeof args.contributor === "string"
-                        ? args.contributor.toLowerCase()
-                        : "0x0000000000000000000000000000000000000000",
-                    amountUsdc,
-                    txHash: txHashLower,
-                  });
-                  await tx
-                    .update(bounties)
-                    .set({
-                      totalEscrowedUsdc: drizzleSql`${bounties.totalEscrowedUsdc} + ${amountUsdc}::numeric`,
-                      updatedAt: new Date(),
+                  const [insertedContrib] = await tx
+                    .insert(bountyContributions)
+                    .values({
+                      bountyId: bountyRow.id,
+                      contributorWallet:
+                        typeof args.contributor === "string"
+                          ? args.contributor.toLowerCase()
+                          : "0x0000000000000000000000000000000000000000",
+                      amountUsdc,
+                      txHash: txHashLower,
+                      logIndex: logIdx,
                     })
-                    .where(eq(bounties.id, bountyRow.id));
+                    .onConflictDoNothing()
+                    .returning({ id: bountyContributions.id });
+                  if (insertedContrib) {
+                    await tx
+                      .update(bounties)
+                      .set({
+                        totalEscrowedUsdc: drizzleSql`${bounties.totalEscrowedUsdc} + ${amountUsdc}::numeric`,
+                        updatedAt: new Date(),
+                      })
+                      .where(eq(bounties.id, bountyRow.id));
+                  }
                 }
               }
             } else if (
@@ -3216,6 +3490,21 @@ export async function pollChainEvents(): Promise<{
                 },
               });
           });
+        }
+
+        const syncTarget = registeredProjectToSyncTiers as {
+          projectId: string;
+          onChainProjectId: Hex;
+        } | null;
+        if (syncTarget) {
+          await syncProjectTiersToChain(syncTarget.projectId, syncTarget.onChainProjectId).catch(
+            (err) => {
+              console.warn(
+                `[blockchain] syncProjectTiersToChain(${syncTarget.projectId}) failed:`,
+                err instanceof Error ? err.message : err,
+              );
+            },
+          );
         }
 
         if (downgradedPatronToRevoke) {

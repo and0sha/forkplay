@@ -245,7 +245,9 @@ export default function NotificationsPage() {
               {loading ? (
                 <div className="hw-plate h-48 animate-pulse" />
               ) : items.length === 0 ? (
-                <div className="hw-plate p-6 text-sm text-[#45494f]">—</div>
+                <div className="hw-plate p-6 text-sm text-[#45494f]">
+                  {dict.notifications.emptyInbox}
+                </div>
               ) : (
                 <ul className="space-y-2.5">
                   {items.map((item) => (

@@ -362,19 +362,17 @@ function ProjectForksInner() {
             href={`/projects/${encodeURIComponent(slug)}`}
             className="font-mono text-xs font-bold uppercase text-[#a33000] hover:underline"
           >
-            ← Back to {detail.project.title}
+            {dict.forks.backToProject.replace("{title}", detail.project.title)}
           </Link>
           <h1 className="mt-1 flex items-center gap-2.5 text-2xl font-bold text-[#181a1d] sm:text-3xl">
             <GitFork className="h-6 w-6 text-[#a33000]" aria-hidden="true" />
             <span>{dict.project.forksAndAgents}</span>
           </h1>
           <p className="mt-1 text-sm text-[#45494f]">
-            Explore the fork graph, copy an AI-agent setup pack, or register your own mod (min
-            upstream royalty:{" "}
-            <span className="font-mono font-bold text-[#0b6b49]">
-              {formatBps(detail.project.defaultMinUpstreamBps)}
-            </span>
-            ).
+            {dict.forks.hubSubtitle.replace(
+              "{min}",
+              formatBps(detail.project.defaultMinUpstreamBps),
+            )}
           </p>
         </div>
 
@@ -479,7 +477,9 @@ function ProjectForksInner() {
                     {n.title}
                   </Link>
                   <span className="shrink-0 font-mono font-bold text-[#a33000]">
-                    {n.depth === 0 ? "ROOT" : `DEPTH ${n.depth}`}
+                    {n.depth === 0
+                      ? dict.forks.rootBadge
+                      : dict.forks.depthBadge.replace("{depth}", String(n.depth))}
                   </span>
                 </div>
                 <div className="mt-1 truncate font-mono text-[#45494f]">{n.slug}</div>
@@ -491,7 +491,7 @@ function ProjectForksInner() {
                         s.recipientTitle ||
                         s.recipientSlug ||
                         (pid ? titleById[pid] : undefined) ||
-                        (s.role === "CREATOR" ? n.title : "Upstream");
+                        (s.role === "CREATOR" ? n.title : dict.forks.upstreamFallback);
                       return (
                         <div key={idx} className="flex justify-between gap-2">
                           <span className="truncate text-[#2d3138]">{label}</span>
@@ -535,7 +535,7 @@ function ProjectForksInner() {
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
                   <Bot className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
-                  Agent Prompt
+                  {dict.forks.agentPrompt}
                 </h2>
                 <button
                   type="button"
@@ -547,7 +547,7 @@ function ProjectForksInner() {
                   ) : (
                     <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  {copiedKey === "prompt" ? "Copied" : "Copy Prompt"}
+                  {copiedKey === "prompt" ? dict.common.copied : dict.forks.copyPrompt}
                 </button>
               </div>
               <pre className="mt-3 max-h-64 max-w-full overflow-x-auto whitespace-pre-wrap rounded-xl border border-[#2c3036] bg-[#1c1f24] p-3.5 font-mono text-xs text-[#e8ece9]">
@@ -577,7 +577,7 @@ function ProjectForksInner() {
                   }
                   className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
                 >
-                  {copiedKey === "cli" ? "Copied!" : "Copy CLI"}
+                  {copiedKey === "cli" ? dict.common.copied : dict.forks.copyCli}
                 </button>
               </div>
               <pre className="mt-3 max-w-full overflow-x-auto rounded-xl border border-[#2c3036] bg-[#1c1f24] p-3.5 font-mono text-xs text-[#cde6d4]">
@@ -594,10 +594,10 @@ function ProjectForksInner() {
             <div className="hw-plate p-5">
               <h2 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
                 <Trophy className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
-                Open Bounties Summary
+                {dict.forks.openBountiesSummary}
               </h2>
               {agentContext.openBounties.length === 0 ? (
-                <p className="mt-2 text-xs text-[#45494f]">No open bounties on this project.</p>
+                <p className="mt-2 text-xs text-[#45494f]">{dict.forks.noOpenBounties}</p>
               ) : (
                 <ul className="mt-3 space-y-2">
                   {agentContext.openBounties.map((b) => (
@@ -625,14 +625,14 @@ function ProjectForksInner() {
             <div className="hw-plate p-5">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
-                  forkplay.json Manifest Template
+                  {dict.forks.manifestTemplate}
                 </h2>
                 <button
                   type="button"
                   onClick={() => void copyText("manifest", JSON.stringify(manifestJson, null, 2))}
                   className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
                 >
-                  {copiedKey === "manifest" ? "Copied JSON!" : "Copy JSON"}
+                  {copiedKey === "manifest" ? dict.forks.copiedJson : dict.forks.copyJson}
                 </button>
               </div>
               <pre className="mt-3 max-h-72 max-w-full overflow-x-auto rounded-xl border border-[#2c3036] bg-[#1c1f24] p-3.5 font-mono text-xs text-[#ffd400]">
@@ -644,18 +644,18 @@ function ProjectForksInner() {
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-[#181a1d]">
                   <FileText className="h-4 w-4 text-[#a33000]" aria-hidden="true" />
-                  License Terms
+                  {dict.forks.licenseTerms}
                 </h2>
                 <button
                   type="button"
                   onClick={() => void copyText("license", licenseMd)}
                   className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-[11px] font-bold uppercase"
                 >
-                  {copiedKey === "license" ? "Copied!" : "Copy License"}
+                  {copiedKey === "license" ? dict.common.copied : dict.forks.copyLicense}
                 </button>
               </div>
               <pre className="mt-3 max-h-64 max-w-full overflow-x-auto whitespace-pre-wrap rounded-xl border border-[#bdbdb4] bg-[#f7f7f4] p-3.5 font-mono text-xs text-[#2d3138]">
-                {licenseMd || "License template unavailable."}
+                {licenseMd || dict.forks.licenseUnavailable}
               </pre>
             </div>
           </div>
@@ -670,23 +670,24 @@ function ProjectForksInner() {
           className="hw-plate p-6"
         >
           <h2 className="text-lg font-bold text-[#181a1d]">
-            Register Compliant Fork of {detail.project.title}
+            {dict.forks.registerHeading.replace("{title}", detail.project.title)}
           </h2>
           <p className="mt-1 text-xs text-[#45494f]">
-            Validates <code className="font-bold text-[#181a1d]">forkplay.json</code>, enforces the
-            parent minimum royalty ({formatBps(detail.project.defaultMinUpstreamBps)}), and
-            registers flattened splits on-chain.
+            {dict.forks.registerSubtitle.replace(
+              "{min}",
+              formatBps(detail.project.defaultMinUpstreamBps),
+            )}
           </p>
 
           {!user ? (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c9a32a] bg-[#fff1b8] p-4 text-xs font-medium text-[#5c3d00]">
-              <span>Sign in before registering a fork on-chain.</span>
+              <span>{dict.forks.signInToRegister}</span>
               <button
                 type="button"
                 onClick={openAuthModal}
                 className="hw-btn-orange inline-flex min-h-9 items-center rounded-lg px-3.5 py-1.5 font-mono text-xs font-bold uppercase"
               >
-                Sign In
+                {dict.nav.signIn}
               </button>
             </div>
           ) : null}
@@ -715,7 +716,7 @@ function ProjectForksInner() {
                 htmlFor="fork-slug"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Fork Slug (lowercase + hyphens) *
+                {dict.forks.forkSlugLabel}
               </label>
               <input
                 id="fork-slug"
@@ -733,7 +734,7 @@ function ProjectForksInner() {
                 htmlFor="fork-title"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Fork Title *
+                {dict.forks.forkTitleLabel}
               </label>
               <input
                 id="fork-title"
@@ -750,7 +751,7 @@ function ProjectForksInner() {
                 htmlFor="fork-type"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Fork Type *
+                {dict.forks.forkTypeLabel}
               </label>
               <select
                 id="fork-type"
@@ -758,10 +759,10 @@ function ProjectForksInner() {
                 onChange={(e) => setForkType(e.target.value as ForkType)}
                 className="hw-input min-h-10 w-full px-3 text-sm"
               >
-                <option value="MOD">Mod</option>
-                <option value="PLUGIN">Plugin</option>
-                <option value="TOTAL_CONVERSION">Total Conversion</option>
-                <option value="FORK">Fork</option>
+                <option value="MOD">{dict.forks.mod}</option>
+                <option value="PLUGIN">{dict.forks.plugin}</option>
+                <option value="TOTAL_CONVERSION">{dict.forks.totalConversion}</option>
+                <option value="FORK">{dict.forks.fork}</option>
               </select>
             </div>
 
@@ -770,8 +771,10 @@ function ProjectForksInner() {
                 htmlFor="fork-pct"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Upstream Royalty Share % (min {formatBps(detail.project.defaultMinUpstreamBps)}, max
-                50%) *
+                {dict.forks.upstreamShareLabel.replace(
+                  "{min}",
+                  formatBps(detail.project.defaultMinUpstreamBps),
+                )}
               </label>
               <input
                 id="fork-pct"
@@ -798,14 +801,14 @@ function ProjectForksInner() {
                 htmlFor="fork-gh-owner"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                GitHub Owner *
+                {dict.publish.githubOwner}
               </label>
               <input
                 id="fork-gh-owner"
                 required
                 value={forkOwner}
                 onChange={(e) => setForkOwner(e.target.value)}
-                placeholder="your-github-username"
+                placeholder={dict.publish.githubOwnerPlaceholder}
                 className="hw-input min-h-10 w-full px-3 font-mono text-sm"
               />
             </div>
@@ -815,7 +818,7 @@ function ProjectForksInner() {
                 htmlFor="fork-gh-repo"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                GitHub Repo *
+                {dict.publish.githubRepo}
               </label>
               <input
                 id="fork-gh-repo"
@@ -832,7 +835,7 @@ function ProjectForksInner() {
                 htmlFor="fork-engine"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Engine *
+                {dict.publish.engine}
               </label>
               <input
                 id="fork-engine"
@@ -848,7 +851,7 @@ function ProjectForksInner() {
                 htmlFor="fork-lang"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Language *
+                {dict.publish.language}
               </label>
               <input
                 id="fork-lang"
@@ -864,8 +867,10 @@ function ProjectForksInner() {
                 htmlFor="fork-min-child"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Min. Royalty for Downstream Forks % (min{" "}
-                {formatBps(detail.project.defaultMinUpstreamBps)}, max 50%)
+                {dict.forks.minChildLabel.replace(
+                  "{min}",
+                  formatBps(detail.project.defaultMinUpstreamBps),
+                )}
               </label>
               <input
                 id="fork-min-child"
@@ -892,7 +897,7 @@ function ProjectForksInner() {
                   checked={registerOnChain}
                   onChange={(e) => setRegisterOnChain(e.target.checked)}
                 />
-                <span>Register split on-chain (when wallet connected)</span>
+                <span>{dict.forks.registerOnChainLabel}</span>
               </label>
             </div>
 
@@ -901,7 +906,7 @@ function ProjectForksInner() {
                 htmlFor="fork-desc"
                 className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
               >
-                Description *
+                {dict.publish.description}
               </label>
               <textarea
                 id="fork-desc"
@@ -910,7 +915,10 @@ function ProjectForksInner() {
                 rows={3}
                 value={forkDesc}
                 onChange={(e) => setForkDesc(e.target.value)}
-                placeholder={`Describe what your fork changes or adds to ${detail.project.title}…`}
+                placeholder={dict.forks.forkDescPlaceholder.replace(
+                  "{title}",
+                  detail.project.title,
+                )}
                 className="hw-input w-full px-3 py-2 text-sm"
               />
             </div>

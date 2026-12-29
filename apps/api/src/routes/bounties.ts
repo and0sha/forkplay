@@ -274,7 +274,12 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
           const [existingContrib] = await tx
             .select({ id: bountyContributions.id })
             .from(bountyContributions)
-            .where(eq(bountyContributions.txHash, body.txHash.toLowerCase()))
+            .where(
+              and(
+                eq(bountyContributions.txHash, body.txHash.toLowerCase()),
+                eq(bountyContributions.logIndex, verifiedFund.logIndex),
+              ),
+            )
             .limit(1);
           if (existingContrib) {
             throw new AppError(
@@ -314,6 +319,7 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
           ).toLowerCase(),
           amountUsdc: initialAmount,
           txHash: body.txHash.toLowerCase(),
+          logIndex: verifiedFund.logIndex,
         });
       }
 
@@ -525,7 +531,12 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
         const [existingContrib] = await tx
           .select()
           .from(bountyContributions)
-          .where(eq(bountyContributions.txHash, txHashLower))
+          .where(
+            and(
+              eq(bountyContributions.txHash, txHashLower),
+              eq(bountyContributions.logIndex, verified.logIndex),
+            ),
+          )
           .limit(1);
 
         if (
@@ -562,6 +573,7 @@ export async function bountyRoutes(app: FastifyInstance): Promise<void> {
           contributorWallet,
           amountUsdc,
           txHash: body.txHash.toLowerCase(),
+          logIndex: verified.logIndex,
         })
         .returning();
 

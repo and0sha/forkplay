@@ -142,7 +142,7 @@ This automatically:
 - Starts the Fastify API on **http://localhost:3001** (with isolated sandbox origin `SANDBOX_PUBLIC_URL=http://127.0.0.1:3001`).
 - Builds and launches the Next.js frontend on **http://localhost:3000** (hydrating contract addresses dynamically from `/api/health`).
 
-> **Production Compose (`docker-compose.prod.yml`):** Production deployments use `docker compose -f docker-compose.prod.yml up -d --build`, which runs `NODE_ENV=production`, omits Anvil/`contracts-deploy`, and strictly requires all non-default secrets, operational keys (`ORACLE_PRIVATE_KEY`, `REGISTRAR_PRIVATE_KEY`, `LOCKER_PRIVATE_KEY`, `ARBITRATOR_PRIVATE_KEY`, `SLASHER_PRIVATE_KEY`, `RESOLVER_PRIVATE_KEY`, `MANIFEST_SIGNING_PRIVATE_KEY`), `GOVERNANCE_TIMELOCK_ADDRESS`, contract addresses, and distinct `SANDBOX_PUBLIC_URL` / `NEXT_PUBLIC_SANDBOX_URL` origins via `${VAR:?}` checks.
+> **Production Compose (`docker-compose.prod.yml`):** Production deployments use `docker compose -f docker-compose.prod.yml up -d --build`, which runs `NODE_ENV=production`, omits Anvil/`contracts-deploy`, and strictly requires all non-default secrets, operational keys (`ORACLE_PRIVATE_KEY`, `REGISTRAR_PRIVATE_KEY`, `LOCKER_PRIVATE_KEY`, `ARBITRATOR_PRIVATE_KEY`, `SLASHER_PRIVATE_KEY`, `MANIFEST_SIGNING_PRIVATE_KEY`; note `RESOLVER` is an offline multisig/governance role), `GOVERNANCE_TIMELOCK_ADDRESS`, contract addresses, and distinct `SANDBOX_PUBLIC_URL` / `NEXT_PUBLIC_SANDBOX_URL` origins via `${VAR:?}` checks.
 
 ---
 

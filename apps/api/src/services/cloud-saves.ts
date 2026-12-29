@@ -635,6 +635,7 @@ export async function migrateCloudSaveFromAncestor(params: {
 
   assertReadableProject(targetProject, user);
   assertProjectNotBlockedForSdk(targetProject);
+  assertProjectVisibleToCaller(sourceProject, user);
 
   if (isProjectBlockedStatus(sourceProject.discoveryStatus)) {
     throw new AppError(

@@ -372,23 +372,32 @@ export const projectTiers = pgTable(
 );
 
 // 5. donations
-export const donations = pgTable("donations", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  projectId: uuid("project_id")
-    .notNull()
-    .references(() => projects.id),
-  donorId: uuid("donor_id").references(() => users.id),
-  donorWallet: varchar("donor_wallet", { length: 42 }),
-  paymentRail: paymentRailEnum("payment_rail").notNull(),
-  amountUsdc: numeric("amount_usdc", { precision: 20, scale: 6 }).notNull(),
-  fiatCurrency: varchar("fiat_currency", { length: 10 }),
-  fiatAmountMinor: integer("fiat_amount_minor"),
-  externalPaymentId: varchar("external_payment_id", { length: 128 }).unique(),
-  txHash: varchar("tx_hash", { length: 66 }),
-  curatorRefId: uuid("curator_ref_id").references(() => users.id),
-  status: paymentStatusEnum("status").default("PENDING").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+export const donations = pgTable(
+  "donations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id),
+    donorId: uuid("donor_id").references(() => users.id),
+    donorWallet: varchar("donor_wallet", { length: 42 }),
+    paymentRail: paymentRailEnum("payment_rail").notNull(),
+    amountUsdc: numeric("amount_usdc", { precision: 20, scale: 6 }).notNull(),
+    fiatCurrency: varchar("fiat_currency", { length: 10 }),
+    fiatAmountMinor: integer("fiat_amount_minor"),
+    externalPaymentId: varchar("external_payment_id", { length: 128 }).unique(),
+    txHash: varchar("tx_hash", { length: 66 }),
+    logIndex: integer("log_index").default(0).notNull(),
+    curatorRefId: uuid("curator_ref_id").references(() => users.id),
+    status: paymentStatusEnum("status").default("PENDING").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("donations_tx_log_unique_idx")
+      .on(table.txHash, table.logIndex)
+      .where(sql`${table.txHash} IS NOT NULL`),
+  ],
+);
 
 // 6. subscriptions
 export const subscriptions = pgTable(
@@ -668,11 +677,17 @@ export const bountyContributions = pgTable(
     contributorWallet: varchar("contributor_wallet", { length: 42 }).notNull(),
     amountUsdc: numeric("amount_usdc", { precision: 20, scale: 6 }).notNull(),
     txHash: varchar("tx_hash", { length: 66 }),
+    logIndex: integer("log_index").default(0).notNull(),
     refunded: boolean("refunded").default(false).notNull(),
     refundTxHash: varchar("refund_tx_hash", { length: 66 }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index("bounty_contributions_bounty_idx").on(table.bountyId)],
+  (table) => [
+    index("bounty_contributions_bounty_idx").on(table.bountyId),
+    uniqueIndex("bounty_contributions_tx_log_unique_idx")
+      .on(table.txHash, table.logIndex)
+      .where(sql`${table.txHash} IS NOT NULL`),
+  ],
 );
 
 // 17. bounty_submissions

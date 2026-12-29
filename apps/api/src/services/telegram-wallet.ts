@@ -1213,6 +1213,22 @@ export async function createCryptoTransfer(
     throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Self-transfers are not allowed");
   }
 
+  let projectRow: typeof projects.$inferSelect | null = null;
+  let projectPayoutAddress: string | null = null;
+  if (input.projectSlug) {
+    const [foundProj] = await db
+      .select()
+      .from(projects)
+      .where(eq(projects.slug, input.projectSlug))
+      .limit(1);
+    if (!foundProj) {
+      throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${input.projectSlug}" not found`);
+    }
+    assertProjectVisibleToCaller(foundProj, sender);
+    projectPayoutAddress = await getProjectPayoutAddress(foundProj.id, foundProj.creatorId);
+    projectRow = foundProj;
+  }
+
   if (recipientUser && input.recipientTelegramUsername) {
     const providedTg = normalizeTelegramUsername(input.recipientTelegramUsername);
     const userTg = normalizeTelegramUsername(recipientUser.telegramUsername);
@@ -1228,10 +1244,17 @@ export async function createCryptoTransfer(
   if (recipientUser && input.recipientAddress?.trim()) {
     const providedAddr = input.recipientAddress.trim();
     if (input.rail === "EVM_USDC_P2P") {
-      if (
-        !recipientUser.walletAddress ||
-        providedAddr.toLowerCase() !== recipientUser.walletAddress.toLowerCase()
-      ) {
+      const matchesUserWallet = Boolean(
+        recipientUser.walletAddress &&
+        providedAddr.toLowerCase() === recipientUser.walletAddress.toLowerCase(),
+      );
+      const matchesProjectPayout = Boolean(
+        projectRow &&
+        projectPayoutAddress &&
+        recipientUser.id === projectRow.creatorId &&
+        providedAddr.toLowerCase() === projectPayoutAddress.toLowerCase(),
+      );
+      if (!matchesUserWallet && !matchesProjectPayout) {
         throw new AppError(
           400,
           ApiErrorCode.VALIDATION_ERROR,
@@ -1253,26 +1276,18 @@ export async function createCryptoTransfer(
     }
   }
 
-  let projectRow: typeof projects.$inferSelect | null = null;
-  if (input.projectSlug) {
-    const [foundProj] = await db
-      .select()
-      .from(projects)
-      .where(eq(projects.slug, input.projectSlug))
-      .limit(1);
-    if (!foundProj) {
-      throw new AppError(404, ApiErrorCode.NOT_FOUND, `Project "${input.projectSlug}" not found`);
-    }
-    assertProjectVisibleToCaller(foundProj, sender);
-    const projectPayoutAddress = await getProjectPayoutAddress(foundProj.id, foundProj.creatorId);
-
+  if (projectRow) {
     if (input.rail === "EVM_USDC_P2P") {
       const rawDestEvm = (
         input.recipientAddress?.trim() ||
         recipientUser?.walletAddress ||
         ""
       ).toLowerCase();
-      if (!rawDestEvm || rawDestEvm !== projectPayoutAddress.toLowerCase()) {
+      if (
+        !rawDestEvm ||
+        !projectPayoutAddress ||
+        rawDestEvm !== projectPayoutAddress.toLowerCase()
+      ) {
         throw new AppError(
           400,
           ApiErrorCode.VALIDATION_ERROR,
@@ -1283,14 +1298,14 @@ export async function createCryptoTransfer(
         const [creatorUser] = await db
           .select()
           .from(users)
-          .where(eq(users.id, foundProj.creatorId))
+          .where(eq(users.id, projectRow.creatorId))
           .limit(1);
         recipientUser = creatorUser ?? null;
         if (recipientUser && recipientUser.id === sender.id) {
           throw new AppError(400, ApiErrorCode.VALIDATION_ERROR, "Self-transfers are not allowed");
         }
       }
-      if (!recipientUser || recipientUser.id !== foundProj.creatorId) {
+      if (!recipientUser || recipientUser.id !== projectRow.creatorId) {
         throw new AppError(
           403,
           ApiErrorCode.FORBIDDEN,
@@ -1298,7 +1313,7 @@ export async function createCryptoTransfer(
         );
       }
     } else {
-      if (!recipientUser || recipientUser.id !== foundProj.creatorId) {
+      if (!recipientUser || recipientUser.id !== projectRow.creatorId) {
         throw new AppError(
           403,
           ApiErrorCode.FORBIDDEN,
@@ -1306,8 +1321,6 @@ export async function createCryptoTransfer(
         );
       }
     }
-
-    projectRow = foundProj;
   }
 
   const resolvedTelegramUsername =
@@ -1471,7 +1484,11 @@ export async function createCryptoTransfer(
       .replace(/[^a-zA-Z0-9_]/g, "_")
       .toLowerCase();
     externalOrderId = `tribute_p2p_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    payLink = customTributeLink ?? `${env.TRIBUTE_APP_URL}?startapp=d_${codeBase}`;
+    const parsedPayUrl = new URL(
+      customTributeLink ?? `${env.TRIBUTE_APP_URL}?startapp=d_${codeBase}`,
+    );
+    parsedPayUrl.searchParams.set("external_id", externalOrderId);
+    payLink = parsedPayUrl.toString();
     telegramDeepLink = payLink;
   } else {
     // TELEGRAM_WALLET_PAY

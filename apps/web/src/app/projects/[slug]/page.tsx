@@ -167,6 +167,7 @@ function ProjectHubInner() {
   const [malwareReason, setMalwareReason] = useState("");
   const [malwareEvidenceUrl, setMalwareEvidenceUrl] = useState("");
   const [malwareBusy, setMalwareBusy] = useState(false);
+  const [malwareError, setMalwareError] = useState<string | null>(null);
 
   // Creator management modals / forms
   const [editModalOpen, setEditModalOpen] = useState(false);
@@ -178,6 +179,7 @@ function ProjectHubInner() {
   const [editBranch, setEditBranch] = useState("main");
   const [editTimeDelayed, setEditTimeDelayed] = useState(false);
   const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   const [sandboxModalOpen, setSandboxModalOpen] = useState(false);
   const [sbRuntime, setSbRuntime] = useState<SandboxRuntimeType>("HTML5");
@@ -187,12 +189,14 @@ function ProjectHubInner() {
   const [sbAllowPointerLock, setSbAllowPointerLock] = useState(true);
   const [sbAllowAudio, setSbAllowAudio] = useState(true);
   const [sbBusy, setSbBusy] = useState(false);
+  const [sbError, setSbError] = useState<string | null>(null);
 
   const [tierModalOpen, setTierModalOpen] = useState(false);
   const [tierName, setTierName] = useState("");
   const [tierDesc, setTierDesc] = useState("");
   const [tierPrice, setTierPrice] = useState("10");
   const [tierVoteWeight, setTierVoteWeight] = useState("2");
+  const [tierError, setTierError] = useState<string | null>(null);
 
   const [releaseModalOpen, setReleaseModalOpen] = useState(false);
   const [relVersion, setRelVersion] = useState("");
@@ -207,6 +211,7 @@ function ProjectHubInner() {
   const [relUnlockAt, setRelUnlockAt] = useState("");
   const [relFundingGoal, setRelFundingGoal] = useState("100");
   const [relBranch, setRelBranch] = useState("");
+  const [releaseError, setReleaseError] = useState<string | null>(null);
   const [socialKey, setSocialKey] = useState(0);
   const [sdkSavesKey, setSdkSavesKey] = useState(0);
   const [sdkLobbyKey, setSdkLobbyKey] = useState(0);
@@ -699,6 +704,9 @@ function ProjectHubInner() {
           ...(!detail.creatorProfile?.payoutAddress && walletAddress
             ? { payoutAddress: walletAddress }
             : {}),
+          ...(detail.parentFork?.project?.slug
+            ? { parentSlug: detail.parentFork.project.slug }
+            : {}),
           upstreamBps: detail.parentFork?.edge.upstreamBps ?? 0,
           minUpstreamBps: detail.project.defaultMinUpstreamBps,
         });
@@ -793,7 +801,6 @@ function ProjectHubInner() {
     setFeedback(null);
     try {
       await api.vouchProject(slug, "Vouched via Project Hub");
-      await api.publishProject(slug);
       setFeedback("Project vouched and published to Public discovery!");
       await loadProject();
     } catch (err) {
@@ -812,13 +819,14 @@ function ProjectHubInner() {
     setEditGenre(detail.project.genre ?? "");
     setEditBranch(detail.project.defaultBranch || "main");
     setEditTimeDelayed(detail.project.timeDelayedEnabled);
+    setEditError(null);
     setEditModalOpen(true);
   }
 
   async function handleEditProjectSubmit(e: React.FormEvent) {
     e.preventDefault();
     setEditBusy(true);
-    setError(null);
+    setEditError(null);
     setFeedback(null);
     try {
       await api.updateProject(slug, {
@@ -831,10 +839,11 @@ function ProjectHubInner() {
         timeDelayedEnabled: editTimeDelayed,
       });
       setEditModalOpen(false);
+      setEditError(null);
       setFeedback("Project updated.");
       await loadProject();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update project");
+      setEditError(err instanceof Error ? err.message : "Failed to update project");
     } finally {
       setEditBusy(false);
     }
@@ -847,13 +856,14 @@ function ProjectHubInner() {
     setSbBundleKey(null);
     setSbAllowPointerLock(sandboxInfo?.allowPointerLock ?? true);
     setSbAllowAudio(sandboxInfo?.allowAudio ?? true);
+    setSbError(null);
     setSandboxModalOpen(true);
   }
 
   async function handleUploadSandboxSubmit(e: React.FormEvent) {
     e.preventDefault();
     setSbBusy(true);
-    setError(null);
+    setSbError(null);
     setFeedback(null);
     try {
       const res = await api.upsertSandbox(slug, {
@@ -868,10 +878,11 @@ function ProjectHubInner() {
       });
       setSandboxInfo(res.sandbox);
       setSandboxModalOpen(false);
+      setSbError(null);
       setFeedback("Playable sandbox updated!");
       await loadProject();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save sandbox");
+      setSbError(err instanceof Error ? err.message : "Failed to save sandbox");
     } finally {
       setSbBusy(false);
     }
@@ -884,7 +895,7 @@ function ProjectHubInner() {
     setFeedback(null);
     try {
       let txHash: `0x${string}` | undefined;
-      if (!user?.isModerator && walletAddress && publicClient) {
+      if (walletAddress && publicClient) {
         const onChainId =
           (detail.project.onChainProjectId as `0x${string}` | null) ||
           computeOnChainProjectId(detail.project.slug);
@@ -1012,7 +1023,7 @@ function ProjectHubInner() {
   async function handleMalwareSubmit(e: React.FormEvent) {
     e.preventDefault();
     setMalwareBusy(true);
-    setError(null);
+    setMalwareError(null);
     try {
       const category: MalwareReportCategory =
         reportCategoryChoice === "Broken download or checksum mismatch"
@@ -1026,6 +1037,7 @@ function ProjectHubInner() {
         ...(malwareEvidenceUrl.trim() ? { evidenceUrl: malwareEvidenceUrl.trim() } : {}),
       });
       setMalwareOpen(false);
+      setMalwareError(null);
       setMalwareReason("");
       setMalwareEvidenceUrl("");
       setFeedback(
@@ -1037,7 +1049,7 @@ function ProjectHubInner() {
       );
       await loadProject();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to submit report");
+      setMalwareError(err instanceof Error ? err.message : "Failed to submit report");
     } finally {
       setMalwareBusy(false);
     }
@@ -1045,7 +1057,7 @@ function ProjectHubInner() {
 
   async function handleCreateTier(e: React.FormEvent) {
     e.preventDefault();
-    setError(null);
+    setTierError(null);
     try {
       await api.upsertTier(slug, {
         name: tierName,
@@ -1059,18 +1071,19 @@ function ProjectHubInner() {
         isActive: true,
       });
       setTierModalOpen(false);
+      setTierError(null);
       setTierName("");
       setTierDesc("");
       setFeedback("Patronage tier created.");
       await loadProject();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create tier");
+      setTierError(err instanceof Error ? err.message : "Failed to create tier");
     }
   }
 
   async function handleCreateRelease(e: React.FormEvent) {
     e.preventDefault();
-    setError(null);
+    setReleaseError(null);
     try {
       await api.createRelease(slug, {
         versionTag: relVersion,
@@ -1091,6 +1104,7 @@ function ProjectHubInner() {
         ...(relBranch.trim() ? { githubBranch: relBranch.trim() } : {}),
       });
       setReleaseModalOpen(false);
+      setReleaseError(null);
       setRelVersion("");
       setRelTitle("");
       setRelUrl("");
@@ -1101,7 +1115,7 @@ function ProjectHubInner() {
       setFeedback("Release asset published with link-safety & checksum verification.");
       await loadProject();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create release");
+      setReleaseError(err instanceof Error ? err.message : "Failed to create release");
     }
   }
 
@@ -1277,7 +1291,7 @@ function ProjectHubInner() {
     bondEligibleAt && !user?.isModerator && Date.now() < new Date(bondEligibleAt).getTime(),
   );
   const visibleReleases = showAllReleases ? releases : releases.slice(0, 3);
-  const vouchLinkPath = `/projects/${encodeURIComponent(slug)}?action=vouch`;
+  const vouchLinkPath = `/curations?vouch=${encodeURIComponent(slug)}`;
 
   // Separate Step 1 (protocol fee / curator referral) and Step 2 (net split entries summing to 100%)
   const netSplitEntries = splitPreview
@@ -1629,6 +1643,7 @@ setInterval(() => {
                 onClick={() => {
                   playKeyClick();
                   setMalwareAssetId("");
+                  setMalwareError(null);
                   setMalwareOpen(true);
                 }}
                 className="hw-btn-pill inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-bold uppercase text-[#45494f] hover:text-[#181a1d]"
@@ -1741,7 +1756,10 @@ setInterval(() => {
                 {isCreator ? (
                   <button
                     type="button"
-                    onClick={() => setTierModalOpen(true)}
+                    onClick={() => {
+                      setTierError(null);
+                      setTierModalOpen(true);
+                    }}
                     className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
                   >
                     <Plus className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
@@ -1840,7 +1858,10 @@ setInterval(() => {
                 {isCreator ? (
                   <button
                     type="button"
-                    onClick={() => setReleaseModalOpen(true)}
+                    onClick={() => {
+                      setReleaseError(null);
+                      setReleaseModalOpen(true);
+                    }}
                     className="hw-btn-pill inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-bold uppercase"
                   >
                     <Plus className="h-3.5 w-3.5 text-[#a33000]" aria-hidden="true" />
@@ -2553,31 +2574,26 @@ setInterval(() => {
       {/* Checkout / Revenue Split Modal */}
       <DialogModal
         open={checkoutOpen}
-        onClose={() => setCheckoutOpen(false)}
+        onClose={() => {
+          setCheckoutOpen(false);
+          setCheckoutError(null);
+        }}
         title={
           checkoutMode === "subscribe" && selectedTier
-            ? `Subscribe — ${selectedTier.name}`
-            : `Support ${project.title}`
+            ? `${dict.modals.subscribePrefix} — ${selectedTier.name}`
+            : `${dict.modals.supportPrefix} ${project.title}`
         }
-        subtitle="Split preview"
+        subtitle={dict.modals.splitPreview}
+        error={checkoutError}
       >
         <form onSubmit={handleCheckoutSubmit} className="space-y-4">
-          {checkoutError ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-[#d67a8a] bg-[#fde2e6] p-3 text-xs font-medium text-[#841426]"
-            >
-              {checkoutError}
-            </div>
-          ) : null}
-
           {checkoutMode === "donate" ? (
             <div>
               <label
                 htmlFor="donate-amount"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Amount (USDC)
+                {dict.modals.amountUsdc}
               </label>
               <input
                 id="donate-amount"
@@ -2597,7 +2613,7 @@ setInterval(() => {
                 htmlFor="checkout-curator"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Curator (1–2%)
+                {dict.modals.curator}
               </label>
               <select
                 id="checkout-curator"
@@ -2605,13 +2621,13 @@ setInterval(() => {
                 onChange={(e) => setSelectedCuratorId(e.target.value)}
                 className="hw-input min-h-10 w-full px-3 text-sm"
               >
-                <option value="">None (0%)</option>
+                <option value="">{dict.modals.noneZeroPct}</option>
                 {detail.curatorEntries
                   .filter((c) => c.status === "ACTIVE")
                   .map((c) => (
                     <option key={c.id} value={c.curatorId}>
-                      {c.curator?.displayName || "Curator"} — {c.list?.title || "List"} (
-                      {formatBps(c.curatorSplitBps)})
+                      {c.curator?.displayName || dict.modals.curatorFallback} —{" "}
+                      {c.list?.title || dict.modals.listFallback} ({formatBps(c.curatorSplitBps)})
                     </option>
                   ))}
               </select>
@@ -2621,26 +2637,26 @@ setInterval(() => {
           {/* Two-step Pre-Payment Revenue Split Breakdown (never sums to 102%) */}
           <div className="hw-well space-y-3 p-4">
             <div className="flex items-center justify-between font-mono text-xs font-bold text-[#181a1d]">
-              <span>SPLIT</span>
-              <span className="text-[#0b6b49]">{formatUsdc(activeAmountUsdc, 2)}</span>
+              <span>{dict.modals.splitHeading}</span>
+              <span className="text-[#0b6b49]">{formatUsdc(activeAmountUsdc, 2, locale)}</span>
             </div>
             {splitPreview ? (
               <div className="space-y-3 text-xs">
                 {splitPreview.protocolFeeEntry || splitPreview.curatorEntry ? (
                   <div className="space-y-1.5">
                     <div className="font-mono text-[10px] font-bold uppercase text-[#4e5258]">
-                      Fees
+                      {dict.modals.fees}
                     </div>
                     {splitPreview.protocolFeeEntry ? (
                       <div className="flex items-center justify-between rounded-lg border border-[#c4c4bb] bg-[#f7f7f4] px-3 py-2">
                         <div>
-                          <span className="font-bold text-[#181a1d]">Protocol</span>
+                          <span className="font-bold text-[#181a1d]">{dict.modals.protocol}</span>
                           <span className="ml-2 font-mono text-[11px] text-[#45494f]">
                             ({formatBps(splitPreview.protocolFeeEntry.bps)})
                           </span>
                         </div>
                         <span className="font-mono font-bold text-[#0b6b49]">
-                          {formatUsdc(splitPreview.protocolFeeEntry.amountUsdc, 2)}
+                          {formatUsdc(splitPreview.protocolFeeEntry.amountUsdc, 2, locale)}
                         </span>
                       </div>
                     ) : null}
@@ -2648,7 +2664,8 @@ setInterval(() => {
                       <div className="flex items-center justify-between rounded-lg border border-[#c4c4bb] bg-[#f7f7f4] px-3 py-2">
                         <div>
                           <span className="font-bold text-[#181a1d]">
-                            {selectedCuratorEntry?.curator?.displayName || "Curator"}
+                            {selectedCuratorEntry?.curator?.displayName ||
+                              dict.modals.curatorFallback}
                           </span>
                           <span className="ml-2 font-mono text-[11px] text-[#45494f]">
                             {shortenAddress(splitPreview.curatorEntry.recipient)} (
@@ -2656,7 +2673,7 @@ setInterval(() => {
                           </span>
                         </div>
                         <span className="font-mono font-bold text-[#0b6b49]">
-                          {formatUsdc(splitPreview.curatorEntry.amountUsdc, 2)}
+                          {formatUsdc(splitPreview.curatorEntry.amountUsdc, 2, locale)}
                         </span>
                       </div>
                     ) : null}
@@ -2665,15 +2682,17 @@ setInterval(() => {
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between font-mono text-[10px] font-bold uppercase text-[#4e5258]">
-                    <span>Net Split</span>
-                    <span>{formatUsdc(splitPreview.netAmountUsdc, 2)}</span>
+                    <span>{dict.modals.netSplit}</span>
+                    <span>{formatUsdc(splitPreview.netAmountUsdc, 2, locale)}</span>
                   </div>
                   <ul className="space-y-1.5">
                     {netSplitEntries.map((entry, idx) => {
                       const entryLabel =
                         entry.projectTitle ||
                         entry.projectSlug ||
-                        (entry.role === "CREATOR" ? project.title : `Upstream #${idx}`);
+                        (entry.role === "CREATOR"
+                          ? project.title
+                          : `${dict.modals.upstreamPrefix} #${idx}`);
                       return (
                         <li
                           key={`${entry.recipient}-${entry.role}-${idx}`}
@@ -2686,7 +2705,7 @@ setInterval(() => {
                             </span>
                           </div>
                           <span className="shrink-0 font-mono font-bold text-[#0b6b49]">
-                            {formatUsdc(entry.amountUsdc, 2)}
+                            {formatUsdc(entry.amountUsdc, 2, locale)}
                           </span>
                         </li>
                       );
@@ -2695,13 +2714,13 @@ setInterval(() => {
                 </div>
               </div>
             ) : (
-              <p className="text-xs text-[#45494f]">Calculating split…</p>
+              <p className="text-xs text-[#45494f]">{dict.modals.calculatingSplit}</p>
             )}
           </div>
 
           <fieldset className="space-y-2">
             <legend className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#45494f]">
-              Method
+              {dict.modals.method}
             </legend>
             <div
               className={cn(
@@ -2728,7 +2747,7 @@ setInterval(() => {
                   checked={paymentRail === "USDC_ONCHAIN"}
                   onChange={() => setPaymentRail("USDC_ONCHAIN")}
                 />
-                <span>USDC</span>
+                <span>{dict.modals.usdc}</span>
               </label>
 
               {tributeAvailable ? (
@@ -2747,7 +2766,7 @@ setInterval(() => {
                     checked={paymentRail === "TELEGRAM_TRIBUTE"}
                     onChange={() => setPaymentRail("TELEGRAM_TRIBUTE")}
                   />
-                  <span>Tribute</span>
+                  <span>{dict.modals.tribute}</span>
                 </label>
               ) : null}
 
@@ -2767,7 +2786,7 @@ setInterval(() => {
                     checked={paymentRail === "FIAT_ADAPTER"}
                     onChange={() => setPaymentRail("FIAT_ADAPTER")}
                   />
-                  <span>Card</span>
+                  <span>{dict.modals.card}</span>
                 </label>
               ) : null}
             </div>
@@ -2775,9 +2794,7 @@ setInterval(() => {
             {paymentRail === "TELEGRAM_TRIBUTE" ? (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#c9a32a] bg-[#fff7d6] px-3 py-2 text-xs text-[#5c3d00]">
                 <span>
-                  {checkoutMode === "subscribe"
-                    ? "Telegram @tribute subscription"
-                    : "Telegram @tribute donation"}
+                  {checkoutMode === "subscribe" ? dict.modals.tributeSub : dict.modals.tributeDon}
                 </span>
                 <a
                   href={
@@ -2801,7 +2818,7 @@ setInterval(() => {
 
           {checkoutMode === "subscribe" && !user ? (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c9a32a] bg-[#fff1b8] p-3.5 text-xs font-medium text-[#5c3d00]">
-              <span>Sign in to subscribe and link patronage benefits to your account.</span>
+              <span>{dict.modals.signInToSubscribe}</span>
               <button
                 type="button"
                 onClick={() => {
@@ -2832,9 +2849,13 @@ setInterval(() => {
       {/* Project Report Modal */}
       <DialogModal
         open={malwareOpen}
-        onClose={() => setMalwareOpen(false)}
+        onClose={() => {
+          setMalwareOpen(false);
+          setMalwareError(null);
+        }}
         title={dict.modals.report}
-        subtitle="Flag unsafe builds, unattributed forks, broken downloads, or policy violations."
+        subtitle={dict.modals.reportSubtitle}
+        error={malwareError}
       >
         <form onSubmit={handleMalwareSubmit} className="space-y-4">
           <div>
@@ -2842,7 +2863,7 @@ setInterval(() => {
               htmlFor="report-cat"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Reason
+              {dict.modals.reportReasonLabel}
             </label>
             <select
               id="report-cat"
@@ -2850,13 +2871,13 @@ setInterval(() => {
               onChange={(e) => setReportCategoryChoice(e.target.value)}
               className="hw-input min-h-10 w-full px-3 text-sm"
             >
-              <option value="Unsafe or suspicious build">
-                Unsafe or suspicious build (Malware)
+              <option value="Unsafe or suspicious build">{dict.modals.reportOptMalware}</option>
+              <option value="Unattributed fork / copyright">
+                {dict.modals.reportOptCopyright}
               </option>
-              <option value="Unattributed fork / copyright">Unattributed fork / copyright</option>
-              <option value="Misleading listing or spam">Misleading listing or spam</option>
+              <option value="Misleading listing or spam">{dict.modals.reportOptSpam}</option>
               <option value="Broken download or checksum mismatch">
-                Broken download or checksum mismatch (Maintenance)
+                {dict.modals.reportOptBroken}
               </option>
             </select>
           </div>
@@ -2865,7 +2886,7 @@ setInterval(() => {
               htmlFor="mal-asset"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Affected Release (optional)
+              {dict.modals.affectedRelease}
             </label>
             <select
               id="mal-asset"
@@ -2873,7 +2894,7 @@ setInterval(() => {
               onChange={(e) => setMalwareAssetId(e.target.value)}
               className="hw-input min-h-10 w-full px-3 text-sm"
             >
-              <option value="">Entire project</option>
+              <option value="">{dict.modals.entireProject}</option>
               {releases.map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.versionTag} — {r.title}
@@ -2886,7 +2907,7 @@ setInterval(() => {
               htmlFor="mal-reason"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Details *
+              {dict.modals.reportDetails}
             </label>
             <textarea
               id="mal-reason"
@@ -2895,7 +2916,7 @@ setInterval(() => {
               rows={3}
               value={malwareReason}
               onChange={(e) => setMalwareReason(e.target.value)}
-              placeholder="Explain what is wrong and how reviewers can verify it…"
+              placeholder={dict.modals.reportDetailsPlaceholder}
               className="hw-input w-full px-3 py-2 text-sm"
             />
           </div>
@@ -2904,7 +2925,7 @@ setInterval(() => {
               htmlFor="mal-evidence"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Reference Link (optional)
+              {dict.modals.referenceLink}
             </label>
             <input
               id="mal-evidence"
@@ -2921,7 +2942,7 @@ setInterval(() => {
             className="hw-btn-danger inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg px-4 font-mono text-xs font-bold uppercase"
           >
             <AlertTriangle className="h-4 w-4" aria-hidden="true" />
-            {malwareBusy ? "Submitting…" : "Submit Report"}
+            {malwareBusy ? dict.modals.submitting : dict.modals.submitReport}
           </button>
         </form>
       </DialogModal>
@@ -2929,8 +2950,12 @@ setInterval(() => {
       {/* Creator Add Tier Modal */}
       <DialogModal
         open={tierModalOpen}
-        onClose={() => setTierModalOpen(false)}
+        onClose={() => {
+          setTierModalOpen(false);
+          setTierError(null);
+        }}
         title={dict.modals.addTier}
+        error={tierError}
       >
         <form onSubmit={handleCreateTier} className="space-y-3">
           <div>
@@ -2938,24 +2963,24 @@ setInterval(() => {
               htmlFor="tier-name"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Tier Name
+              {dict.modals.tierName}
             </label>
             <input
               id="tier-name"
               required
               value={tierName}
               onChange={(e) => setTierName(e.target.value)}
-              placeholder="Patron Supporter"
+              placeholder={dict.modals.tierNamePlaceholder}
               className="hw-input min-h-10 w-full px-3 text-sm"
             />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label
                 htmlFor="tier-price"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Price (USDC / 30d)
+                {dict.modals.pricePer30d}
               </label>
               <input
                 id="tier-price"
@@ -2970,7 +2995,7 @@ setInterval(() => {
                 htmlFor="tier-weight"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Vote Weight
+                {dict.modals.voteWeight}
               </label>
               <input
                 id="tier-weight"
@@ -2988,7 +3013,7 @@ setInterval(() => {
               htmlFor="tier-desc"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Description
+              {dict.modals.tierDescription}
             </label>
             <textarea
               id="tier-desc"
@@ -2996,7 +3021,7 @@ setInterval(() => {
               rows={2}
               value={tierDesc}
               onChange={(e) => setTierDesc(e.target.value)}
-              placeholder="Access to gated dev builds, private branch, and roadmap voting."
+              placeholder={dict.modals.tierDescPlaceholder}
               className="hw-input w-full px-3 py-2 text-sm"
             />
           </div>
@@ -3004,7 +3029,7 @@ setInterval(() => {
             type="submit"
             className="hw-btn-orange min-h-10 w-full rounded-lg px-4 font-mono text-xs font-bold uppercase"
           >
-            Save Tier
+            {dict.modals.saveTier}
           </button>
         </form>
       </DialogModal>
@@ -3012,17 +3037,21 @@ setInterval(() => {
       {/* Creator Add Release Modal */}
       <DialogModal
         open={releaseModalOpen}
-        onClose={() => setReleaseModalOpen(false)}
+        onClose={() => {
+          setReleaseModalOpen(false);
+          setReleaseError(null);
+        }}
         title={dict.modals.addRelease}
+        error={releaseError}
       >
         <form onSubmit={handleCreateRelease} className="space-y-3">
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label
                 htmlFor="rel-ver"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Version Tag
+                {dict.modals.versionTag}
               </label>
               <input
                 id="rel-ver"
@@ -3038,7 +3067,7 @@ setInterval(() => {
                 htmlFor="rel-kind"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Asset Kind
+                {dict.modals.assetKind}
               </label>
               <select
                 id="rel-kind"
@@ -3046,10 +3075,10 @@ setInterval(() => {
                 onChange={(e) => setRelKind(e.target.value as AssetKind)}
                 className="hw-input min-h-10 w-full px-3 text-sm"
               >
-                <option value="BUILD_BINARY">Build Binary</option>
-                <option value="DEV_BRANCH">Dev Branch</option>
-                <option value="SOURCE_ARCHIVE">Source Archive</option>
-                <option value="ASSET_PACK">Asset Pack</option>
+                <option value="BUILD_BINARY">{dict.status.build}</option>
+                <option value="DEV_BRANCH">{dict.status.devBranch}</option>
+                <option value="SOURCE_ARCHIVE">{dict.status.source}</option>
+                <option value="ASSET_PACK">{dict.status.assets}</option>
               </select>
             </div>
           </div>
@@ -3058,14 +3087,14 @@ setInterval(() => {
               htmlFor="rel-title"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Release Title
+              {dict.modals.releaseTitle}
             </label>
             <input
               id="rel-title"
               required
               value={relTitle}
               onChange={(e) => setRelTitle(e.target.value)}
-              placeholder="Early Access Build"
+              placeholder={dict.modals.releaseTitlePlaceholder}
               className="hw-input min-h-10 w-full px-3 text-sm"
             />
           </div>
@@ -3091,7 +3120,7 @@ setInterval(() => {
               htmlFor="rel-url"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Download / Repository URL
+              {dict.modals.downloadUrl}
             </label>
             <input
               id="rel-url"
@@ -3114,7 +3143,7 @@ setInterval(() => {
               htmlFor="rel-sha"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              SHA-256 Digest (64 hex chars, required for binaries)
+              {dict.modals.sha256Digest}
             </label>
             <input
               id="rel-sha"
@@ -3124,13 +3153,13 @@ setInterval(() => {
               className="hw-input min-h-10 w-full px-3 font-mono text-xs"
             />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label
                 htmlFor="rel-unlock-type"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Unlock Condition
+                {dict.modals.unlockCondition}
               </label>
               <select
                 id="rel-unlock-type"
@@ -3138,9 +3167,9 @@ setInterval(() => {
                 onChange={(e) => setRelUnlockType(e.target.value as UnlockConditionType)}
                 className="hw-input min-h-10 w-full px-3 text-sm"
               >
-                <option value="NONE">Immediate Public</option>
-                <option value="TIME">Scheduled Time Unlock</option>
-                <option value="FUNDING_GOAL">Funding Goal (USDC)</option>
+                <option value="NONE">{dict.modals.immediatePublic}</option>
+                <option value="TIME">{dict.modals.scheduledTimeUnlock}</option>
+                <option value="FUNDING_GOAL">{dict.modals.fundingGoalUsdc}</option>
               </select>
             </div>
             <div>
@@ -3148,7 +3177,7 @@ setInterval(() => {
                 htmlFor="rel-branch"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                GitHub Branch
+                {dict.modals.githubBranch}
               </label>
               <input
                 id="rel-branch"
@@ -3165,7 +3194,7 @@ setInterval(() => {
                 htmlFor="rel-unlock-at"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Public Unlock Date/Time
+                {dict.modals.unlockDateTime}
               </label>
               <input
                 id="rel-unlock-at"
@@ -3183,7 +3212,7 @@ setInterval(() => {
                 htmlFor="rel-goal"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Funding Goal (USDC)
+                {dict.modals.fundingGoalUsdc}
               </label>
               <input
                 id="rel-goal"
@@ -3200,7 +3229,7 @@ setInterval(() => {
               checked={relGated}
               onChange={(e) => setRelGated(e.target.checked)}
             />
-            <span>Gate early access to active patrons until unlocked</span>
+            <span>{dict.modals.gateEarlyAccess}</span>
           </label>
           <button
             type="submit"
@@ -3214,8 +3243,12 @@ setInterval(() => {
       {/* Creator Edit Project Modal */}
       <DialogModal
         open={editModalOpen}
-        onClose={() => setEditModalOpen(false)}
+        onClose={() => {
+          setEditModalOpen(false);
+          setEditError(null);
+        }}
         title={dict.modals.editProject}
+        error={editError}
       >
         <form onSubmit={handleEditProjectSubmit} className="space-y-3">
           <div>
@@ -3223,7 +3256,7 @@ setInterval(() => {
               htmlFor="edit-proj-title"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Title *
+              {dict.modals.fieldTitle}
             </label>
             <input
               id="edit-proj-title"
@@ -3240,7 +3273,7 @@ setInterval(() => {
                 htmlFor="edit-proj-engine"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Engine *
+                {dict.modals.fieldEngine}
               </label>
               <input
                 id="edit-proj-engine"
@@ -3255,7 +3288,7 @@ setInterval(() => {
                 htmlFor="edit-proj-lang"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Language *
+                {dict.modals.fieldLanguage}
               </label>
               <input
                 id="edit-proj-lang"
@@ -3272,7 +3305,7 @@ setInterval(() => {
                 htmlFor="edit-proj-genre"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Genre
+                {dict.modals.fieldGenre}
               </label>
               <input
                 id="edit-proj-genre"
@@ -3286,7 +3319,7 @@ setInterval(() => {
                 htmlFor="edit-proj-branch"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Default Branch
+                {dict.modals.fieldDefaultBranch}
               </label>
               <input
                 id="edit-proj-branch"
@@ -3301,7 +3334,7 @@ setInterval(() => {
               htmlFor="edit-proj-desc"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Description *
+              {dict.modals.fieldDescription}
             </label>
             <textarea
               id="edit-proj-desc"
@@ -3319,7 +3352,7 @@ setInterval(() => {
               checked={editTimeDelayed}
               onChange={(e) => setEditTimeDelayed(e.target.checked)}
             />
-            <span>Enable Scheduled Open Source</span>
+            <span>{dict.modals.scheduledOpenSource}</span>
           </label>
           <button
             type="submit"
@@ -3334,8 +3367,12 @@ setInterval(() => {
       {/* Creator Upload Playable Sandbox Modal */}
       <DialogModal
         open={sandboxModalOpen}
-        onClose={() => setSandboxModalOpen(false)}
+        onClose={() => {
+          setSandboxModalOpen(false);
+          setSbError(null);
+        }}
         title={dict.modals.uploadSandbox}
+        error={sbError}
       >
         <form onSubmit={handleUploadSandboxSubmit} className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
@@ -3344,7 +3381,7 @@ setInterval(() => {
                 htmlFor="sb-runtime"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Runtime
+                {dict.modals.runtime}
               </label>
               <select
                 id="sb-runtime"
@@ -3363,7 +3400,7 @@ setInterval(() => {
                 htmlFor="sb-entry"
                 className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
               >
-                Entry File
+                {dict.modals.entryFile}
               </label>
               <input
                 id="sb-entry"
@@ -3378,13 +3415,13 @@ setInterval(() => {
 
           <div>
             <div className="mb-1 font-mono text-[11px] font-bold uppercase text-[#45494f]">
-              ZIP Bundle (optional)
+              {dict.modals.zipBundleOptional}
             </div>
             <AssetUploader
               purpose="SANDBOX_BUNDLE"
               projectSlug={slug}
               accept=".zip"
-              buttonLabel="Upload ZIP"
+              buttonLabel={dict.modals.uploadZip}
               onUploaded={(asset) => setSbBundleKey(asset.storageKey)}
             />
           </div>
@@ -3394,7 +3431,7 @@ setInterval(() => {
               htmlFor="sb-html"
               className="mb-1 block font-mono text-[11px] font-bold uppercase text-[#45494f]"
             >
-              Inline HTML5 Entry (optional if ZIP uploaded)
+              {dict.modals.inlineHtmlOptional}
             </label>
             <textarea
               id="sb-html"
@@ -3413,7 +3450,7 @@ setInterval(() => {
                 checked={sbAllowPointerLock}
                 onChange={(e) => setSbAllowPointerLock(e.target.checked)}
               />
-              <span>Allow Pointer Lock</span>
+              <span>{dict.modals.allowPointerLock}</span>
             </label>
             <label className="flex items-center gap-2 text-xs text-[#2d3138]">
               <input
@@ -3421,7 +3458,7 @@ setInterval(() => {
                 checked={sbAllowAudio}
                 onChange={(e) => setSbAllowAudio(e.target.checked)}
               />
-              <span>Allow Audio</span>
+              <span>{dict.modals.allowAudio}</span>
             </label>
           </div>
 

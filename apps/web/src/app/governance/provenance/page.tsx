@@ -42,6 +42,7 @@ export default function ProvenanceQueuePage() {
   const [attachForkType, setAttachForkType] = useState<ForkType>("FORK");
   const [attachPct, setAttachPct] = useState("15");
   const [resolveBusy, setResolveBusy] = useState(false);
+  const [resolveError, setResolveError] = useState<string | null>(null);
 
   const loadQueue = useCallback(async () => {
     setLoading(true);
@@ -106,7 +107,7 @@ export default function ProvenanceQueuePage() {
     e.preventDefault();
     if (!resolvingDispute) return;
     setResolveBusy(true);
-    setError(null);
+    setResolveError(null);
     try {
       const pct = Number.parseFloat(attachPct);
       const upstreamBps = Math.max(
@@ -126,11 +127,12 @@ export default function ProvenanceQueuePage() {
           : {}),
       });
       setResolvingDispute(null);
+      setResolveError(null);
       setResolutionText("");
       setFeedback(`Dispute resolved with outcome: ${outcome}.`);
       await loadQueue();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Moderator resolution failed");
+      setResolveError(err instanceof Error ? err.message : "Moderator resolution failed");
     } finally {
       setResolveBusy(false);
     }
@@ -143,20 +145,18 @@ export default function ProvenanceQueuePage() {
           <ShieldAlert className="h-6 w-6 text-[#b81d35]" aria-hidden="true" />
           <span>{dict.provenance.title}</span>
         </h1>
-        <p className="mt-1 text-sm text-[#45494f]">
-          Code lineage verification, clone detection, and open community disputes.
-        </p>
+        <p className="mt-1 text-sm text-[#45494f]">{dict.provenance.subtitle}</p>
       </div>
 
       {!user ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c9a32a] bg-[#fff1b8] p-4 text-sm font-medium text-[#5c3d00]">
-          <span>Sign in to run provenance lineage scans or file a community dispute.</span>
+          <span>{dict.provenance.signInPrompt}</span>
           <button
             type="button"
             onClick={openAuthModal}
             className="hw-btn-orange inline-flex min-h-9 items-center rounded-lg px-4 py-1.5 font-mono text-xs font-bold uppercase"
           >
-            Sign In
+            {dict.nav.signIn}
           </button>
         </div>
       ) : null}
@@ -188,14 +188,14 @@ export default function ProvenanceQueuePage() {
           </h2>
           <form onSubmit={handleRunScan} className="mt-3 flex flex-wrap gap-2">
             <label htmlFor="scan-slug" className="visually-hidden">
-              Candidate Project Slug
+              {dict.provenance.scanPlaceholder}
             </label>
             <input
               id="scan-slug"
               required
               value={scanSlug}
               onChange={(e) => setScanSlug(e.target.value)}
-              placeholder="project-slug"
+              placeholder={dict.provenance.scanPlaceholder}
               className="hw-input min-h-10 min-w-0 flex-1 px-3 font-mono text-sm"
             />
             <button
@@ -219,20 +219,20 @@ export default function ProvenanceQueuePage() {
             className="mt-3 grid gap-2 sm:grid-cols-[1fr_2fr_auto]"
           >
             <input
-              aria-label="Project slug to dispute"
+              aria-label={dict.provenance.scanPlaceholder}
               required
               value={disputeSlug}
               onChange={(e) => setDisputeSlug(e.target.value)}
-              placeholder="project-slug"
+              placeholder={dict.provenance.scanPlaceholder}
               className="hw-input min-h-10 px-3 font-mono text-xs"
             />
             <input
-              aria-label="Dispute reason"
+              aria-label={dict.provenance.disputeReasonPlaceholder}
               required
               minLength={10}
               value={disputeReason}
               onChange={(e) => setDisputeReason(e.target.value)}
-              placeholder="Describe missing upstream split or copied code…"
+              placeholder={dict.provenance.disputeReasonPlaceholder}
               className="hw-input min-h-10 px-3 text-xs"
             />
             <button
@@ -254,9 +254,7 @@ export default function ProvenanceQueuePage() {
         {loading ? (
           <div className="hw-plate h-48 animate-pulse" />
         ) : disputes.length === 0 ? (
-          <div className="hw-plate p-6 text-sm text-[#45494f]">
-            No provenance disputes in the queue.
-          </div>
+          <div className="hw-plate p-6 text-sm text-[#45494f]">{dict.provenance.emptyQueue}</div>
         ) : (
           <div className="space-y-3">
             {disputes.map((d) => {
@@ -286,7 +284,7 @@ export default function ProvenanceQueuePage() {
                           </Link>
                         ) : null}
                         <span className="font-mono text-xs text-[#45494f]">
-                          Filed {formatRelativeDate(d.createdAt, locale)}
+                          {dict.provenance.filedPrefix} {formatRelativeDate(d.createdAt, locale)}
                         </span>
                       </div>
 
@@ -295,19 +293,27 @@ export default function ProvenanceQueuePage() {
                       {pr ? (
                         <div className="hw-lcd flex flex-wrap gap-4 px-3.5 py-2 font-mono text-xs">
                           <span className="text-[#841426]">
-                            Code Overlap: <strong>{(pr.jaccardScore * 100).toFixed(1)}%</strong>{" "}
-                            (Jaccard; &ge;45% flags review)
+                            {dict.provenance.codeOverlap}{" "}
+                            <strong>{(pr.jaccardScore * 100).toFixed(1)}%</strong>{" "}
+                            {dict.provenance.jaccardHint}
                           </span>
                           <span className="text-[#5c3d00]">
-                            Fingerprint Distance: <strong>{pr.simhashDistance} / 64 bits</strong>{" "}
-                            (lower = closer)
+                            {dict.provenance.fingerprintDistance}{" "}
+                            <strong>
+                              {pr.simhashDistance} {dict.provenance.bitsUnit}
+                            </strong>{" "}
+                            {dict.provenance.lowerCloser}
                           </span>
                           <span>
-                            GitHub Lineage:{" "}
-                            <strong>{pr.githubLineageMatch ? "Matched" : "Missing"}</strong>
+                            {dict.provenance.githubLineage}{" "}
+                            <strong>
+                              {pr.githubLineageMatch
+                                ? dict.provenance.matched
+                                : dict.provenance.missing}
+                            </strong>
                           </span>
                           <span>
-                            Verdict: <strong>{pr.verdict}</strong>
+                            {dict.provenance.verdictLabel} <strong>{pr.verdict}</strong>
                           </span>
                         </div>
                       ) : null}
@@ -315,7 +321,9 @@ export default function ProvenanceQueuePage() {
                       {d.resolution ? (
                         <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0b6b49]">
                           <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                          <span>Resolution: {d.resolution}</span>
+                          <span>
+                            {dict.provenance.resolutionPrefix} {d.resolution}
+                          </span>
                         </div>
                       ) : null}
                     </div>
@@ -323,7 +331,10 @@ export default function ProvenanceQueuePage() {
                     {isOpen && user?.isModerator ? (
                       <button
                         type="button"
-                        onClick={() => setResolvingDispute(d)}
+                        onClick={() => {
+                          setResolveError(null);
+                          setResolvingDispute(d);
+                        }}
                         className="hw-btn-yellow inline-flex min-h-10 items-center gap-1.5 rounded-lg px-4 py-2 font-mono text-xs font-bold uppercase"
                       >
                         <Gavel className="h-4 w-4" aria-hidden="true" />
@@ -331,7 +342,7 @@ export default function ProvenanceQueuePage() {
                       </button>
                     ) : isOpen ? (
                       <span className="rounded border border-[#bdbdb4] bg-[#f7f7f4] px-3 py-1.5 font-mono text-[11px] text-[#45494f]">
-                        Pending Moderator Review
+                        {dict.provenance.pendingModReview}
                       </span>
                     ) : null}
                   </div>
@@ -345,7 +356,7 @@ export default function ProvenanceQueuePage() {
       {reports.length > 0 ? (
         <section className="space-y-3">
           <h2 className="font-mono text-sm font-bold uppercase tracking-wider text-[#181a1d]">
-            Recent Provenance Reports
+            {dict.provenance.recentReports}
           </h2>
           <div className="grid gap-3 sm:grid-cols-2">
             {reports.map((r) => (
@@ -358,8 +369,8 @@ export default function ProvenanceQueuePage() {
                   <span className="shrink-0 font-bold text-[#b81d35]">{r.verdict}</span>
                 </div>
                 <div className="mt-1 text-[#45494f]">
-                  Overlap: {(r.jaccardScore * 100).toFixed(1)}% · Fingerprint dist:{" "}
-                  {r.simhashDistance} / 64
+                  {dict.provenance.overlapLabel} {(r.jaccardScore * 100).toFixed(1)}% ·{" "}
+                  {dict.provenance.fpDistLabel} {r.simhashDistance} / 64
                 </div>
               </div>
             ))}
@@ -370,9 +381,13 @@ export default function ProvenanceQueuePage() {
       {/* Moderator Resolution Modal */}
       <DialogModal
         open={Boolean(resolvingDispute)}
-        onClose={() => setResolvingDispute(null)}
-        title="Moderator Dispute Resolution"
-        subtitle="Ban & slash parasitic listings/curations, attach compliant split DAG, or dismiss."
+        onClose={() => {
+          setResolvingDispute(null);
+          setResolveError(null);
+        }}
+        title={dict.provenance.modalTitle}
+        subtitle={dict.provenance.modalSubtitle}
+        error={resolveError}
       >
         <form onSubmit={handleResolveSubmit} className="space-y-3">
           <div>
@@ -380,7 +395,7 @@ export default function ProvenanceQueuePage() {
               htmlFor="res-outcome"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Outcome
+              {dict.provenance.outcomeLabel}
             </label>
             <select
               id="res-outcome"
@@ -392,9 +407,9 @@ export default function ProvenanceQueuePage() {
               }
               className="hw-input min-h-10 w-full px-3 text-sm"
             >
-              <option value="RESOLVED_PARASITE">Confirm Clone (Remove &amp; Slash)</option>
-              <option value="RESOLVED_ATTACH_SPLIT">Attach Upstream Split</option>
-              <option value="DISMISSED">Dismiss Dispute</option>
+              <option value="RESOLVED_PARASITE">{dict.provenance.outcomeParasite}</option>
+              <option value="RESOLVED_ATTACH_SPLIT">{dict.provenance.outcomeAttachSplit}</option>
+              <option value="DISMISSED">{dict.provenance.outcomeDismiss}</option>
             </select>
           </div>
 
@@ -405,7 +420,7 @@ export default function ProvenanceQueuePage() {
                   htmlFor="res-parent"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                 >
-                  Parent Slug
+                  {dict.provenance.parentSlugLabel}
                 </label>
                 <input
                   id="res-parent"
@@ -421,7 +436,7 @@ export default function ProvenanceQueuePage() {
                   htmlFor="res-forktype"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                 >
-                  Fork Type
+                  {dict.provenance.forkTypeLabel}
                 </label>
                 <select
                   id="res-forktype"
@@ -429,9 +444,9 @@ export default function ProvenanceQueuePage() {
                   onChange={(e) => setAttachForkType(e.target.value as ForkType)}
                   className="hw-input min-h-9 w-full px-2 text-xs"
                 >
-                  <option value="FORK">Fork</option>
-                  <option value="MOD">Mod</option>
-                  <option value="TOTAL_CONVERSION">Total Conversion</option>
+                  <option value="FORK">{dict.forks.fork}</option>
+                  <option value="MOD">{dict.forks.mod}</option>
+                  <option value="TOTAL_CONVERSION">{dict.forks.totalConversion}</option>
                 </select>
               </div>
               <div>
@@ -439,7 +454,7 @@ export default function ProvenanceQueuePage() {
                   htmlFor="res-pct"
                   className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
                 >
-                  Upstream % (max 50%)
+                  {dict.provenance.upstreamPctLabel}
                 </label>
                 <input
                   id="res-pct"
@@ -463,7 +478,7 @@ export default function ProvenanceQueuePage() {
               htmlFor="res-notes"
               className="mb-1 block font-mono text-[10px] font-bold uppercase text-[#45494f]"
             >
-              Resolution Rationale
+              {dict.provenance.rationaleLabel}
             </label>
             <textarea
               id="res-notes"
@@ -472,7 +487,7 @@ export default function ProvenanceQueuePage() {
               rows={3}
               value={resolutionText}
               onChange={(e) => setResolutionText(e.target.value)}
-              placeholder="Explain the evidence and final decision…"
+              placeholder={dict.provenance.rationalePlaceholder}
               className="hw-input w-full px-3 py-2 text-sm"
             />
           </div>
